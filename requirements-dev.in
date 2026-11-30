@@ -6,6 +6,6 @@
 # Development and test dependencies. Runtime deps live in requirements.txt.
 -r requirements.in
 pytest==9.2.0
-pytest-asyncio==1.4.0
+pytest-asyncio==1.5.0
 pytest-cov==7.1.0
 ruff==0.17.0

@@ -48,9 +48,10 @@ _BARE_DOMAIN_RE = re.compile(
     r"(?<![a-z0-9.-])(?:www\.)?[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?"
     r"(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?){0,6}"
     r"\.(?:org|com|net|io|dev|edu|gov|ai|tech|wiki|cloud|site|page|blog|news|"
-    r"social|chat|tools|systems|network|info|app|xyz|biz|pro|gg|me|cc|tv|to|"
-    r"ly|is|fm|so|vc|lol|wtf|run|co|us|uk|de|fr|ca|au|jp|nl|eu|ch|se|no|fi|"
-    r"dk|it|es|pl|br|in|kr|nz|tw)"
+    r"online|club|space|live|store|shop|host|link|click|top|fun|codes|work|"
+    r"world|today|zone|one|social|chat|tools|systems|network|info|app|xyz|"
+    r"biz|pro|gg|me|cc|tv|to|ly|is|fm|so|vc|lol|wtf|run|co|us|uk|de|fr|ca|"
+    r"au|jp|nl|eu|ch|se|no|fi|dk|it|es|pl|br|in|kr|nz|tw)"
     r"(?::\d{1,5})?(?:[/?#](?:[^\s<>`\"'()\[\]]|\([^\s<>`\"'()\[\]]*\))*)?"
     r"(?=$|[\s<>`\"'()\[\],.;:!?])",
     re.IGNORECASE,
@@ -65,14 +66,10 @@ _NON_DISTRO_ARCH_FOLLOW = (
     r"trims?|moldings?|frames?|doors?|windows?|pains?|muscles?|tendons?|specific)\b)"
 )
 
-# Preceding words that indicate "arch is ..." refers to architecture, anatomy,
-# story arcs, or hardware/software architecture rather than Arch Linux.
+# Preceding words that always indicate "arch is ..." refers to architecture,
+# anatomy, story arcs, or hardware/software architecture rather than Arch Linux.
 _NON_DISTRO_ARCH_IS_PREFIXES = frozenset(
     {
-        "the",
-        "a",
-        "an",
-        "this",
         "stone",
         "brick",
         "wood",
@@ -82,6 +79,7 @@ _NON_DISTRO_ARCH_IS_PREFIXES = frozenset(
         "steel",
         "marble",
         "concrete",
+        "triumphal",
         "garden",
         "door",
         "doorway",
@@ -117,13 +115,21 @@ _NON_DISTRO_ARCH_IS_PREFIXES = frozenset(
     }
 )
 
+# Article/demonstrative prefixes rejected for ambiguous "... than windows"
+# comparisons ("the arch is better than windows") while still allowing
+# unambiguous distro predicates ("the Arch is a Linux distro").
+_ARTICLE_ARCH_IS_PREFIXES = frozenset({"the", "a", "an", "this"})
+
 _ARCH_IS_RE = re.compile(
-    r"(?:\b([a-z0-9_-]+)\s+)?\barch\s+is\b[^.!?\n,;]{0,40}\b(?:"
+    r"(?:\b(?P<prefix>[a-z0-9_-]+)\s+)?\barch\s+is\b[^.!?\n,;]{0,40}\b(?:"
+    r"(?P<explicit>"
     r"distro|distribution|rolling\s+release|daily\s+driver|bleeding\s+edge|"
     r"package\s+manager|hyprland|neofetch|fastfetch|"
     r"(?:better|worse|faster|lighter|cleaner|simpler|harder|easier)\s+than\s+"
-    r"(?:ubuntu|debian|fedora|mint|gentoo|nixos|opensuse|manjaro|windows|macos)|"
+    r"(?:ubuntu|debian|fedora|mint|gentoo|nixos|opensuse|manjaro|macos)|"
     r"(?:great|good|best|worst|favorite|favourite|solid|decent|minimal|lightweight|linux)\s+os"
+    r")|"
+    r"(?:better|worse|faster|lighter|cleaner|simpler|harder|easier)\s+than\s+windows"
     r")\b"
 )
 
@@ -206,9 +212,12 @@ _NIX_PATTERNS = tuple(
 def _matches_arch_is(cleaned: str) -> bool:
     """Match 'arch is <distro/OS context>' unless preceded by a non-distro modifier."""
     for match in _ARCH_IS_RE.finditer(cleaned):
-        prefix = match.group(1)
-        if prefix not in _NON_DISTRO_ARCH_IS_PREFIXES:
-            return True
+        prefix = match.group("prefix")
+        if prefix in _NON_DISTRO_ARCH_IS_PREFIXES:
+            continue
+        if prefix in _ARTICLE_ARCH_IS_PREFIXES and match.group("explicit") is None:
+            continue
+        return True
     return False
 
 

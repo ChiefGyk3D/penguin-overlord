@@ -686,14 +686,16 @@ class ModerationAnalyzer:
     @staticmethod
     def _has_context_injection(entry: str) -> bool:
         """Return True if a background context line carries prompt-injection
-        markers (checking both the full entry and the body after 'author: '
-        so line-anchored markers like template_echo are caught too)."""
+        markers (checking the full entry and every suffix after ': ' so
+        display names containing ': ' cannot hide line-anchored markers like
+        template_echo)."""
         if find_injection_markers(entry):
             return True
-        if ': ' in entry:
-            _, body = entry.split(': ', 1)
-            if find_injection_markers(body):
+        pos = entry.find(': ')
+        while pos != -1:
+            if find_injection_markers(entry[pos + 2:]):
                 return True
+            pos = entry.find(': ', pos + 2)
         return False
 
     @classmethod

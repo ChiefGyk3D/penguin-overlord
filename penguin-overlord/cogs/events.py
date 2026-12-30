@@ -156,8 +156,8 @@ class EventPagerView(discord.ui.View):
         if self.interaction is not None:
             try:
                 await self.interaction.edit_original_response(view=self)
-            except (discord.HTTPException, AttributeError):
-                pass
+            except (discord.HTTPException, AttributeError) as exc:
+                logger.debug('EventPagerView timeout edit skipped: %s', exc)
 
 
 class RejectModal(discord.ui.Modal, title='Reject event'):

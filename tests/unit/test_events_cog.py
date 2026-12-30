@@ -9,7 +9,9 @@ interaction fakes record what was sent. Nothing here may call a bot
 entrypoint or load dotenv.
 """
 
+import re
 import types
+from urllib.parse import urlsplit
 
 import discord
 import pytest
@@ -1753,7 +1755,11 @@ async def test_info_command_visibility_and_mod_audit(cog):
     sent = m.response.sent[0]
     assert sent.ephemeral and sent.embed.title == f'Event #{pub_id}: GrrCON'
     fields = {f.name: f.value for f in sent.embed.fields}
-    assert 'calendar.google.com' in fields['Links & Calendar']
+    match = re.search(r'\[Add to Google Calendar\]\(([^)]+)\)', fields['Links & Calendar'])
+    assert match is not None
+    parsed = urlsplit(match.group(1))
+    assert parsed.scheme == 'https' and parsed.hostname == 'calendar.google.com'
+    assert parsed.path == '/calendar/render'
     assert 'Recent audit' not in fields
 
     # Unrelated member cannot view someone else's pending event.

@@ -5,7 +5,9 @@
 """Events embeds: what members and moderators see, and the one mention
 policy every post goes through."""
 
+import re
 import types
+from urllib.parse import urlsplit
 
 import pytest
 
@@ -229,10 +231,19 @@ def test_location_renders_fallback_iso_country_name(regions):
     assert cards.location(ev, regions) == 'Doha, Qatar (national)'
 
 
+def _extract_gcal_url(text: str) -> str:
+    match = re.search(r'\[Add to Google Calendar\]\(([^)]+)\)', text)
+    assert match is not None, f'missing Google Calendar link in {text!r}'
+    return match.group(1)
+
+
 def test_reminder_embed_includes_google_calendar_field_for_active_only(regions):
     active = cards.reminder_embed(event(), regions, 7)
     cal = next((f for f in active.fields if f.name == 'Calendar'), None)
-    assert cal is not None and 'calendar.google.com' in cal.value
+    assert cal is not None
+    parsed = urlsplit(_extract_gcal_url(cal.value))
+    assert parsed.scheme == 'https' and parsed.hostname == 'calendar.google.com'
+    assert parsed.path == '/calendar/render'
     cancelled = cards.reminder_embed(event(status='cancelled', reject_reason='nope'), regions, 0)
     assert not any(f.name == 'Calendar' for f in cancelled.fields)
 
@@ -275,7 +286,9 @@ def test_info_embed_member_vs_mod(regions):
     member_embed = cards.info_embed(ev, regions, is_mod=False)
     member_fields = {f.name: f.value for f in member_embed.fields}
     assert 'Links & Calendar' in member_fields
-    assert 'calendar.google.com' in member_fields['Links & Calendar']
+    parsed = urlsplit(_extract_gcal_url(member_fields['Links & Calendar']))
+    assert parsed.scheme == 'https' and parsed.hostname == 'calendar.google.com'
+    assert parsed.path == '/calendar/render'
     assert '/events ical' in member_fields['Links & Calendar']
     assert 'Recent audit' not in member_fields
     assert 'Reminder tags' not in member_fields

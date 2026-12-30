@@ -63,8 +63,10 @@ Training targets use the guard's NATIVE protocol (what
 - sexual content → `unsafe\nS12`
 - Aegis/WildGuardMix rows keep their existing S-code-aligned labels
 
-Wrap every example in the same user-turn shape the bot sends
-(`Message from '<user>' in #<channel>: """..."""`) so train matches serve.
+Send every example as the bare sanitized message text (no username wrapper,
+channel context, prior-flag notes, or custom system prompt) so training
+matches the guard-native bare prompt shape that
+`ai/features/moderation.py::ModerationAnalyzer.analyze` sends in production.
 
 ## Blend ratios (starting point, tune by eval)
 

@@ -291,6 +291,13 @@ def test_operator_override_dir_replaces_omarchy_bank_and_house_jokes(monkeypatch
     assert list(cog.OMARCHY_JOKES) == ["override omarchy joke"]
     assert cog.OMARCHY_HOUSE_JOKES == []
     assert cog.OMARCHY_HOUSE_JOKE_CHANCE == 0.0
+    assert cog.OMARCHY_RARE_FALLBACKS == []
+
+    (tmp_path / "ov" / "omarchy.json").write_text(
+        json.dumps(good(fallback_jokes=["override omarchy joke"], rare_fallbacks=["custom rare spawn"]))
+    )
+    cog2 = ArchBanter(bot=bot_with_config(ARCH_BANTER_DATA_DIR=str(tmp_path / "ov")))
+    assert cog2.OMARCHY_RARE_FALLBACKS == ["custom rare spawn"]
 
 
 def test_invalid_override_keeps_the_shipped_bank(monkeypatch, tmp_path):
@@ -619,6 +626,8 @@ def test_detect_distro_arch_wins_tie():
         "yay -S btop on omarchy",
         "migrating from nixos to omarchy",
         "ran omarchy-update and Hyprland restarted",
+        "running _omarchy_ on Arch Linux",
+        "installed __omarchy__ today",
         "<@123456789> i use omarchy https://omarchy.org",
         "tried `omarchy` on my thinkpad",
     ],
@@ -715,6 +724,7 @@ async def test_override_fallback_blocks_deny_list_terms(monkeypatch, tmp_path):
 
 async def test_omarchy_override_blocks_deny_list_terms(monkeypatch, tmp_path):
     import json
+    import cogs.arch_banter as module
     from tests.unit.test_roast_data import good
 
     (tmp_path / "ov").mkdir()
@@ -728,11 +738,39 @@ async def test_omarchy_override_blocks_deny_list_terms(monkeypatch, tmp_path):
         )
     )
     monkeypatch.setenv("DATA_DIR", str(tmp_path))
+    # Force rare_fallbacks (0.0 < 0.05) and house_jokes (0.0 < 1.0) deterministically
+    monkeypatch.setattr(module.random, "random", lambda: 0.0)
     cog = ArchBanter(bot=bot_with_config(ARCH_BANTER_DATA_DIR=str(tmp_path / "ov")))
     cog.cooldown_seconds = 0
     msg = make_message("just installed omarchy", user_id=71)
     await cog.on_message(msg)
     assert msg.sent == []
+
+
+async def test_omarchy_unreadable_blocklist_fails_closed_without_calling_llm(monkeypatch, tmp_path):
+    import os
+    import cogs.arch_banter as module
+
+    target = tmp_path / "real.txt"
+    target.write_text("badterm\n")
+    os.symlink(target, tmp_path / "blocklist.txt")
+    monkeypatch.setenv("DATA_DIR", str(tmp_path))
+    cog = ArchBanter(bot=bot_with_config(ARCH_BANTER_LLM="true"))
+    cog.cooldown_seconds = 0
+
+    called = False
+
+    async def fail_if_called(_distro="arch"):
+        nonlocal called
+        called = True
+        raise AssertionError("LLM must not be called when operator blocklist is unreadable")
+
+    monkeypatch.setattr(cog, "_get_roaster", fail_if_called)
+    monkeypatch.setattr(module.random, "random", lambda: 0.0)
+    msg = make_message("omarchy btw", user_id=72)
+    await cog.on_message(msg)
+    assert msg.sent == []
+    assert not called
 
 
 async def test_omarchy_still_roasts_moderators(monkeypatch, tmp_path):

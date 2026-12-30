@@ -24,6 +24,7 @@ import re
 import stat
 import unicodedata
 from functools import lru_cache
+from itertools import groupby
 from pathlib import Path
 
 from utils.state import resolve_data_dir
@@ -413,24 +414,30 @@ def _fold(text: str) -> str:
 
 
 def _build_term_pattern(term: str):
-    """Compile one deny-term into its elastic, boundary-anchored regex.
+    r"""Compile one deny-term into its elastic, boundary-anchored regex.
 
-    Letter terms match against leet-folded text; each letter becomes its
-    own 'x+' group, so doubled letters stay required ('heeb' needs two e's
-    and can never match the h-e-b inside "the best") while separators are
-    allowed inside them ("t-r-a-n-n-y"). Digit-bearing terms ('1488')
-    match literally against the raw folded text — leet-mapping would turn
-    the term itself into letters that alias innocent words ("viable").
+    Letter terms match against leet-folded text; runs of identical letters
+    compile to ``c(?:[\W_]{0,3}c){n-1,}`` rather than adjacent ``c+`` groups
+    so doubled letters stay required ('heeb' needs two e's and never matches
+    "the best"), separators remain allowed inside them ("t-r-a-n-n-y"), and
+    repeated-character terms cannot trigger exponential regex backtracking.
+    Digit-bearing or non-alphabetic terms match literally against raw folded
+    text so leet-mapping cannot alias innocent words ("viable").
     Returns (pattern, matches_leet_text).
     """
-    if any(c.isdigit() for c in term):
-        body = _GAP.join(re.escape(c) for c in term)
+    if not term.isalpha():
+        body = _GAP.join(re.escape(c) for c in term) if term.isalnum() else re.escape(term)
         return re.compile(_BOUNDARY_START + body + _BOUNDARY_END), False
 
-    # One 'x+' group per letter (not per run): 'tranny' keeps requiring two
-    # n-groups so 'heeb' can't match the single e in "the best", while
-    # separators are still allowed inside doubled letters ("t-r-a-n-n-y").
-    body = _GAP.join(f'{re.escape(char)}+' for char in term)
+    parts = []
+    for char, group in groupby(term):
+        count = sum(1 for _ in group)
+        esc = re.escape(char)
+        if count == 1:
+            parts.append(f'{esc}+')
+        else:
+            parts.append(f'{esc}(?:{_GAP}{esc}){{{count - 1},}}')
+    body = _GAP.join(parts)
     # Allow a plural/verb 's' tail ("k1kes", "retards") within the boundary.
     tail = r'(?:' + _GAP + r's+)?'
     return re.compile(_BOUNDARY_START + body + tail + _BOUNDARY_END), True

@@ -270,3 +270,16 @@ def test_operator_blocklist_fails_closed_on_fifo_symlink_oversize_and_bad_utf8(m
 
     bl.write_bytes(b'\xff\xfe')
     assert find_blocked_terms('harmless text') == ['operator-blocklist-unreadable']
+
+
+def test_operator_blocklist_repeated_chars_has_no_regex_backtracking(monkeypatch, tmp_path):
+    import time
+    from ai.guardrails import find_blocked_terms
+
+    monkeypatch.setenv('DATA_DIR', str(tmp_path))
+    (tmp_path / 'blocklist.txt').write_text('a' * 16 + '\n', encoding='utf-8')
+    started = time.monotonic()
+    assert find_blocked_terms('a' * 28 + 'b') == []
+    elapsed = time.monotonic() - started
+    assert elapsed < 0.25, f'regex matching took too long: {elapsed:.3f}s'
+    assert find_blocked_terms('a' * 16) == ['a' * 16]

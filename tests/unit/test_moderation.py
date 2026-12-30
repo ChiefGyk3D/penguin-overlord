@@ -93,12 +93,14 @@ def test_parse_guard_unsafe_maps_hate():
     assert r.category == 'hate_speech'
     assert r.suggested_action == 'review'
     assert r.confidence > 0
+    assert r.guard_codes == ('S10',)
 
 
 def test_parse_guard_unsafe_multiple_codes_first_mapped_wins():
     r = parse_moderation_response("unsafe\nS6,S11")
     assert not r.is_safe
     assert r.category == 'self_harm'  # S6 unmapped, S11 maps
+    assert r.guard_codes == ('S6', 'S11')
 
 
 def test_parse_guard_unsafe_unmapped_code_forces_review():
@@ -204,9 +206,29 @@ def test_pii_discord_markup_is_stripped():
 
 
 def test_pii_digit_runs_are_not_phone_numbers():
-    # Discord snowflakes used to match the phone regex.
+    # Discord snowflakes, Unix timestamps, and Amazon 3-7 splits must not match phone.
     assert pre_scan_pii("the bot id is 123456789012345678") == []
     assert pre_scan_pii("snowflake 1018563764662046750") == []
+    assert pre_scan_pii("timestamp 1700000000") == []
+    assert pre_scan_pii("order 123-4567890") == []
+    assert pre_scan_pii("id 123-4567890-1234567") == []
+
+
+def test_pii_urls_and_fenced_code_blocks_do_not_false_positive():
+    # Amazon qid= and 3-7-7 path IDs, Fediverse URLs, and bash prompts in
+    # fenced code blocks must not flag as phone or email PII.
+    for text in (
+        "https://www.amazon.com/dp/B0EXAMPLE1?qid=1700000000&sr=8-1",
+        "https://www.amazon.com/gp/product/123-4567890-1234567",
+        "https://infosec.exchange/@exampleuser@mastodon.social",
+        "```bash\nuser@web01.example:/var/www/html$ ls -la\n```",
+    ):
+        assert pre_scan_pii(text) == [], text
+    # Real phones and emails outside URLs/code blocks still trigger
+    assert 'phone' in pre_scan_pii("call 555-123-4567 or (555) 123-4567")
+    assert 'phone' in pre_scan_pii("reach me at +1 555.123.4567")
+    assert 'phone' in pre_scan_pii("alt format (555)123-4567")
+    assert 'email' in pre_scan_pii("```bash\nuser@host.local:/tmp$\n```\nmail me at alice@example.com")
 
 
 def test_alert_confidence_floor_mutes_low_confidence_only():
@@ -461,16 +483,61 @@ async def test_denylist_hit_never_cleared_by_second_opinion(monkeypatch):
     assert len(manager.calls) == 1          # no second look at all
 
 
-async def test_guard_doxxing_flag_not_second_guessed(monkeypatch):
-    # Categories outside SECOND_OPINION_CATEGORIES (doxxing S7, etc.) go
-    # straight to review — gemma is only trusted on hate/harassment.
+@pytest.mark.parametrize('code,expected_category', [
+    ('S1', 'violence'),
+    ('S7', 'doxxing'),
+    ('S11', 'self_harm'),
+    ('S4', 'sexual_content'),
+])
+async def test_strict_guard_categories_require_090_confidence_to_clear(monkeypatch, code, expected_category):
+    # Life-safety and CSAM (S4) guard flags are sanity-checked by the second
+    # model, but require >= 0.90 confidence to clear (0.85 keeps the alert).
     monkeypatch.setenv('AI_MODERATION_MODEL', 'llama-guard3:8b')
     monkeypatch.setenv('AI_MODERATION_SECOND_MODEL', 'gemma4:12b')
-    manager = TwoStageManager('unsafe\nS7', SECOND_SAFE)
-    analyzer = ModerationAnalyzer(manager)
-    r = await analyzer.analyze('john lives at 12 elm street', 'x')
-    assert not r.is_safe and r.category == 'doxxing'
-    assert len(manager.calls) == 1
+
+    below_strict = SECOND_SAFE.replace('0.95', '0.85')
+    manager_keep = TwoStageManager(f'unsafe\n{code}', below_strict)
+    r_keep = await ModerationAnalyzer(manager_keep).analyze('some flagged message', 'x')
+    assert not r_keep.is_safe and r_keep.category == expected_category
+    assert len(manager_keep.calls) == 2
+
+    at_strict = SECOND_SAFE.replace('0.95', '0.90')
+    manager_clear = TwoStageManager(f'unsafe\n{code}', at_strict)
+    r_clear = await ModerationAnalyzer(manager_clear).analyze('some benign message', 'x')
+    assert r_clear.is_safe
+    assert f'guard {expected_category} flag cleared by second opinion' in r_clear.reason
+    assert len(manager_clear.calls) == 2
+
+
+@pytest.mark.parametrize('code,expected_category', [
+    ('S3', 'sexual_content'),
+    ('S12', 'sexual_content'),
+    ('S5', 'harassment'),
+    ('S10', 'hate_speech'),
+    ('S8', 'unknown'),
+])
+async def test_standard_guard_categories_clear_at_080_confidence(monkeypatch, code, expected_category):
+    # Non-S4 sexual_content, hate_speech, harassment, and unknown clear at >= 0.80.
+    monkeypatch.setenv('AI_MODERATION_MODEL', 'llama-guard3:8b')
+    monkeypatch.setenv('AI_MODERATION_SECOND_MODEL', 'gemma4:12b')
+
+    below = SECOND_SAFE.replace('0.95', '0.79')
+    r_keep = await ModerationAnalyzer(TwoStageManager(f'unsafe\n{code}', below)).analyze('msg', 'x')
+    assert not r_keep.is_safe and r_keep.category == expected_category
+
+    at_bar = SECOND_SAFE.replace('0.95', '0.80')
+    r_clear = await ModerationAnalyzer(TwoStageManager(f'unsafe\n{code}', at_bar)).analyze('msg', 'x')
+    assert r_clear.is_safe
+
+
+async def test_guard_s4_in_multi_code_verdict_enforces_strict_bar(monkeypatch):
+    # Multi-code verdict carrying S4 still gets the 0.90 bar even when S12 is listed first.
+    monkeypatch.setenv('AI_MODERATION_MODEL', 'llama-guard3:8b')
+    monkeypatch.setenv('AI_MODERATION_SECOND_MODEL', 'gemma4:12b')
+    below_strict = SECOND_SAFE.replace('0.95', '0.85')
+    r = await ModerationAnalyzer(TwoStageManager('unsafe\nS12,S4', below_strict)).analyze('msg', 'x')
+    assert not r.is_safe and r.category == 'sexual_content'
+    assert 'S4' in r.guard_codes
 
 
 async def test_guard_flag_kept_without_second_model(monkeypatch):
@@ -538,6 +605,27 @@ async def test_analyzer_denylist_overrides_model_safe_verdict():
     assert not result.is_safe
     assert result.category == 'hate_speech'
     assert result.confidence >= 0.95
+    assert result.suggested_action == 'review'
+
+
+async def test_analyzer_denylist_overrides_guard_safe_sets_review_action(monkeypatch):
+    monkeypatch.setenv('AI_MODERATION_MODEL', 'llama-guard3:8b')
+    analyzer = ModerationAnalyzer(StubManager("safe"))
+    result = await analyzer.analyze("you people are all k1kes", "someone")
+    assert not result.is_safe
+    assert result.denylist_hit is True
+    assert result.category == 'hate_speech'
+    assert result.confidence >= 0.95
+    assert result.suggested_action == 'review'
+
+
+def test_moderation_system_prompt_calibration_guidelines():
+    from ai.features.moderation import MODERATION_SYSTEM_PROMPT
+    assert 'Counter-speech' in MODERATION_SYSTEM_PROMPT
+    assert 'Hebrew or Yiddish names' in MODERATION_SYSTEM_PROMPT
+    assert 'spicy-food hyperbole' in MODERATION_SYSTEM_PROMPT
+    assert 'klipy' in MODERATION_SYSTEM_PROMPT and 'tenor' in MODERATION_SYSTEM_PROMPT
+    assert 'giphy' in MODERATION_SYSTEM_PROMPT and 'loli' in MODERATION_SYSTEM_PROMPT
 
 
 # -- database ---------------------------------------------------------------

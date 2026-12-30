@@ -69,6 +69,7 @@ def test_minimal_env_loads_with_features_off():
     assert config.ai.enabled is False
     assert config.moderation.enabled is False
     assert config.moderation.dry_run is True
+    assert config.moderation.ignore_moderators is True
     assert config.greeter.enabled is False
     assert config.helper.enabled is False
     assert config.role_picker.enabled is False
@@ -623,3 +624,13 @@ def test_banter_roast_knobs_fall_back_to_defaults_in_lenient_load():
     from utils.config import load_section
     b = load_section('banter', {'ARCH_BANTER_DUP_THRESHOLD': '9', 'ARCH_BANTER_MAX_TOKENS': 'lots'})
     assert b.roast_dup_threshold == 0.6 and b.roast_max_tokens == 80
+
+
+def test_mod_ignore_moderators_parses_and_validates():
+    assert _load().moderation.ignore_moderators is True
+    assert _load(MOD_IGNORE_MODERATORS='false').moderation.ignore_moderators is False
+    assert _load(MOD_IGNORE_MODERATORS='0').moderation.ignore_moderators is False
+    assert _load(MOD_IGNORE_MODERATORS='true').moderation.ignore_moderators is True
+    message = _problems(MOD_IGNORE_MODERATORS='maybe')
+    assert 'MOD_IGNORE_MODERATORS' in message
+    assert 'true/false' in message

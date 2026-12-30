@@ -969,7 +969,7 @@ def test_settings_come_from_the_bots_typed_config(monkeypatch):
         MOD_TRUSTED_ROLES=str(PING_ROLE), MOD_MEMBER_DAYS='12',
         MOD_VETERAN_DAYS='300', MOD_RECLAIMED_TIERS='veteran',
         MOD_PROFILE='cybersecurity', MOD_REVIEW_VOTES='2',
-        MOD_LENIENCY_MAX_CONFIDENCE='0.8',
+        MOD_LENIENCY_MAX_CONFIDENCE='0.8', MOD_IGNORE_MODERATORS='false',
     )
     cog = AIModeration(bot=bot)
     assert cog.enabled is True and cog.dry_run is False
@@ -981,6 +981,7 @@ def test_settings_come_from_the_bots_typed_config(monkeypatch):
     assert cog.alert_channel_id == ALERT_CHANNEL and cog.ping_role_id == PING_ROLE
     assert cog.watched_channels == {WATCHED_CHANNEL}
     assert cog.ignored_roles == {PING_ROLE} and cog.trusted_roles == {PING_ROLE}
+    assert cog.ignore_moderators is False
     assert cog.member_days == 12 and cog.veteran_days == 300
     assert cog.reclaimed_tiers == {'veteran'}
     assert cog.review_votes == 2 and cog.leniency_max_confidence == 0.8
@@ -997,3 +998,102 @@ def test_moderation_stays_off_without_watched_channels():
     cog = AIModeration(bot=bot_with_config(MOD_ENABLED='true',
                                            MOD_ALERT_CHANNEL_ID=str(ALERT_CHANNEL)))
     assert cog.enabled is False
+
+
+# -- automatic Discord moderator exemption -----------------------------------
+
+def _make_member_message(content='hello there friends', *,
+                         moderate_members=False, administrator=False,
+                         roles=()):
+    from unittest.mock import MagicMock
+
+    member = MagicMock(spec=discord.Member)
+    member.id = 222
+    member.bot = False
+    member.name = 'moduser'
+    member.display_name = 'moduser'
+    member.mention = '<@222>'
+    member.roles = [types.SimpleNamespace(id=r) for r in roles]
+    member.guild_permissions = types.SimpleNamespace(
+        moderate_members=moderate_members,
+        administrator=administrator,
+    )
+    channel = types.SimpleNamespace(
+        id=WATCHED_CHANNEL, name='general', mention='<#chan>',
+    )
+    return types.SimpleNamespace(
+        id=999, content=content, author=member, channel=channel,
+        guild=types.SimpleNamespace(id=42, name='TestGuild'),
+        jump_url='https://x/1',
+    )
+
+
+def test_moderator_and_admin_exempt_by_default():
+    cog = AIModeration(bot=bot_with_config(
+        MOD_ENABLED='true',
+        MOD_ALERT_CHANNEL_ID=str(ALERT_CHANNEL),
+        MOD_CHANNELS=str(WATCHED_CHANNEL),
+    ))
+    assert cog.ignore_moderators is True
+    assert cog._eligible(_make_member_message(moderate_members=True)) is False
+    assert cog._eligible(_make_member_message(administrator=True)) is False
+    assert cog._eligible(_make_member_message()) is True
+
+
+def test_moderator_scanned_when_ignore_moderators_disabled():
+    cog = AIModeration(bot=bot_with_config(
+        MOD_ENABLED='true',
+        MOD_ALERT_CHANNEL_ID=str(ALERT_CHANNEL),
+        MOD_CHANNELS=str(WATCHED_CHANNEL),
+        MOD_IGNORE_MODERATORS='false',
+        MOD_IGNORED_ROLES=str(PING_ROLE),
+    ))
+    assert cog.ignore_moderators is False
+    assert cog._eligible(_make_member_message(moderate_members=True)) is True
+    assert cog._eligible(_make_member_message(administrator=True)) is True
+    # Explicit ignored_roles still exempts members
+    assert cog._eligible(
+        _make_member_message(moderate_members=True, roles=[PING_ROLE])
+    ) is False
+
+
+async def test_moderator_edit_exempt_when_ignore_moderators_enabled():
+    cog = AIModeration(bot=bot_with_config(
+        MOD_ENABLED='true',
+        MOD_ALERT_CHANNEL_ID=str(ALERT_CHANNEL),
+        MOD_CHANNELS=str(WATCHED_CHANNEL),
+    ))
+    cog.analyzer = RecordingAnalyzer(SAFE_RESULT)
+    scans = []
+
+    async def record(message, content, edited=False):
+        scans.append((content, edited))
+    cog._scan_message = record
+
+    mod_msg = _make_member_message('edited text here', moderate_members=True)
+    await cog.on_raw_message_edit(make_edit_payload('edited text here', message=mod_msg))
+    assert scans == []
+
+
+async def test_arch_banter_still_roasts_moderators(tmp_path, monkeypatch):
+    # Moderators are exempt from moderation alerts by default, but banter
+    # cogs must remain unaffected so moderators stay 100% roastable.
+    from cogs.arch_banter import ArchBanter
+
+    monkeypatch.setattr(
+        'cogs.arch_banter.state_path',
+        lambda name: tmp_path / name,
+    )
+    bot = bot_with_config(MOD_IGNORE_MODERATORS='true')
+    banter = ArchBanter(bot=bot)
+
+    sent = []
+
+    async def fake_send(content, **kw):
+        sent.append(content)
+
+    msg = _make_member_message('I use Arch btw', moderate_members=True, administrator=True)
+    msg.channel.send = fake_send
+    await banter.on_message(msg)
+    assert len(sent) == 1
+    assert '<@222>' in sent[0]

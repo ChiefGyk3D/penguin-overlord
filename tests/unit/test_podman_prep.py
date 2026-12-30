@@ -22,7 +22,10 @@ MAIN_QUADLET = PODMAN_DIR / "penguin-overlord.container"
 NEWS_QUADLET = PODMAN_DIR / "penguin-news@.container"
 NEWS_TIMER = PODMAN_DIR / "penguin-news@.timer"
 PODMAN_DOC = REPO_ROOT / "docs" / "deployment" / "PODMAN.md"
-QUADLET_BIN = Path("/usr/libexec/podman/quadlet")
+QUADLET_CANDIDATES = (
+    Path("/usr/libexec/podman/quadlet"),
+    Path("/usr/lib/systemd/system-generators/podman-system-generator"),
+)
 
 # Matches RFC 1918 private IPv4 addresses (10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16).
 _RFC1918_RE = re.compile(
@@ -211,11 +214,12 @@ def test_entrypoint_mentions_docker_and_podman_and_passes_syntax_checks():
 
 
 def test_quadlet_generator_dryrun_when_installed():
-    if not QUADLET_BIN.is_file():
+    quadlet_bin = next((p for p in QUADLET_CANDIDATES if p.is_file()), None)
+    if quadlet_bin is None:
         pytest.skip("podman quadlet generator not installed on this host")
 
     ver_proc = subprocess.run(
-        [str(QUADLET_BIN), "-version"],
+        [str(quadlet_bin), "-version"],
         capture_output=True,
         text=True,
         timeout=15,
@@ -228,7 +232,7 @@ def test_quadlet_generator_dryrun_when_installed():
     env = os.environ.copy()
     env["QUADLET_UNIT_DIRS"] = str(PODMAN_DIR)
     proc = subprocess.run(
-        [str(QUADLET_BIN), "-dryrun", "-user", "-no-kmsg-log"],
+        [str(quadlet_bin), "-dryrun", "-user", "-no-kmsg-log"],
         capture_output=True,
         text=True,
         env=env,

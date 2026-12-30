@@ -55,12 +55,20 @@ chmod 600 ~/penguin-overlord/.env
 # Option A: if your Docker setup uses a host bind mount (~/penguin-overlord/data):
 cp -a ~/penguin-overlord/data ~/penguin-overlord/data.pre-podman.bak
 
-# Option B: if your Docker setup uses the named volume (penguin-overlord_penguin-data):
-docker run --rm \
-  -v penguin-overlord_penguin-data:/src:ro \
-  -v "${HOME}/penguin-overlord:/backup" \
-  docker.io/library/alpine:latest \
-  tar -czf /backup/data.pre-podman.tar.gz -C /src .
+# Option B: if your Docker setup uses a named volume (verify exact name first;
+# passing a nonexistent name to `docker run -v` would create an empty volume):
+docker volume ls --filter name=penguin
+VOLUME_NAME=penguin-overlord_penguin-data
+docker volume inspect "$VOLUME_NAME" >/dev/null
+(
+  umask 077
+  docker run --rm \
+    -v "${VOLUME_NAME}:/src:ro" \
+    -v "${HOME}/penguin-overlord:/backup" \
+    docker.io/library/alpine:latest \
+    tar -czf /backup/data.pre-podman.tar.gz -C /src .
+)
+chmod 600 ~/penguin-overlord/data.pre-podman.tar.gz
 ```
 
 ## 3. UID/GID 999:999 Ownership and SELinux `:z`
@@ -290,10 +298,14 @@ podman pull ghcr.io/chiefgyk3d/penguin-overlord:latest
 ### Step C: Stop Rootful Docker Units and Start Quadlet
 
 ```bash
-# Stop and disable the legacy rootful Docker service (and timers, if installed)
+# Stop and disable the legacy rootful Docker service and all penguin timers
+# (checks both loaded units and enabled unit files, skipping bare templates).
 sudo systemctl disable --now penguin-overlord.service
-for unit in $(systemctl list-units --type=timer --all 'penguin-*.timer' --no-legend --plain | awk '{print $1}'); do
-  sudo systemctl disable --now "$unit"
+{
+  systemctl list-units --type=timer --all 'penguin-*.timer' --no-legend --plain | awk '{print $1}'
+  systemctl list-unit-files 'penguin-*.timer' --state=enabled --no-legend | awk '$1 !~ /@\.timer$/ {print $1}'
+} | sort -u | while read -r unit; do
+  [ -n "$unit" ] && sudo systemctl disable --now "$unit"
 done
 
 # Fix data ownership for your unprivileged user
@@ -339,10 +351,17 @@ Confirm in Discord that the bot responds to `/help` (or `!help`) and no
 If anything fails during cutover, revert cleanly to the previous Docker unit:
 
 ```bash
-# 1. Stop Quadlet user service and any enabled instantiated user timers
+# 1. Stop Quadlet user service and disable all loaded or enabled user timers
+# (including instantiated template symlinks under timers.target.wants/).
 systemctl --user stop penguin-overlord.service
-for unit in $(systemctl --user list-units --type=timer --all 'penguin-*.timer' --no-legend --plain | awk '{print $1}'); do
-  systemctl --user disable --now "$unit"
+{
+  systemctl --user list-units --type=timer --all 'penguin-*.timer' --no-legend --plain | awk '{print $1}'
+  systemctl --user list-unit-files 'penguin-*.timer' --state=enabled --no-legend | awk '$1 !~ /@\.timer$/ {print $1}'
+  for link in ~/.config/systemd/user/timers.target.wants/penguin-*.timer; do
+    [ -e "$link" ] || [ -L "$link" ] && basename "$link"
+  done
+} | sort -u | while read -r unit; do
+  [ -n "$unit" ] && systemctl --user disable --now "$unit"
 done
 
 # 2. Move Quadlet files out of the active directory and reload

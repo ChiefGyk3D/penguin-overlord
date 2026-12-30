@@ -220,7 +220,8 @@ class ArchBanter(commands.Cog):
         # even when the AI path is on and would otherwise always answer.
         joke = None
         used_ai = False
-        extra_terms = None
+        unloaded = object()
+        extra_terms = unloaded
         if distro == 'arch' and self.HOUSE_JOKES and random.random() < self.HOUSE_JOKE_CHANCE:
             extra_terms = _load_operator_blocklist()
             if extra_terms is None:
@@ -248,11 +249,11 @@ class ArchBanter(commands.Cog):
                 joke = None
 
         if not joke:
-            if extra_terms is None:
+            if extra_terms is unloaded:
                 extra_terms = _load_operator_blocklist()
-                if extra_terms is None:
-                    logger.warning("Operator blocklist unreadable; skipping static banter reply")
-                    return
+            if extra_terms is None:
+                logger.warning("Operator blocklist unreadable; skipping static banter reply")
+                return
             jokes = self.ARCH_JOKES if distro == 'arch' else self.NIX_JOKES
             # Pick a random joke that hasn't been used recently
             available_jokes = [j for j in jokes if j not in self.recent_jokes]

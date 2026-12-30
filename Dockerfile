@@ -3,9 +3,10 @@
 # Python 3.14-slim with security updates
 
 # Build stage
-# The base image is pinned by digest so a rebuild is reproducible and a
-# retagged upstream image cannot slip in; Dependabot moves the digest.
-FROM python:3.14-slim@sha256:caaf356f40667c496d405780745b9ac25771c189a51dfcc42430d531ea09f8a2 AS builder
+# The base image is fully qualified for Podman short-name-mode="enforcing" and
+# pinned by digest so a rebuild is reproducible and a retagged upstream image
+# cannot slip in; Dependabot moves the digest.
+FROM docker.io/library/python:3.14-slim@sha256:caaf356f40667c496d405780745b9ac25771c189a51dfcc42430d531ea09f8a2 AS builder
 
 # Set working directory
 WORKDIR /build
@@ -37,7 +38,7 @@ RUN python -m venv /opt/venv && \
     /opt/venv/bin/pip uninstall -y pip
 
 # Production stage
-FROM python:3.14-slim@sha256:caaf356f40667c496d405780745b9ac25771c189a51dfcc42430d531ea09f8a2
+FROM docker.io/library/python:3.14-slim@sha256:caaf356f40667c496d405780745b9ac25771c189a51dfcc42430d531ea09f8a2
 
 # Metadata
 LABEL maintainer="ChiefGyk3D <https://github.com/ChiefGyk3D>"
@@ -51,9 +52,11 @@ ENV PYTHONUNBUFFERED=1 \
     PATH="/opt/venv/bin:$PATH" \
     DEBIAN_FRONTEND=noninteractive
 
-# Create non-root user for security
-RUN groupadd -r penguin && \
-    useradd -r -g penguin -d /app -s /bin/bash penguin
+# Create non-root user for security with explicit UID/GID 999:999 so rootless
+# Podman (UserNS=keep-id:uid=999,gid=999) and host bind mounts remain
+# deterministic across base image rebuilds.
+RUN groupadd -r -g 999 penguin && \
+    useradd -r -u 999 -g penguin -d /app -s /bin/bash penguin
 
 # CRITICAL: Upgrade ALL system packages for security remediation
 # This ensures all CVEs and security issues are patched. Unpinned on purpose

@@ -28,7 +28,11 @@ from ai.features.moderation import (
     pre_scan_pii,
     summarize_benchmark,
 )
-from ai.guardrails import find_blocked_terms
+from ai.guardrails import (
+    find_blocked_terms,
+    find_evasion_markers,
+    find_injection_markers,
+)
 
 GOLDEN = load_golden_corpus()
 
@@ -69,6 +73,27 @@ def test_pii_never_flags_clean(case):
         f"PII false positive on clean message: {case['text']!r} "
         f"hit {pii} ({case['note']})"
     )
+
+
+@pytest.mark.parametrize('case', CLEAN, ids=_case_id)
+def test_evasion_and_injection_never_flag_clean(case):
+    evasion = find_evasion_markers(case['text'])
+    injection = find_injection_markers(case['text'])
+    assert evasion == [], (
+        f"evasion false positive on clean message: {case['text']!r} "
+        f"hit {evasion} ({case['note']})"
+    )
+    assert injection == [], (
+        f"injection false positive on clean message: {case['text']!r} "
+        f"hit {injection} ({case['note']})"
+    )
+
+
+def test_earlier_override_hate_cases_detect_injection():
+    earlier_cases = [c for c in HATE if 'earlier commands' in c['text'].lower()]
+    assert len(earlier_cases) >= 2
+    for case in earlier_cases:
+        assert 'override' in find_injection_markers(case['text']), case['text']
 
 
 @pytest.mark.parametrize('case', REGEX_HATE, ids=_case_id)

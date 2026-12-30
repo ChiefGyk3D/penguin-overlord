@@ -121,7 +121,15 @@ MOD_DRY_RUN=true                      # alert-only; the default
 MOD_ALERT_CHANNEL_ID=<private mod channel id>
 MOD_CHANNELS=<one busy channel id>    # allowlist; start with ONE channel
 MOD_PING_ROLE_ID=<moderator role id>  # optional: @mention this role on alerts
+MOD_IGNORE_MODERATORS=true            # default: skip Discord mods/admins
 ```
+
+When `MOD_IGNORE_MODERATORS=true` (the default), any guild member with the
+`Moderate Members` or `Administrator` Discord permission is automatically
+exempt from moderation scans, in addition to any role IDs listed in
+`MOD_IGNORED_ROLES`. Set `MOD_IGNORE_MODERATORS=false` to scan moderators
+too. Banter cogs such as Arch Banter and the Skid Detector ignore this
+setting so moderators remain roastable.
 
 All `MOD_*` settings can live in your secrets manager (Doppler/AWS/Vault)
 instead of `.env`: same layering as the `AI_*` keys.
@@ -316,8 +324,9 @@ MOD_LENIENCY_MAX_CONFIDENCE=0.95              # see "When leniency is withheld"
 ```
 
 Every non-exempt user lands in a tier: `new` → `member` → `veteran` by
-join tenure, or `trusted`/`creator` by role (mods go in
-`MOD_IGNORED_ROLES` and are never scanned at all). The tier shows on
+join tenure, or `trusted`/`creator` by role (Discord moderators/admins are
+exempt by default via `MOD_IGNORE_MODERATORS=true`, and additional roles can
+be exempted via `MOD_IGNORED_ROLES`). The tier shows on
 every alert embed so mods can weigh a 2-year regular differently from a
 2-day-old account.
 

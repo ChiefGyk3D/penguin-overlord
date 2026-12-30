@@ -244,6 +244,7 @@ class ModerationConfig:
     ping_role_id: Optional[int] = None
     channels: frozenset[int] = frozenset()
     ignored_roles: frozenset[int] = frozenset()
+    ignore_moderators: bool = True
     trusted_roles: frozenset[int] = frozenset()
     creator_roles: frozenset[int] = frozenset()
     member_days: int = 30
@@ -747,6 +748,7 @@ def _load_moderation(r: _Reader) -> ModerationConfig:
         ping_role_id=r.snowflake('MOD_PING_ROLE_ID'),
         channels=r.snowflakes('MOD_CHANNELS'),
         ignored_roles=r.snowflakes('MOD_IGNORED_ROLES'),
+        ignore_moderators=r.bool('MOD_IGNORE_MODERATORS', True),
         trusted_roles=r.snowflakes('MOD_TRUSTED_ROLES'),
         creator_roles=r.snowflakes('MOD_CREATOR_ROLES'),
         member_days=r.int('MOD_MEMBER_DAYS', 30),

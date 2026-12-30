@@ -437,3 +437,51 @@ def test_clean_http_url_rejects_malformed_and_markdown_breakout():
     clean2, problem2 = _submit(title='Good Con\n#999 **Forged**', city='Detroit\r\nMI')
     assert problem2 is None
     assert '\n' not in clean2['title'] and '\r' not in clean2['city']
+
+
+# -- auto-location enrichment (#290) ------------------------------------------
+
+@pytest.mark.parametrize('title, tz, expected', [
+    ('BSides Detroit 2027', 'America/Detroit', ('Detroit', 'US-MI', 'US', 'regional')),
+    ('DEF CON Training Singapore', 'Asia/Singapore', ('Singapore', None, 'SG', 'national')),
+    ('BSides Zurich 2027', 'Europe/Zurich', ('Zurich', None, 'CH', 'national')),
+    ('BSidesSF 2027', 'America/Los_Angeles', ('San Francisco', 'US-CA', 'US', 'regional')),
+    ('Ohio LinuxFest 2027', 'America/New_York', ('Ohio', 'US-OH', 'US', 'regional')),
+    ('Unnamed Dubai Event', 'Asia/Dubai', ('Dubai', None, 'AE', 'national')),
+    ('Unnamed Swiss Summit', 'Europe/Zurich', ('Zurich', None, 'CH', 'national')),
+    ('Unnamed SG Con', 'Asia/Singapore', ('Singapore', None, 'SG', 'national')),
+])
+def test_infer_location_matches_title_and_unambiguous_timezone(title, tz, expected):
+    assert el.infer_location(title, tz, regions=el.load_regions()) == expected
+
+
+@pytest.mark.parametrize('title, tz', [
+    ('DEF CON 34', 'America/Los_Angeles'),
+    ('GrrCON', 'America/Detroit'),
+    ('Mystery Con 2027', 'America/New_York'),
+    ('Unknown German Con', 'Europe/Berlin'),
+    ('Unknown UK Con', 'Europe/London'),
+    ('Unknown Con', 'UTC'),
+])
+def test_infer_location_leaves_ambiguous_titles_and_zones_unset(title, tz):
+    assert el.infer_location(title, tz, regions=el.load_regions()) is None
+
+
+def test_infer_location_disambiguates_shared_city_names_by_timezone():
+    regions = el.load_regions()
+    assert el.infer_location('BSides Birmingham 2027', 'Europe/London', regions=regions) == (
+        'Birmingham', None, 'GB', 'national'
+    )
+    assert el.infer_location('BSides Birmingham 2027', 'America/Chicago', regions=regions) == (
+        'Birmingham', 'US-AL', 'US', 'regional'
+    )
+    assert el.infer_location('BSides London 2027', 'America/Toronto', regions=regions) == (
+        'London', 'CA-ON', 'CA', 'regional'
+    )
+    assert el.infer_location('BSides London 2027', 'Europe/London', regions=regions) == (
+        'London', None, 'GB', 'national'
+    )
+    # Incompatible or missing timezone for an ambiguous city leaves location unset.
+    assert el.infer_location('BSides London 2027', 'America/Los_Angeles', regions=regions) is None
+    assert el.infer_location('BSides Birmingham 2027', 'America/New_York', regions=regions) is None
+    assert el.infer_location('BSides London 2027', None, regions=regions) is None

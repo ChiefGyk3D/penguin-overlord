@@ -38,6 +38,7 @@ _INHERIT = object()   # "use the feature's own value" (None means "send nothing"
 # events are never allowed here.
 REMOTE_EXTRACT_FEATURES = frozenset({
     'remote_extract',
+    'events_extract',
     'events_discovery',
     'events_verify',
 })

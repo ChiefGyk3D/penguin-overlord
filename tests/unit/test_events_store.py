@@ -37,14 +37,92 @@ def event(**over):
     return base
 
 
-async def test_schema_is_v3_with_events_tables(store):
+async def test_schema_is_v4_with_events_tables_and_cfp_columns(store):
     cursor = await store.db.conn.execute('SELECT version FROM schema_version')
-    assert (await cursor.fetchone())['version'] == 3
+    assert (await cursor.fetchone())['version'] == 4
     cursor = await store.db.conn.execute(
         "SELECT name FROM sqlite_master WHERE type='table' ORDER BY name")
     names = {row['name'] for row in await cursor.fetchall()}
     assert {'events', 'event_reminders', 'event_proposals', 'event_audit',
             'event_discovery_runs', 'ai_key_usage'} <= names
+    col_cur = await store.db.conn.execute('PRAGMA table_info(events)')
+    cols = {row[1] for row in await col_cur.fetchall()}
+    assert {'cfp_url', 'cfp_close_date', 'ticket_url'} <= cols
+
+
+async def test_v3_database_migrates_to_v4_preserving_existing_events(tmp_path):
+    import sqlite3
+    path = str(tmp_path / 'v3.db')
+    conn = sqlite3.connect(path)
+    conn.executescript("""
+        CREATE TABLE schema_version (version INTEGER NOT NULL);
+        INSERT INTO schema_version VALUES (3);
+        CREATE TABLE events (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            guild_id INTEGER NOT NULL,
+            title TEXT NOT NULL,
+            fingerprint TEXT NOT NULL,
+            topic TEXT NOT NULL,
+            start_date TEXT NOT NULL,
+            end_date TEXT NOT NULL,
+            start_time TEXT,
+            timezone TEXT,
+            date_status TEXT NOT NULL,
+            city TEXT,
+            region_code TEXT,
+            country_code TEXT,
+            scope TEXT NOT NULL DEFAULT 'regional',
+            url TEXT,
+            notes TEXT,
+            recurrence TEXT NOT NULL DEFAULT 'none',
+            parent_event_id INTEGER,
+            status TEXT NOT NULL,
+            provenance TEXT NOT NULL,
+            submitted_by INTEGER,
+            source_url TEXT,
+            source_note TEXT,
+            ai_relevance TEXT,
+            review_message_id INTEGER,
+            decided_by INTEGER,
+            decided_at TEXT,
+            reject_reason TEXT,
+            last_verified_at TEXT,
+            created_at TEXT NOT NULL,
+            updated_at TEXT NOT NULL
+        );
+        INSERT INTO events (
+            guild_id, title, fingerprint, topic, start_date, end_date,
+            date_status, city, region_code, country_code, scope, url,
+            status, provenance, created_at, updated_at
+        ) VALUES (
+            1, 'Legacy Con', 'legacy con:2027', 'cyber', '2027-08-01', '2027-08-02',
+            'confirmed', 'Detroit', 'US-MI', 'US', 'regional', 'https://legacy.example',
+            'approved', 'calendar', '2026-12-01T00:00:00+00:00', '2026-12-01T00:00:00+00:00'
+        );
+    """)
+    conn.commit()
+    conn.close()
+
+    db = database.ModerationDatabase(path=path)
+    await db.connect()
+    try:
+        cur = await db.conn.execute('SELECT version FROM schema_version')
+        assert (await cur.fetchone())['version'] == 4
+        migrated_store = EventsStore(db)
+        row = await migrated_store.get(1)
+        assert row is not None and row['title'] == 'Legacy Con'
+        assert row['cfp_url'] is None and row['cfp_close_date'] is None and row['ticket_url'] is None
+        updated = await migrated_store.update(
+            1,
+            {'cfp_url': 'https://legacy.example/cfp', 'cfp_close_date': '2027-05-01',
+             'ticket_url': 'https://legacy.example/tickets'},
+            actor_id=7,
+        )
+        assert updated['cfp_url'] == 'https://legacy.example/cfp'
+        assert updated['cfp_close_date'] == '2027-05-01'
+        assert updated['ticket_url'] == 'https://legacy.example/tickets'
+    finally:
+        await db.close()
 
 
 async def test_insert_returns_id_and_writes_audit(store):
@@ -398,3 +476,180 @@ async def test_confirm_dates_is_atomic_and_rejects_inactive_rows(store):
     assert outcome == 'inactive' and row['status'] == 'rejected'
     assert (await store.get(rej_id))['date_status'] == 'estimated'
     assert (await store.confirm_dates(99999, moderator_id=7)) == ('missing', None)
+
+
+# -- verification, proposals, and CFP queries ---------------------------------
+
+async def test_due_for_verification_prioritizes_estimated_and_respects_stale_days(store):
+    from datetime import datetime, timezone
+    now = datetime(2026, 9, 3, 12, 0, tzinfo=timezone.utc)
+    confirmed_id = await store.insert(
+        event(title='Confirmed Con', fingerprint='confirmed con:2026', start_date='2026-10-01',
+              end_date='2026-10-02', status='approved', date_status='confirmed'),
+        actor_id=0, action='import',
+    )
+    estimated_id = await store.insert(
+        event(title='Estimated Con', fingerprint='estimated con:2026', start_date='2026-11-01',
+              end_date='2026-11-02', status='approved', date_status='estimated'),
+        actor_id=0, action='import',
+    )
+    fresh_id = await store.insert(
+        event(title='Fresh Con', fingerprint='fresh con:2026', start_date='2026-10-15',
+              end_date='2026-10-15', status='approved', last_verified_at='2026-08-20T00:00:00+00:00'),
+        actor_id=0, action='import',
+    )
+    no_url_id = await store.insert(
+        event(title='No URL Con', fingerprint='no url con:2026', start_date='2026-10-20',
+              end_date='2026-10-20', status='approved', url=None),
+        actor_id=0, action='import',
+    )
+    due = await store.due_for_verification(limit=25, stale_days=30, today='2026-09-03', now=now)
+    assert [r['id'] for r in due] == [estimated_id, confirmed_id]
+    assert fresh_id not in [r['id'] for r in due]
+    assert no_url_id not in [r['id'] for r in due]
+
+    marked = await store.mark_verified(confirmed_id)
+    assert marked['last_verified_at'] is not None
+    assert (await store.audit_rows(confirmed_id))[-1]['action'] == 'verify_match'
+
+
+async def test_proposals_insert_dedupe_and_atomic_apply_and_ignore(store):
+    eid = await store.insert(
+        event(title='GrrCON', fingerprint='grrcon:2026', start_date='2026-09-24', end_date='2026-09-25',
+              status='approved', date_status='estimated'),
+        actor_id=0, action='import',
+    )
+    pid = await store.insert_proposal(
+        eid,
+        {'start_date': '2026-09-25', 'end_date': '2026-09-26',
+         'cfp_url': 'https://grrcon.com/cfp', 'cfp_close_date': '2026-07-01',
+         'ticket_url': 'https://grrcon.com/tickets', '_source': 'jsonld'},
+    )
+    assert pid is not None
+    # Identical open proposal is deduplicated even if display metadata differs.
+    dup = await store.insert_proposal(
+        eid,
+        {'start_date': '2026-09-25', 'end_date': '2026-09-26',
+         'cfp_url': 'https://grrcon.com/cfp', 'cfp_close_date': '2026-07-01',
+         'ticket_url': 'https://grrcon.com/tickets', '_source': 'remote_ai'},
+    )
+    assert dup is None
+    await store.set_proposal_review_message(pid, 7777)
+    loaded = await store.get_proposal(pid)
+    assert loaded['review_message_id'] == 7777 and loaded['status'] == 'open'
+    assert loaded['proposed']['cfp_close_date'] == '2026-07-01'
+
+    decided, prop, after = await store.decide_proposal(pid, 'apply', actor_id=7)
+    assert decided is True
+    assert prop['status'] == 'applied' and prop['decided_by'] == 7
+    assert after['start_date'] == '2026-09-25' and after['end_date'] == '2026-09-26'
+    assert after['date_status'] == 'confirmed'
+    assert after['cfp_url'] == 'https://grrcon.com/cfp'
+    assert after['cfp_close_date'] == '2026-07-01'
+    assert after['ticket_url'] == 'https://grrcon.com/tickets'
+    assert after['last_verified_at'] is not None
+    assert [a['action'] for a in await store.audit_rows(eid)] == ['import', 'verify_propose', 'apply']
+
+    # Second click on already-decided proposal is atomic no-op.
+    decided2, prop2, _ = await store.decide_proposal(pid, 'ignore', actor_id=8)
+    assert decided2 is False and prop2['status'] == 'applied' and prop2['decided_by'] == 7
+
+    # Ignore path leaves event untouched and writes 'ignore' audit.
+    pid2 = await store.insert_proposal(eid, {'start_date': '2026-10-01', 'end_date': '2026-10-02'})
+    assert pid2 is not None
+    decided3, prop3, unchanged = await store.decide_proposal(pid2, 'ignore', actor_id=9)
+    assert decided3 is True and prop3['status'] == 'ignored'
+    assert unchanged['start_date'] == '2026-09-25'
+    assert (await store.audit_rows(eid))[-1]['action'] == 'ignore'
+
+
+async def test_proposal_apply_recomputes_fingerprint_and_rolls_back_on_collision(store):
+    first = await store.insert(
+        event(title='Alpha Con', fingerprint='alpha con:2026', start_date='2026-09-01',
+              end_date='2026-09-02', status='approved'),
+        actor_id=0, action='import',
+    )
+    await store.insert(
+        event(title='Alpha Con', fingerprint='alpha con:2027', start_date='2027-09-01',
+              end_date='2027-09-02', status='approved'),
+        actor_id=0, action='import',
+    )
+    pid = await store.insert_proposal(first, {'start_date': '2027-09-10', 'end_date': '2027-09-11'})
+    with pytest.raises(database.aiosqlite.IntegrityError):
+        await store.decide_proposal(pid, 'apply', actor_id=7)
+    # Rolled back cleanly: proposal stays open and original event is untouched.
+    assert (await store.get_proposal(pid))['status'] == 'open'
+    assert (await store.get(first))['start_date'] == '2026-09-01'
+
+
+async def test_find_source_note_matches_annotated_inferred_location_notes(store):
+    eid = await store.insert(
+        event(title='BSides Detroit', fingerprint='bsides detroit:2026',
+              source_note='ht:BSIDESDET2026 | auto-inferred location - verify'),
+        actor_id=0, action='discover',
+    )
+    found = await store.find_source_note(1, 'ht:BSIDESDET2026')
+    assert found is not None and found['id'] == eid
+
+
+async def test_cfps_closing_between_returns_only_approved_in_window(store):
+    in_win = await store.insert(
+        event(title='Open CFP Con', fingerprint='open cfp:2026', status='approved',
+              start_date='2026-11-01', end_date='2026-11-02',
+              cfp_url='https://example.org/cfp', cfp_close_date='2026-09-10'),
+        actor_id=0, action='import',
+    )
+    await store.insert(
+        event(title='Pending CFP Con', fingerprint='pending cfp:2026', status='pending',
+              start_date='2026-11-05', end_date='2026-11-06', cfp_close_date='2026-09-10'),
+        actor_id=42, action='submit',
+    )
+    await store.insert(
+        event(title='Late CFP Con', fingerprint='late cfp:2026', status='approved',
+              start_date='2026-12-01', end_date='2026-12-02', cfp_close_date='2026-10-15'),
+        actor_id=0, action='import',
+    )
+    rows = await store.cfps_closing_between('2026-09-03', '2026-09-17')
+    assert [r['id'] for r in rows] == [in_win]
+
+
+async def test_open_proposals_do_not_starve_due_and_ignored_proposals_do_not_respam(store):
+    from datetime import datetime, timezone
+    now = datetime(2026, 9, 3, 12, 0, tzinfo=timezone.utc)
+    eid = await store.insert(
+        event(title='Alpha Con', fingerprint='alpha con:2026', start_date='2026-10-01',
+              end_date='2026-10-02', status='approved'),
+        actor_id=0, action='import',
+    )
+    pid = await store.insert_proposal(eid, {'start_date': '2026-10-05', 'end_date': '2026-10-06'})
+    assert pid is not None
+    # Fresh open proposal excludes the event from due_for_verification so it cannot starve others.
+    due = await store.due_for_verification(limit=25, stale_days=30, today='2026-09-03', now=now)
+    assert eid not in [r['id'] for r in due]
+
+    # Ignoring stamps last_verified_at and prevents re-inserting the same proposal payload.
+    decided, prop, _ = await store.decide_proposal(pid, 'ignore', actor_id=7)
+    assert decided is True and prop['status'] == 'ignored'
+    assert (await store.get(eid))['last_verified_at'] is not None
+    assert await store.insert_proposal(eid, {'start_date': '2026-10-05', 'end_date': '2026-10-06'}) is None
+
+    # A genuinely different proposal payload still inserts.
+    pid2 = await store.insert_proposal(eid, {'start_date': '2026-10-08', 'end_date': '2026-10-09'})
+    assert pid2 is not None
+
+    # mark_verified atomically supersedes any obsolete open proposal.
+    await store.mark_verified(eid)
+    assert (await store.get_proposal(pid2))['status'] == 'ignored'
+
+
+async def test_decide_proposal_refuses_inactive_event_and_rolls_back_on_failure(store):
+    eid = await store.insert(
+        event(title='Retired Con', fingerprint='retired con:2026', start_date='2026-10-01',
+              end_date='2026-10-02', status='approved'),
+        actor_id=0, action='import',
+    )
+    pid = await store.insert_proposal(eid, {'start_date': '2026-10-05', 'end_date': '2026-10-06'})
+    await store.cancel(eid, moderator_id=7, reason='cancelled')
+    decided, prop, row = await store.decide_proposal(pid, 'apply', actor_id=7)
+    assert decided is False and prop['status'] == 'open' and row['status'] == 'cancelled'
+    assert row['start_date'] == '2026-10-01'

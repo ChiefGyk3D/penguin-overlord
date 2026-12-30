@@ -1317,23 +1317,27 @@ async def test_discovery_inserts_new_upcoming_cons_as_pending_with_a_card(cog, m
     guild, channels = wire(cog)
     monkeypatch.setattr(ht, 'fetch_or_cache', fake_fetch([
         conf('BSIDESDET2026', 'BSides Detroit 2026', '2026-09-26', '2026-09-27'),
+        conf('MYSTERY2026', 'Mystery Con 2026', '2026-10-15', '2026-10-16'),
         conf('HIDDEN', 'Secret Con', '2026-10-01', '2026-10-02', hidden=True),
         conf('OLD', 'Last Year Con', '2026-01-10', '2026-01-11'),
     ]))
     result = await cog.run_discovery()
-    assert result == {'source': 'live', 'fetched': 3, 'new': 1, 'linked': 0, 'mismatches': 0, 'skipped': 2}
+    assert result == {'source': 'live', 'fetched': 4, 'new': 2, 'linked': 0, 'mismatches': 0, 'skipped': 2}
     pending = await cog.store.list_pending(GUILD)
-    assert [p['title'] for p in pending] == ['BSides Detroit 2026']
-    row = pending[0]
-    assert row['provenance'] == 'hackertracker'
-    assert row['source_url'] == 'https://hackertracker.app/BSIDESDET2026'
-    assert row['source_note'] == 'ht:BSIDESDET2026'
-    assert row['city'] == 'Location TBD'
-    assert row['review_message_id'] is not None
-    card = channels[6000].sent[-1].embed
-    assert 'Hacker Tracker' in card.description
+    assert [p['title'] for p in pending] == ['BSides Detroit 2026', 'Mystery Con 2026']
+    det, mystery = pending
+    assert det['provenance'] == 'hackertracker'
+    assert det['source_url'] == 'https://hackertracker.app/BSIDESDET2026'
+    assert det['source_note'] == 'ht:BSIDESDET2026 | auto-inferred location - verify'
+    assert det['city'] == 'Detroit' and det['region_code'] == 'US-MI' and det['country_code'] == 'US'
+    assert det['review_message_id'] is not None
+    # Unrecognizable title + multi-city timezone still falls back to Location TBD.
+    assert mystery['city'] == 'Location TBD' and mystery['source_note'] == 'ht:MYSTERY2026'
+    det_card = channels[6000].sent[0].embed
+    assert 'Hacker Tracker' in det_card.description
+    assert 'Auto-inferred location' in det_card.description
     assert 'On Hacker Tracker: https://hackertracker.app/BSIDESDET2026' in \
-        next(f for f in card.fields if f.name == 'Link').value
+        next(f for f in det_card.fields if f.name == 'Link').value
 
 
 async def test_discovery_is_idempotent_across_runs(cog, monkeypatch):
@@ -1412,12 +1416,15 @@ async def test_discovery_posts_one_mismatch_notice_per_date_pair(cog, monkeypatc
     monkeypatch.setattr(ht, 'fetch_or_cache', fake_fetch([conf('GRRCON2026', 'GrrCON', '2026-09-25', '2026-09-26')]))
     assert (await cog.run_discovery())['mismatches'] == 1
     notice = channels[6000].sent[-1]
-    assert notice.embed.title == f'Hacker Tracker disagrees on #{existing}: GrrCON'
-    assert notice.view is None
+    assert notice.embed.title == f'Proposal #1 for Event #{existing}: GrrCON'
+    assert notice.view is not None
+    assert [b.custom_id for b in notice.view.children] == ['eventprop:1:apply', 'eventprop:1:ignore']
+    prop = await cog.store.get_proposal(1)
+    assert prop is not None and prop['status'] == 'open' and prop['review_message_id'] == notice.id
     assert (await cog.run_discovery())['mismatches'] == 0          # same dates again: silent
     assert len(channels[6000].sent) == 1
     monkeypatch.setattr(ht, 'fetch_or_cache', fake_fetch([conf('GRRCON2026', 'GrrCON', '2026-09-27', '2026-09-28')]))
-    assert (await cog.run_discovery())['mismatches'] == 1          # new dates: one more notice
+    assert (await cog.run_discovery())['mismatches'] == 1          # new dates: one more proposal card
 
 
 async def test_discovery_ignores_mismatches_on_rows_that_are_not_approved(cog, monkeypatch):
@@ -1870,3 +1877,327 @@ async def test_pager_view_on_timeout_disables_buttons_on_original_response(cog):
     await view.on_timeout()
     assert len(edited) == 1
     assert view.prev_button.disabled is True and view.next_button.disabled is True
+
+
+# -- Phase 2b: EventProposalButton, verify job, CFP reminders, status keypool -
+
+from ai import extract as ai_extract  # noqa: E402
+from cogs.events import EventProposalButton, proposal_view  # noqa: E402
+
+
+async def test_proposal_button_template_and_cog_load_warning_without_keys(tmp_data_dir, monkeypatch, caplog):
+    btn = EventProposalButton(9, 'apply')
+    assert btn.custom_id == 'eventprop:9:apply'
+    match = EventProposalButton.__discord_ui_compiled_template__.match('eventprop:9:ignore')
+    rebuilt = await EventProposalButton.from_custom_id(None, None, match)
+    assert (rebuilt.proposal_id, rebuilt.verb) == (9, 'ignore')
+    assert len(proposal_view(9).children) == 2
+
+    monkeypatch.setenv('EVENTS_ENABLED', 'true')
+    monkeypatch.setenv('EVENTS_VERIFY_ENABLED', 'true')
+    monkeypatch.setenv('EVENTS_CHANNEL_ID', '5000')
+    monkeypatch.delenv('GEMINI_API_KEY', raising=False)
+    monkeypatch.delenv('GEMINI_API_KEYS', raising=False)
+    database.reset_database()
+    bot = types.SimpleNamespace(
+        added=[], config=None,
+        add_dynamic_items=lambda *items: bot.added.extend(items),
+        wait_until_ready=lambda: _async(None),
+    )
+    c = Events(bot)
+    c.cfg = c.cfg.__class__(**{**c.cfg.__dict__, 'channel_id': 5000, 'review_channel_id': 6000})
+    with caplog.at_level('WARNING', logger='penguin.events'):
+        await c.cog_load()
+    try:
+        assert EventProposalButton in bot.added
+        assert c._verify_has_keys is False
+        assert sum('EVENTS_VERIFY_ENABLED=true' in r.message for r in caplog.records) == 1
+    finally:
+        await c.cog_unload()
+        await c.store.db.close()
+        database.reset_database()
+
+
+async def test_proposal_button_permissions_apply_double_click_and_ignore(cog, monkeypatch):
+    guild, channels = wire(cog)
+    counter = _FakeCounter()
+    monkeypatch.setitem(cog.handle_proposal_button.__func__.__globals__, 'EVENTS_DECISIONS', counter)
+
+    eid = await cog.store.insert(
+        event(title='GrrCON', fingerprint='grrcon:2026', start_date='2026-09-24', end_date='2026-09-25',
+              date_status='estimated', status='approved'),
+        actor_id=0, action='import',
+    )
+    # Announce event so applying date change also posts a changed notice.
+    await cog.notify(await cog.store.get(eid), '30')
+
+    pid = await cog.store.insert_proposal(
+        eid,
+        {'start_date': '2026-09-25', 'end_date': '2026-09-26', 'date_status': 'confirmed',
+         'cfp_url': 'https://grrcon.com/cfp', 'cfp_close_date': '2026-07-01',
+         'ticket_url': 'https://grrcon.com/tickets', '_source': 'jsonld'},
+    )
+    prop = await cog.store.get_proposal(pid)
+    msg_id = await cog.post_proposal_card(await cog.store.get(eid), prop)
+    await cog.store.set_proposal_review_message(pid, msg_id)
+
+    # Regular member is refused.
+    non_mod = interaction(user_id=99, mod=False)
+    await cog.handle_proposal_button(non_mod, pid, 'apply')
+    assert non_mod.response.sent[0].content == MOD_ONLY_TEXT
+    assert (await cog.store.get_proposal(pid))['status'] == 'open'
+
+    # Moderator with manage_messages (even without moderate_members) can apply.
+    mod_msg = interaction(user_id=7, mod=False)
+    mod_msg.user.guild_permissions = discord.Permissions(manage_messages=True)
+    await cog.handle_proposal_button(mod_msg, pid, 'apply')
+    assert 'applied' in mod_msg.response.sent[-1].content.lower()
+    after = await cog.store.get(eid)
+    assert (after['start_date'], after['end_date']) == ('2026-09-25', '2026-09-26')
+    assert after['date_status'] == 'confirmed'
+    assert after['cfp_url'] == 'https://grrcon.com/cfp'
+    assert after['ticket_url'] == 'https://grrcon.com/tickets'
+    assert counter.counted == [{'decision': 'apply'}]
+    # Proposal card buttons removed, old -> new diff preserved, + changed notice posted.
+    edit = channels[6000].messages[msg_id].edits[-1]
+    assert edit.view is None and 'Applied by <@7>' in edit.embed.footer.text
+    edit_fields = {f.name: f.value for f in edit.embed.fields}
+    assert 'Sep 24 to 25, 2026 (estimated) -> Sep 25 to 26, 2026' in edit_fields['Dates']
+    assert 'none -> https://grrcon.com/cfp' == edit_fields['CFP URL']
+    assert len(channels[5000].sent) == 2 and channels[5000].sent[1].embed.title.startswith('Updated: GrrCON')
+
+    # Second click on decided proposal reports already decided.
+    mod2 = interaction(user_id=8, mod=True)
+    await cog.handle_proposal_button(mod2, pid, 'ignore')
+    assert 'Already decided' in mod2.response.sent[-1].content and '<@7>' in mod2.response.sent[-1].content
+
+    # Ignore path updates status and bumps metric without changing the event.
+    pid2 = await cog.store.insert_proposal(eid, {'start_date': '2026-10-01', 'end_date': '2026-10-02'})
+    mod_admin = interaction(user_id=10, mod=False)
+    mod_admin.user.guild_permissions = discord.Permissions(administrator=True)
+    await cog.handle_proposal_button(mod_admin, pid2, 'ignore')
+    assert (await cog.store.get_proposal(pid2))['status'] == 'ignored'
+    assert (await cog.store.get(eid))['start_date'] == '2026-09-25'
+    assert counter.counted[-1] == {'decision': 'ignore'}
+
+
+async def test_run_verify_stamps_matching_and_posts_proposal_for_changes(cog, monkeypatch):
+    guild, channels = wire(cog)
+    matched_id = await cog.store.insert(
+        event(title='Matched Con', fingerprint='matched con:2026', start_date='2026-10-01',
+              end_date='2026-10-02', url='https://matched.example.org', status='approved'),
+        actor_id=0, action='import',
+    )
+    changed_id = await cog.store.insert(
+        event(title='Changed Con', fingerprint='changed con:2026', start_date='2026-10-10',
+              end_date='2026-10-11', date_status='estimated', url='https://changed.example.org',
+              status='approved'),
+        actor_id=0, action='import',
+    )
+    broken_id = await cog.store.insert(
+        event(title='Broken Con', fingerprint='broken con:2026', start_date='2026-10-20',
+              end_date='2026-10-21', url='https://broken.example.org', status='approved'),
+        actor_id=0, action='import',
+    )
+
+    async def fake_extract(url, **kwargs):
+        if 'matched' in url:
+            return ai_extract.ExtractionResult(
+                data={'title': 'Matched Con', 'start_date': '2026-10-01', 'end_date': '2026-10-02',
+                      'city': 'Grand Rapids', 'region_code': 'US-MI', 'country_code': 'US'},
+                source='jsonld', used_remote_ai=False, final_url=url,
+            )
+        if 'changed' in url:
+            return ai_extract.ExtractionResult(
+                data={'title': 'Changed Con', 'start_date': '2026-10-12', 'end_date': '2026-10-13',
+                      'city': 'Grand Rapids', 'region_code': 'US-MI', 'country_code': 'US',
+                      'cfp_url': 'https://changed.example.org/cfp', 'cfp_close_date': '2026-09-20'},
+                source='jsonld', used_remote_ai=False, final_url=url,
+            )
+        raise ai_extract.FetchError('Blocked non-global IP')
+
+    monkeypatch.setattr(ai_extract, 'extract_event_from_url', fake_extract)
+    fake_mgr = types.SimpleNamespace()
+    summary = await cog.run_verify(today=dt.date(2026, 9, 3), ai_manager=fake_mgr)
+    assert summary == {'checked': 3, 'matched': 1, 'proposed': 1, 'errors': 1, 'skipped': 0}
+    assert (await cog.store.get(matched_id))['last_verified_at'] is not None
+    assert (await cog.store.get(broken_id))['last_verified_at'] is None
+    assert len(channels[6000].sent) == 1
+    card = channels[6000].sent[0]
+    assert f'for Event #{changed_id}: Changed Con' in card.embed.title
+    assert [b.custom_id for b in card.view.children] == ['eventprop:1:apply', 'eventprop:1:ignore']
+
+
+async def test_sweep_runs_verify_on_sundays_only_when_enabled(cog, monkeypatch):
+    wire(cog)
+    runs = []
+
+    async def fake_verify(today=None, **kw):
+        runs.append(today)
+        return dict(cog.EMPTY_VERIFY)
+    monkeypatch.setattr(cog, 'run_verify', fake_verify)
+    sunday, monday = dt.date(2026, 9, 6), dt.date(2026, 9, 7)
+    assert 'verify' not in await cog.run_sweep(today=sunday)
+    cog.cfg = cog.cfg.__class__(**{**cog.cfg.__dict__, 'verify_enabled': True})
+    assert 'verify' not in await cog.run_sweep(today=monday)
+    res = await cog.run_sweep(today=sunday)
+    assert 'verify' in res and runs == [sunday]
+
+
+async def test_cfp_7_day_reminder_and_monday_digest_cfp_section(cog):
+    guild, channels = wire(cog)
+    eid = await cog.store.insert(
+        event(title='CFP Con', fingerprint='cfp con:2026', start_date='2026-11-15', end_date='2026-11-16',
+              cfp_url='https://cfpcon.example.org/cfp', cfp_close_date='2026-09-14',
+              ticket_url='https://cfpcon.example.org/tickets', status='approved'),
+        actor_id=0, action='import',
+    )
+    # 2026-09-07 is a Monday, exactly 7 days before cfp_close_date (2026-09-14).
+    _freeze(cog, 2026, 9, 7)
+    assert await cog.run_poster() == 1
+    assert await cog.run_poster() == 0   # window='cfp:7' deduped, digest deduped
+    cfp_posts = [p for p in channels[5000].sent if p.embed.title.startswith('CFP Closing:')]
+    digest_posts = [p for p in channels[5000].sent if p.embed.title == 'Con Recon: this month']
+    assert len(cfp_posts) == 1
+    assert cfp_posts[0].embed.title == 'CFP Closing: CFP Con in 7 days'
+    assert cfp_posts[0].allowed_mentions.users is False
+    assert len(digest_posts) == 1
+    assert '**CFPs Closing Soon**' in digest_posts[0].embed.description
+    assert 'CFP Con' in digest_posts[0].embed.description
+    # Confirm 'cfp:7' did NOT falsely mark dated event-start reminders as sent.
+    assert await cog.store.dated_reminder_sent(eid) is False
+
+
+async def test_status_reports_verify_state_and_safe_keypool_summary_without_raw_keys(cog, monkeypatch):
+    raw_secret = 'AIzaSyTestSuperSecretKey99999'
+    monkeypatch.setenv('GEMINI_API_KEYS', raw_secret)
+    cog.cfg = cog.cfg.__class__(**{**cog.cfg.__dict__, 'verify_enabled': True})
+    guild, _ = wire(cog)
+    mod = interaction(user_id=7, mod=True, guild=guild)
+    await cog.events_status.callback(cog, mod)
+    text = mod.response.sent[-1].content
+    assert 'verify: on' in text
+    assert 'key pool: 1 key(s):' in text
+    assert '200/200, ok' in text
+    assert raw_secret not in text
+
+
+async def test_sweep_runs_verify_on_sunday_even_without_remote_keys_for_jsonld(cog, monkeypatch):
+    wire(cog)
+    cog.cfg = cog.cfg.__class__(**{**cog.cfg.__dict__, 'verify_enabled': True})
+    cog._verify_has_keys = False
+    runs = []
+
+    async def fake_verify(today=None, **kw):
+        runs.append(today)
+        return dict(cog.EMPTY_VERIFY)
+    monkeypatch.setattr(cog, 'run_verify', fake_verify)
+    sunday = dt.date(2026, 9, 6)
+    res = await cog.run_sweep(today=sunday)
+    assert 'verify' in res and runs == [sunday]
+
+
+async def test_rollover_clears_previous_years_cfp_and_ticket_urls(cog):
+    wire(cog)
+    await cog.store.insert(
+        event(start_date='2026-05-30', end_date='2026-05-30',
+              cfp_url='https://grrcon.com/2026-cfp', cfp_close_date='2026-03-01',
+              ticket_url='https://grrcon.com/2026-tickets'),
+        actor_id=0, action='import',
+    )
+    await cog.run_sweep(today=dt.date(2026, 9, 3))
+    child = await cog.store.find_fingerprint(GUILD, 'grrcon:2027')
+    assert child is not None
+    assert child['cfp_url'] is None and child['cfp_close_date'] is None and child['ticket_url'] is None
+
+
+async def test_verify_closes_obsolete_open_proposal_when_page_reverts(cog, monkeypatch):
+    guild, channels = wire(cog)
+    eid = await cog.store.insert(
+        event(title='Revert Con', fingerprint='revert con:2026', start_date='2026-10-01',
+              end_date='2026-10-02', url='https://revert.example.org', status='approved'),
+        actor_id=0, action='import',
+    )
+    pid = await cog.store.insert_proposal(eid, {'start_date': '2026-10-05', 'end_date': '2026-10-06'})
+    prop = await cog.store.get_proposal(pid)
+    msg_id = await cog.post_proposal_card(await cog.store.get(eid), prop)
+    await cog.store.set_proposal_review_message(pid, msg_id)
+    # Age the open proposal past stale_days so verify re-checks the event.
+    await cog.store.db.conn.execute(
+        "UPDATE event_proposals SET created_at = '2026-07-01T00:00:00+00:00' WHERE id = ?", (pid,))
+    await cog.store.db.conn.commit()
+
+    async def fake_extract(url, **kwargs):
+        return ai_extract.ExtractionResult(
+            data={'title': 'Revert Con', 'start_date': '2026-10-01', 'end_date': '2026-10-02',
+                  'city': 'Grand Rapids', 'region_code': 'US-MI', 'country_code': 'US'},
+            source='jsonld', used_remote_ai=False, final_url=url,
+        )
+
+    monkeypatch.setattr(ai_extract, 'extract_event_from_url', fake_extract)
+    summary = await cog.run_verify(today=dt.date(2026, 9, 3), ai_manager=types.SimpleNamespace())
+    assert summary['matched'] == 1
+    assert (await cog.store.get_proposal(pid))['status'] == 'ignored'
+    assert channels[6000].messages[msg_id].edits[-1].view is None
+    assert (await cog.store.audit_rows(eid))[-1]['action'] == 'verify_match'
+
+
+async def test_verify_unrelated_extraction_skips_without_stamping_or_closing_proposal(cog, monkeypatch):
+    wire(cog)
+    eid = await cog.store.insert(
+        event(title='GrrCON', fingerprint='grrcon:2026', start_date='2026-10-01',
+              end_date='2026-10-02', url='https://grrcon.example.org', status='approved'),
+        actor_id=0, action='import',
+    )
+    pid = await cog.store.insert_proposal(eid, {'start_date': '2026-10-05', 'end_date': '2026-10-06'})
+    await cog.store.db.conn.execute(
+        "UPDATE event_proposals SET created_at = '2026-07-01T00:00:00+00:00' WHERE id = ?", (pid,))
+    await cog.store.db.conn.commit()
+
+    async def wrong_event_extract(url, **kwargs):
+        return ai_extract.ExtractionResult(
+            data={'title': 'Totally Unrelated Expo', 'start_date': '2026-11-01', 'end_date': '2026-11-02',
+                  'city': 'Miami', 'region_code': 'US-FL', 'country_code': 'US'},
+            source='remote_ai', used_remote_ai=True, final_url=url,
+        )
+
+    monkeypatch.setattr(ai_extract, 'extract_event_from_url', wrong_event_extract)
+    summary = await cog.run_verify(today=dt.date(2026, 9, 3), ai_manager=types.SimpleNamespace())
+    assert summary == {'checked': 1, 'matched': 0, 'proposed': 0, 'errors': 0, 'skipped': 1}
+    assert (await cog.store.get(eid))['last_verified_at'] is None
+    assert (await cog.store.get_proposal(pid))['status'] == 'open'
+
+
+async def test_proposal_button_rejects_dm_interactions_and_incomplete_title_only_verify(cog, monkeypatch):
+    wire(cog)
+    eid = await cog.store.insert(
+        event(title='GrrCON', fingerprint='grrcon:2026', start_date='2026-10-01',
+              end_date='2026-10-02', url='https://grrcon.example.org', status='approved'),
+        actor_id=0, action='import',
+    )
+    pid = await cog.store.insert_proposal(eid, {'start_date': '2026-10-05', 'end_date': '2026-10-06'})
+    # DM interaction (guild_id=None) must be refused even if permissions object were truthy.
+    dm = interaction(user_id=7, mod=True)
+    dm.guild_id = None
+    dm.guild = None
+    await cog.handle_proposal_button(dm, pid, 'apply')
+    assert 'server' in dm.response.sent[0].content.lower() and dm.response.sent[0].ephemeral
+    assert (await cog.store.get_proposal(pid))['status'] == 'open'
+
+    # Title-only extraction in run_verify skips instead of stamping verified or closing proposals.
+    await cog.store.db.conn.execute(
+        "UPDATE event_proposals SET created_at = '2026-07-01T00:00:00+00:00' WHERE id = ?", (pid,))
+    await cog.store.db.conn.commit()
+
+    async def title_only_extract(url, **kwargs):
+        return ai_extract.ExtractionResult(
+            data={'title': 'GrrCON 2026', 'start_date': None, 'end_date': None, 'city': None,
+                  'region_code': None, 'country_code': None},
+            source='jsonld', used_remote_ai=False, final_url=url,
+        )
+
+    monkeypatch.setattr(ai_extract, 'extract_event_from_url', title_only_extract)
+    summary = await cog.run_verify(today=dt.date(2026, 9, 3), ai_manager=types.SimpleNamespace())
+    assert summary == {'checked': 1, 'matched': 0, 'proposed': 0, 'errors': 0, 'skipped': 1}
+    assert (await cog.store.get(eid))['last_verified_at'] is None
+    assert (await cog.store.get_proposal(pid))['status'] == 'open'

@@ -25,6 +25,10 @@ import discord
 from discord import app_commands
 from discord.ext import commands, tasks
 
+from ai import config as ai_config
+from ai import extract as ai_extract
+from ai.keypool import KeyPool
+from ai.manager import get_ai_manager
 from utils import database
 from utils import events_cards as cards
 from utils import events_ical, hackertracker
@@ -32,9 +36,9 @@ from utils.config import section_config
 from utils.database import get_database
 from utils.events_logic import (DATE_STATUSES, LOCATION_UNSET, MAX_URL, RECURRENCES, TOPIC_LABELS, TOPIC_ROLES,
                                 TOPICS, clean_http_url, clean_single_line, days_until, due_window, fingerprint,
-                                load_regions, local_today, location_field, next_annual_dates, parse_dates_field,
-                                parse_location_field, region_choices, resolve_place, role_names_for,
-                                validate_submission)
+                                has_inferred_location, load_regions, local_today, location_field, next_annual_dates,
+                                parse_dates_field, parse_location_field, region_choices, resolve_place,
+                                role_names_for, strip_inferred_location_note, validate_submission)
 from utils.events_store import EVENT_COLUMNS, EventsStore
 from utils.http import client_session
 from utils.metrics import (EVENTS_DECISIONS, EVENTS_DISCOVERY, EVENTS_PENDING, EVENTS_POST_ERRORS,
@@ -62,6 +66,10 @@ DATE_STATUS_CHOICES = [
 ]
 SWEEP_AT = (3, 0)
 DIGEST_DAYS = 30
+CFP_REMINDER_DAYS = 7
+CFP_DIGEST_DAYS = 14
+VERIFY_MAX_PER_RUN = 25
+VERIFY_STALE_DAYS = 30
 REJECTED_KEEP_DAYS = 180
 MOD_ONLY_TEXT = 'Only moderators can do that.'
 PROVENANCE_LINES = {
@@ -105,6 +113,42 @@ def review_view(event_id: int) -> discord.ui.View:
     view = discord.ui.View(timeout=None)
     for verb in ('approve', 'reject', 'edit'):
         view.add_item(EventButton(event_id, verb))
+    return view
+
+
+class EventProposalButton(discord.ui.DynamicItem[discord.ui.Button],
+                          template=r'eventprop:(?P<proposal_id>[0-9]+):(?P<verb>apply|ignore)'):
+    """Persistent 1-click proposal button: the proposal id lives in the
+    custom_id so proposal cards still work across restarts."""
+
+    STYLES = {
+        'apply': (discord.ButtonStyle.success, 'Apply'),
+        'ignore': (discord.ButtonStyle.secondary, 'Ignore'),
+    }
+
+    def __init__(self, proposal_id: int, verb: str):
+        style, label = self.STYLES[verb]
+        super().__init__(discord.ui.Button(style=style, label=label, custom_id=f'eventprop:{proposal_id}:{verb}'))
+        self.proposal_id = proposal_id
+        self.verb = verb
+
+    @classmethod
+    async def from_custom_id(cls, interaction, item, match):
+        return cls(int(match['proposal_id']), match['verb'])
+
+    async def callback(self, interaction: discord.Interaction):
+        logger.info('Event proposal button %s:%s clicked by %s', self.proposal_id, self.verb, interaction.user)
+        cog = interaction.client.get_cog('Events')
+        if cog is None or cog.store is None:
+            await interaction.response.send_message(DISABLED_TEXT, ephemeral=True)
+            return
+        await cog.handle_proposal_button(interaction, self.proposal_id, self.verb)
+
+
+def proposal_view(proposal_id: int) -> discord.ui.View:
+    view = discord.ui.View(timeout=None)
+    for verb in ('apply', 'ignore'):
+        view.add_item(EventProposalButton(proposal_id, verb))
     return view
 
 
@@ -216,6 +260,9 @@ class Events(commands.Cog):
         self._warned_roles: dict = {}    # role name -> local date it was last warned about
         self._discover_last_run: dict[int, float] = {}    # guild_id -> monotonic timestamp
         self._monotonic = time.monotonic
+        self._verify_has_keys: bool = True
+        self._status_keypool_keys: Optional[tuple[str, ...]] = None
+        self._status_keypool: Optional[KeyPool] = None
         tz = ZoneInfo(self.cfg.timezone)
         self.poster = tasks.loop(time=datetime_time(*self.cfg.post_at, tzinfo=tz))(self._poster_tick)
         self.sweeper = tasks.loop(time=datetime_time(*SWEEP_AT, tzinfo=tz))(self._sweep_tick)
@@ -229,7 +276,15 @@ class Events(commands.Cog):
             logger.info('Events disabled (EVENTS_ENABLED=false)')
             return
         await self.attach()
-        self.bot.add_dynamic_items(EventButton)
+        self.bot.add_dynamic_items(EventButton, EventProposalButton)
+        if self.cfg.verify_enabled:
+            ai_settings = getattr(getattr(self.bot, 'config', None), 'ai', None)
+            self._verify_has_keys = bool(ai_config.gemini_api_keys(ai_settings))
+            if not self._verify_has_keys:
+                logger.warning(
+                    'Events: EVENTS_VERIFY_ENABLED=true but no usable remote API key pool is configured; '
+                    'Sunday verify job will run structured JSON-LD verification only until keys are set.'
+                )
         self.poster.start()
         self.sweeper.start()
         logger.info('Events active: channel=%s review=%s dry_run=%s post_at=%02d:%02d %s reminders=%s',
@@ -541,9 +596,61 @@ class Events(commands.Cog):
         return text
 
     def _card(self, event: dict) -> discord.Embed:
-        line = PROVENANCE_LINES.get(event['provenance'], 'Unknown source').format(**event)
+        prov = event['provenance']
+        if prov == 'hackertracker':
+            if has_inferred_location(event):
+                line = ('Found on Hacker Tracker; the organizer set the dates. '
+                        'Auto-inferred location - verify before approving.')
+            elif event.get('city') == LOCATION_UNSET:
+                line = PROVENANCE_LINES['hackertracker']
+            else:
+                line = 'Found on Hacker Tracker; the organizer set the dates.'
+        elif prov == 'ai' and has_inferred_location(event):
+            line = 'Suggested by the discovery job. Auto-inferred location - verify before approving.'
+        else:
+            line = PROVENANCE_LINES.get(prov, 'Unknown source').format(**event)
         decided = self.decided_line(event) if event['status'] != 'pending' else None
         return cards.review_card(event, self.regions, provenance_line=line, decided=decided)
+
+    def proposal_decided_line(self, proposal: dict) -> str:
+        who = 'the sweep' if not proposal.get('decided_by') else f"<@{proposal['decided_by']}>"
+        return f"{proposal['status'].capitalize()} by {who} at {self._local(proposal.get('decided_at'))}"
+
+    def _proposal_card(self, event: dict, proposal: dict) -> discord.Embed:
+        decided = self.proposal_decided_line(proposal) if proposal.get('status') != 'open' else None
+        return cards.proposal_card(event, proposal, self.regions, decided=decided)
+
+    async def post_proposal_card(self, event: dict, proposal: dict) -> Optional[int]:
+        channel = await self._channel(self.cfg.review_channel_id)
+        if channel is None:
+            logger.warning('Proposal #%d (Event #%d): no review channel (%s); card not posted',
+                           proposal['id'], event['id'], self.cfg.review_channel_id)
+            return None
+        try:
+            message = await channel.send(
+                embed=self._proposal_card(event, proposal),
+                view=proposal_view(proposal['id']),
+                allowed_mentions=cards.allowed_mentions([]),
+            )
+        except discord.HTTPException as e:
+            logger.error('Proposal #%d (Event #%d): proposal card failed: %s',
+                         proposal['id'], event['id'], e)
+            return None
+        return message.id
+
+    async def refresh_proposal_card(self, event: dict, proposal: dict, *, preserve_embed: bool = False) -> None:
+        channel = await self._channel(self.cfg.review_channel_id)
+        if channel is None or not proposal.get('review_message_id'):
+            return
+        try:
+            message = await channel.fetch_message(proposal['review_message_id'])
+            view = proposal_view(proposal['id']) if proposal.get('status') == 'open' else None
+            if preserve_embed:
+                await message.edit(view=view)
+            else:
+                await message.edit(embed=self._proposal_card(event, proposal), view=view)
+        except discord.HTTPException as e:
+            logger.warning('Proposal #%d: card refresh failed: %s', proposal['id'], e)
 
     async def post_review_card(self, event: dict) -> Optional[int]:
         channel = await self._channel(self.cfg.review_channel_id)
@@ -577,6 +684,18 @@ class Events(commands.Cog):
         perms = getattr(interaction.user, 'guild_permissions', None)
         return bool(perms and perms.moderate_members)
 
+    @staticmethod
+    def _is_proposal_mod(interaction: discord.Interaction) -> bool:
+        perms = getattr(interaction.user, 'guild_permissions', None)
+        return bool(
+            perms and (
+                perms.moderate_members
+                or perms.manage_messages
+                or perms.manage_guild
+                or perms.administrator
+            )
+        )
+
     async def _reply(self, interaction: discord.Interaction, text: str) -> None:
         if interaction.response.is_done():
             await interaction.followup.send(text, ephemeral=True)
@@ -606,6 +725,67 @@ class Events(commands.Cog):
             await self.decide(interaction, event_id, 'approved')
         else:
             await interaction.response.send_modal(RejectModal(self, event_id))
+
+    async def handle_proposal_button(self, interaction: discord.Interaction, proposal_id: int, verb: str) -> None:
+        if interaction.guild_id is None:
+            await self._reply(interaction, 'Proposals can only be decided inside a server.')
+            return
+        if not self._is_proposal_mod(interaction):
+            await self._reply(interaction, MOD_ONLY_TEXT)
+            return
+        await interaction.response.defer(ephemeral=True, thinking=True)
+        existing = await self.store.get_proposal(proposal_id)
+        if existing is None:
+            await self._reply(interaction, f'Proposal #{proposal_id} no longer exists.')
+            return
+        before_event = await self.store.get(existing['event_id'])
+        if before_event is not None and before_event['guild_id'] != interaction.guild_id:
+            await self._reply(interaction, f'Proposal #{proposal_id} does not belong to this server.')
+            return
+        try:
+            decided, proposal, event = await self.store.decide_proposal(
+                proposal_id, verb, interaction.user.id
+            )
+        except database.aiosqlite.IntegrityError:
+            await self._reply(
+                interaction,
+                f'Applying proposal #{proposal_id} collides with an existing event. Nothing was changed.',
+            )
+            return
+        if proposal is None:
+            await self._reply(interaction, f'Proposal #{proposal_id} no longer exists.')
+            return
+        if not decided:
+            if event is not None and proposal.get('status') != 'open':
+                await self.refresh_proposal_card(
+                    event, proposal, preserve_embed=(proposal.get('status') == 'applied')
+                )
+            if proposal.get('status') != 'open':
+                await self._reply(interaction, f'Already decided. {self.proposal_decided_line(proposal)}')
+            elif event is not None and event.get('status') not in ('pending', 'approved'):
+                await self._reply(
+                    interaction,
+                    f"Event #{event['id']} is {event['status']}; proposal #{proposal_id} cannot be applied.",
+                )
+            else:
+                await self._reply(interaction, f'Event #{proposal["event_id"]} no longer exists.')
+            return
+        EVENTS_DECISIONS.labels(decision=verb).inc()
+        logger.info('Event proposal #%d (%s) for event #%d decided by %s',
+                    proposal_id, verb, proposal['event_id'], interaction.user.id)
+        if event is not None:
+            card_event = before_event if (verb == 'apply' and before_event is not None) else event
+            await self.refresh_proposal_card(card_event, proposal)
+        if verb == 'apply' and event is not None:
+            await self.refresh_card(event)
+            await self._reply(interaction, f"Proposal #{proposal_id} applied to #{event['id']} {event['title']}.")
+            schedule_changed = before_event is not None and any(
+                before_event[k] != event[k] for k in self.SCHEDULE_FIELDS
+            )
+            if event['status'] == 'approved' and schedule_changed and await self.store.dated_reminder_sent(event['id']):
+                await self.notify(event, self._changed_window(event), changed=True)
+        else:
+            await self._reply(interaction, f'Proposal #{proposal_id} ignored.')
 
     async def decide(self, interaction: discord.Interaction, event_id: int, status: str,
                      reason: Optional[str] = None) -> None:
@@ -698,6 +878,12 @@ class Events(commands.Cog):
         if before is None:
             await self._reply(interaction, f'Event #{event_id} no longer exists.')
             return
+        if (
+            any(k in changes for k in ('city', 'region_code', 'country_code'))
+            and 'source_note' not in changes
+            and has_inferred_location(before)
+        ):
+            changes = {**changes, 'source_note': strip_inferred_location_note(before.get('source_note'))}
         try:
             after = await self.store.update(event_id, changes, actor_id=interaction.user.id)
         except database.aiosqlite.IntegrityError:
@@ -786,6 +972,50 @@ class Events(commands.Cog):
         logger.info('Events: reminder #%d/%s posted (%s)', event['id'], window, ', '.join(names) or 'no roles')
         return True
 
+    async def notify_cfp(self, event: dict, *, days_left: int = CFP_REMINDER_DAYS) -> bool:
+        """Post one CFP closing reminder for (event, 'cfp:<days_left>'), once ever."""
+        window = f'cfp:{days_left}'
+        names = role_names_for(event, self.regions)
+        guild = self.bot.get_guild(event['guild_id'])
+        roles, missing = self.resolve_roles(guild, names)
+        if self.cfg.dry_run:
+            logger.info('DRY RUN events CFP reminder: #%d %s window=%s roles=%s missing=%s',
+                        event['id'], event['title'], window, [r.name for r in roles], missing)
+            for name in missing:
+                EVENTS_ROLE_MISSING.labels(role=name).inc()
+            return True
+        reminder_id = await self.store.claim_reminder(event['id'], window, self.cfg.channel_id)
+        if reminder_id is None:
+            return False
+        channel = await self._channel(self.cfg.channel_id)
+        if channel is None:
+            await self.store.release_reminder(reminder_id)
+            EVENTS_POST_ERRORS.inc()
+            logger.error('Events: channel %s not found; CFP reminder #%d/%s not sent',
+                         self.cfg.channel_id, event['id'], window)
+            return False
+        try:
+            message = await channel.send(
+                cards.reminder_text(event, [r.mention for r in roles], missing),
+                embed=cards.cfp_reminder_embed(event, self.regions, days_left),
+                allowed_mentions=cards.allowed_mentions(roles),
+            )
+        except discord.HTTPException as e:
+            await self.store.release_reminder(reminder_id)
+            EVENTS_POST_ERRORS.inc()
+            logger.error('Events: CFP reminder #%d/%s failed: %s', event['id'], window, e)
+            return False
+        except Exception:
+            await self.store.release_reminder(reminder_id)
+            raise
+        await self.store.mark_reminder_sent(reminder_id, message.id, ', '.join(names))
+        EVENTS_REMINDERS.labels(window=window).inc()
+        for name in missing:
+            EVENTS_ROLE_MISSING.labels(role=name).inc()
+        logger.info('Events: CFP reminder #%d/%s posted (%s)',
+                    event['id'], window, ', '.join(names) or 'no roles')
+        return True
+
     # -- scheduled work ----------------------------------------------------------
 
     async def _target_guild_id(self) -> Optional[int]:
@@ -809,18 +1039,28 @@ class Events(commands.Cog):
         return kept
 
     async def run_poster(self, today: Optional[date] = None) -> int:
-        """Post every reminder whose window lands today. No backfill: a
-        window missed while the bot was down stays missed, on purpose."""
+        """Post every reminder whose window lands today (including 7-day CFP
+        closing notices). No backfill: a window missed while the bot was down
+        stays missed, on purpose."""
         today = today or self.today()
+        target_guild_id = await self._target_guild_id()
         horizon = today + timedelta(days=max(self.cfg.reminder_days))
         posted = 0
         due = self._for_target_guild(
             await self.store.approved_between(today.isoformat(), horizon.isoformat()),
-            await self._target_guild_id())
+            target_guild_id)
         for event in due:
             window = due_window(days_until(event['start_date'], today), self.cfg.reminder_days)
             if window and await self.notify(event, window):
                 posted += 1
+        cfp_horizon = today + timedelta(days=CFP_REMINDER_DAYS)
+        cfp_due = self._for_target_guild(
+            await self.store.cfps_closing_between(today.isoformat(), cfp_horizon.isoformat()),
+            target_guild_id)
+        for event in cfp_due:
+            if days_until(event['cfp_close_date'], today) == CFP_REMINDER_DAYS:
+                if await self.notify_cfp(event, days_left=CFP_REMINDER_DAYS):
+                    posted += 1
         logger.info('Events poster: %d reminder(s) for %s', posted, today)
         if self.cfg.digest_enabled and today.weekday() == 0:
             await self.run_digest(today)
@@ -828,13 +1068,18 @@ class Events(commands.Cog):
 
     async def run_digest(self, today: Optional[date] = None) -> bool:
         today = today or self.today()
+        target_guild_id = await self._target_guild_id()
         rows = self._for_target_guild(
             await self.store.approved_between(today.isoformat(),
                                               (today + timedelta(days=DIGEST_DAYS)).isoformat()),
-            await self._target_guild_id())
-        embed = cards.digest_embed(rows, self.regions, today=today.isoformat())
+            target_guild_id)
+        cfp_rows = self._for_target_guild(
+            await self.store.cfps_closing_between(today.isoformat(),
+                                                  (today + timedelta(days=CFP_DIGEST_DAYS)).isoformat()),
+            target_guild_id)
+        embed = cards.digest_embed(rows, self.regions, today=today.isoformat(), cfp_events=cfp_rows)
         if self.cfg.dry_run:
-            logger.info('DRY RUN events digest: %d event(s)', len(rows))
+            logger.info('DRY RUN events digest: %d event(s), %d CFP(s)', len(rows), len(cfp_rows))
             return True
         # event_id 0 is a sentinel: the digest is not about one event, and
         # PRAGMA foreign_keys is off, so the row is not checked against a
@@ -879,6 +1124,7 @@ class Events(commands.Cog):
             'title': title,
             'start_date': start.isoformat(), 'end_date': end.isoformat(),
             'fingerprint': fingerprint(title, start), 'date_status': 'estimated',
+            'cfp_url': None, 'cfp_close_date': None, 'ticket_url': None,
             'status': 'pending', 'provenance': 'rollover', 'parent_event_id': parent['id'],
             'submitted_by': None, 'review_message_id': None, 'decided_by': None, 'decided_at': None,
             'reject_reason': None, 'last_verified_at': None,
@@ -928,12 +1174,116 @@ class Events(commands.Cog):
             except Exception:
                 logger.exception('Hacker Tracker discovery crashed; the rest of the sweep continues')
                 discovery = dict(self.EMPTY_DISCOVERY)
+        verify = None
+        if self.cfg.verify_enabled and today.weekday() == 6:
+            try:
+                verify = await self.run_verify(today)
+            except Exception:
+                logger.exception('Events verify job crashed; the rest of the sweep continues')
+                verify = dict(self.EMPTY_VERIFY)
         EVENTS_PENDING.set(await self.store.pending_count())
         result = {'retired': len(retired), 'rolled': rolled, 'expired': len(expired_ids), 'purged': purged,
                   'released_claims': released_claims}
         if discovery is not None:
             result['discovery'] = discovery
+        if verify is not None:
+            result['verify'] = verify
         logger.info('Events sweep for %s: %s', today, result)
+        return result
+
+    # -- verify job ------------------------------------------------------------
+
+    EMPTY_VERIFY = {'checked': 0, 'matched': 0, 'proposed': 0, 'errors': 0, 'skipped': 0}
+
+    async def _get_ai_manager(self):
+        ai_settings = getattr(getattr(self.bot, 'config', None), 'ai', None)
+        return await get_ai_manager(ai_settings, db=self.store.db if self.store else None)
+
+    async def run_verify(
+        self,
+        today: Optional[date] = None,
+        *,
+        session=None,
+        ai_manager=None,
+        limit: int = VERIFY_MAX_PER_RUN,
+        stale_days: int = VERIFY_STALE_DAYS,
+        resolver=None,
+    ) -> dict:
+        """Recheck approved upcoming event URLs (JSON-LD first, then remote AI),
+        stamping last_verified_at when the page agrees or posting 1-click
+        proposal cards when updates are detected."""
+        today = today or self.today()
+        result = dict(self.EMPTY_VERIFY)
+        guild_id = await self._target_guild_id()
+        due = self._for_target_guild(
+            await self.store.due_for_verification(
+                limit=limit,
+                stale_days=stale_days,
+                today=today.isoformat(),
+                guild_id=guild_id,
+            ),
+            guild_id,
+        )
+        if not due:
+            return result
+        manager = ai_manager if ai_manager is not None else await self._get_ai_manager()
+        for event in due:
+            url = clean_http_url(event.get('url'))
+            if not url:
+                result['skipped'] += 1
+                continue
+            result['checked'] += 1
+            try:
+                extraction = await ai_extract.extract_event_from_url(
+                    url,
+                    expected_title=event['title'],
+                    regions=self.regions,
+                    ai_manager=manager,
+                    session=session,
+                    max_bytes=self.cfg.fetch_max_bytes,
+                    resolver=resolver,
+                    today=today,
+                )
+            except ai_extract.FetchError as exc:
+                logger.warning('Verify event #%d (%s) fetch blocked/failed: %s',
+                               event['id'], event['title'], exc)
+                result['errors'] += 1
+                continue
+            except Exception:
+                logger.exception('Verify event #%d (%s) failed unexpectedly',
+                                 event['id'], event['title'])
+                result['errors'] += 1
+                continue
+            if extraction is None:
+                result['skipped'] += 1
+                continue
+            diff = ai_extract.build_proposal_diff(event, extraction)
+            if diff is None:
+                logger.info('Verify event #%d (%s): extracted unrelated event %r; skipping',
+                            event['id'], event['title'], extraction.data.get('title'))
+                result['skipped'] += 1
+                continue
+            if not diff:
+                _, closed = await self.store.mark_verified_and_close(event['id'])
+                for obsolete in closed:
+                    await self.refresh_proposal_card(event, obsolete)
+                result['matched'] += 1
+                continue
+            proposal_id = await self.store.insert_proposal(event['id'], diff)
+            if proposal_id is None:
+                await self.store.touch_verified(event['id'])
+                result['skipped'] += 1
+                continue
+            proposal = await self.store.get_proposal(proposal_id)
+            if proposal is not None:
+                msg_id = await self.post_proposal_card(event, proposal)
+                if msg_id:
+                    await self.store.set_proposal_review_message(proposal_id, msg_id)
+                    result['proposed'] += 1
+                else:
+                    await self.store.discard_unposted_proposal(proposal_id)
+                    result['errors'] += 1
+        logger.info('Events verify for %s: %s', today, result)
         return result
 
     # -- discovery -------------------------------------------------------------
@@ -986,8 +1336,9 @@ class Events(commands.Cog):
     async def _reconcile_conference(self, conf, guild_id: int, today: date) -> str:
         """One conference against the table. Returns the counter to bump:
         'new', 'linked', 'mismatches' or 'skipped'."""
-        row = hackertracker.conference_to_event(conf, guild_id=guild_id)
-        known = await self.store.find_source_note(guild_id, row['source_note'])
+        row = hackertracker.conference_to_event(conf, guild_id=guild_id, regions=self.regions)
+        ht_key = f'ht:{conf.code}'
+        known = await self.store.find_source_note(guild_id, ht_key)
         if known is not None:
             same_year = known['start_date'][:4] == row['start_date'][:4]
             # A retired/cancelled/rejected row is always reusable. An
@@ -1003,7 +1354,7 @@ class Events(commands.Cog):
             twin = await self.store.find_fingerprint(guild_id, row['fingerprint'])
             if twin is not None:
                 if not twin.get('source_note'):
-                    changes = {'source_url': row['source_url'], 'source_note': row['source_note']}
+                    changes = {'source_url': row['source_url'], 'source_note': ht_key}
                     if twin['status'] == 'pending' and twin.get('date_status') == 'estimated':
                         changes.update({'start_date': row['start_date'], 'end_date': row['end_date'],
                                         'date_status': 'confirmed'})
@@ -1035,13 +1386,22 @@ class Events(commands.Cog):
         channel = await self._channel(self.cfg.review_channel_id)
         if channel is None:
             return 'skipped'
-        try:
-            await channel.send(embed=cards.mismatch_embed(known, ht_start=row['start_date'], ht_end=row['end_date'],
-                                                          source_url=row['source_url']),
-                               allowed_mentions=cards.allowed_mentions([]))
-        except discord.HTTPException as e:
-            logger.warning('Hacker Tracker: mismatch notice for #%d failed: %s', known['id'], e)
+        proposal_payload = {
+            'start_date': row['start_date'],
+            'end_date': row['end_date'],
+            'date_status': 'confirmed',
+            '_source': 'hackertracker',
+            '_source_url': row['source_url'],
+        }
+        proposal_id = await self.store.insert_proposal(known['id'], proposal_payload, actor_id=0)
+        if proposal_id is None:
             return 'skipped'
+        proposal = await self.store.get_proposal(proposal_id)
+        msg_id = await self.post_proposal_card(known, proposal) if proposal is not None else None
+        if msg_id is None:
+            await self.store.discard_unposted_proposal(proposal_id)
+            return 'skipped'
+        await self.store.set_proposal_review_message(proposal_id, msg_id)
         await self.store.audit(known['id'], 0, 'hackertracker_mismatch', None, theirs)
         return 'mismatches'
 
@@ -1118,6 +1478,40 @@ class Events(commands.Cog):
             return f'{label}: allowed'
         return f'{label}: BLOCKED, grant {" and ".join(missing)} in {where}'
 
+    async def _keypool_status_line(self) -> str:
+        """Safe per-key_id summary (never reveals raw API keys)."""
+        ai_settings = getattr(getattr(self.bot, 'config', None), 'ai', None)
+        raw_keys = tuple(ai_config.gemini_api_keys(ai_settings))
+        if not raw_keys:
+            self._status_keypool_keys = ()
+            self._status_keypool = None
+            return 'key pool: 0 keys configured'
+        quota = ai_config.gemini_key_daily_quota(ai_settings)
+        db = self.store.db if self.store else None
+        if (
+            self._status_keypool is None
+            or self._status_keypool_keys != raw_keys
+            or self._status_keypool.daily_quota != quota
+        ):
+            self._status_keypool = KeyPool(raw_keys, db=db, daily_quota=quota)
+            self._status_keypool_keys = raw_keys
+        elif db is not None and not self._status_keypool.has_database:
+            self._status_keypool.attach_database(db)
+        summary = await self._status_keypool.status_summary()
+        parts = []
+        for item in summary[:8]:
+            if item['disabled']:
+                state = 'disabled'
+            elif item['cooldown_seconds'] > 0:
+                state = f"cooldown {item['cooldown_seconds']}s"
+            elif item['remaining'] <= 0:
+                state = 'exhausted'
+            else:
+                state = 'ok'
+            parts.append(f"{item['key_id']} ({item['remaining']}/{item['daily_quota']}, {state})")
+        extra = f' (+{len(summary) - 8} more)' if len(summary) > 8 else ''
+        return f"key pool: {len(summary)} key(s): {', '.join(parts)}{extra}"
+
     @events.command(name='status', description='Con Recon health')
     @app_commands.checks.has_permissions(moderate_members=True)
     async def events_status(self, interaction: discord.Interaction):
@@ -1139,6 +1533,10 @@ class Events(commands.Cog):
         can_mention = bool(channel) and channel.permissions_for(interaction.guild.me).mention_everyone
         review = f'<#{self.cfg.review_channel_id}>' if self.cfg.review_channel_id else 'not configured'
         review_channel = await self._channel(self.cfg.review_channel_id)
+        verify_state = 'on' if self.cfg.verify_enabled else 'off'
+        if self.cfg.verify_enabled and not self._verify_has_keys:
+            verify_state = 'on (JSON-LD only: no keys)'
+        keypool_line = await self._keypool_status_line()
         lines = [
             'Con Recon status:',
             f"dry run: {'on' if self.cfg.dry_run else 'off'}; channel <#{self.cfg.channel_id}>; "
@@ -1146,7 +1544,9 @@ class Events(commands.Cog):
             f"posts at {self.cfg.post_at[0]:02d}:{self.cfg.post_at[1]:02d} {self.cfg.timezone}; "
             f"reminders {', '.join(str(d) for d in self.cfg.reminder_days)} days out; "
             f"digest {'on' if self.cfg.digest_enabled else 'off'}; "
-            f"discovery: {'on' if self.cfg.discovery_enabled else 'off'}",
+            f"discovery: {'on' if self.cfg.discovery_enabled else 'off'}; "
+            f'verify: {verify_state}',
+            keypool_line,
             'counts: ' + (', '.join(f'{k}: {v}' for k, v in sorted(counts.items())) or 'no events yet'),
             f"next post: {self._local(next_post.isoformat()) if next_post else 'loop not running'}; "
             f"next sweep: {self._local(next_sweep.isoformat()) if next_sweep else 'loop not running'}",

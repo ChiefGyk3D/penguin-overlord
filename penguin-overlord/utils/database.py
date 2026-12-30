@@ -28,7 +28,7 @@ import aiosqlite
 
 logger = logging.getLogger(__name__)
 
-SCHEMA_VERSION = 3
+SCHEMA_VERSION = 4
 
 _SCHEMA = """
 CREATE TABLE IF NOT EXISTS schema_version (
@@ -97,6 +97,9 @@ CREATE TABLE IF NOT EXISTS events (
     country_code TEXT,              -- ISO 3166-1 alpha-2, NULL for online
     scope TEXT NOT NULL DEFAULT 'regional',  -- regional | national
     url TEXT,
+    cfp_url TEXT,
+    cfp_close_date TEXT,            -- ISO YYYY-MM-DD
+    ticket_url TEXT,
     notes TEXT,
     recurrence TEXT NOT NULL DEFAULT 'none', -- none | annual
     parent_event_id INTEGER,
@@ -243,6 +246,13 @@ class ModerationDatabase:
                 await self._conn.execute(
                     'ALTER TABLE mod_infractions ADD COLUMN corrected_category TEXT')
         # v3: events tables; CREATE IF NOT EXISTS in _SCHEMA is the whole migration.
+        if from_version < 4:
+            # v4: optional CFP and ticket-sale tracking fields on events.
+            cursor = await self._conn.execute('PRAGMA table_info(events)')
+            event_cols = {row[1] for row in await cursor.fetchall()}
+            for col in ('cfp_url', 'cfp_close_date', 'ticket_url'):
+                if col not in event_cols:
+                    await self._conn.execute(f'ALTER TABLE events ADD COLUMN {col} TEXT')
         await self._conn.execute('UPDATE schema_version SET version = ?', (SCHEMA_VERSION,))
         logger.info('Moderation database migrated v%d -> v%d', from_version, SCHEMA_VERSION)
         logger.info(f"Moderation database ready: {self.path}")

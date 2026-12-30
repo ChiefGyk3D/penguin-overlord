@@ -41,7 +41,6 @@ _COOLDOWN_DICT_MAX = 5000
 
 _USER_MENTION_RE = re.compile(r"<@!?\d+>")
 _CUSTOM_EMOJI_RE = re.compile(r"<a?:([A-Za-z0-9_]{1,64}):\d+>")
-_PII_URL_SPAN_RE = re.compile(r"https?://[^\s<>`]+", re.IGNORECASE)
 
 
 @dataclass(frozen=True)
@@ -87,16 +86,6 @@ def _redact_pii(text: str) -> str:
                 lambda m: "[redacted]" if _is_public_ip(m.group(0)) else m.group(0),
                 cleaned,
             )
-        elif name == "phone":
-            url_spans = [m.span() for m in _PII_URL_SPAN_RE.finditer(cleaned)]
-
-            def _replace_phone(match, spans=url_spans):
-                start, end = match.span()
-                if any(u_start <= start and end <= u_end for u_start, u_end in spans):
-                    return match.group(0)
-                return "[redacted]"
-
-            cleaned = pattern.sub(_replace_phone, cleaned)
         else:
             cleaned = pattern.sub("[redacted]", cleaned)
     return cleaned
@@ -378,6 +367,7 @@ class ArchBanter(commands.Cog):
         # and recent bot roast IDs eligible for one comeback volley.
         self._context: OrderedDict[int, deque[BanterContextEntry]] = OrderedDict()
         self._tracked_roasts: OrderedDict[int, _TrackedRoast] = OrderedDict()
+        self._consumed_roasts: OrderedDict[int, tuple[float, int]] = OrderedDict()
         self._comeback_user_cooldowns: dict[int, float] = {}
         self._comeback_channel_cooldowns: dict[int, float] = {}
 
@@ -674,6 +664,24 @@ class ArchBanter(commands.Cog):
         while len(self._tracked_roasts) > TRACKED_ROAST_MAX:
             self._tracked_roasts.popitem(last=False)
 
+        expired_consumed = [
+            msg_id
+            for msg_id, (ts, _cid) in self._consumed_roasts.items()
+            if (now - ts) > self.tracked_roast_ttl_seconds
+        ]
+        for msg_id in expired_consumed:
+            self._consumed_roasts.pop(msg_id, None)
+        while len(self._consumed_roasts) > TRACKED_ROAST_MAX:
+            self._consumed_roasts.popitem(last=False)
+
+    def _mark_roast_consumed(self, msg_id: Optional[int], channel_id: int, now: float) -> None:
+        if not isinstance(msg_id, int):
+            return
+        self._consumed_roasts[msg_id] = (now, channel_id)
+        self._consumed_roasts.move_to_end(msg_id)
+        while len(self._consumed_roasts) > TRACKED_ROAST_MAX:
+            self._consumed_roasts.popitem(last=False)
+
     def _track_roast_message(self, sent_msg, distro: str, channel_id: int, roast_text: str, now: float) -> None:
         """Remember a sent roast message ID so a direct reply can trigger one comeback."""
         self._prune_tracked_roasts(now)
@@ -720,7 +728,9 @@ class ArchBanter(commands.Cog):
         available_jokes = [j for j in jokes if j not in self.recent_jokes and j not in excluded]
         if len(available_jokes) < 10:
             self.recent_jokes = []
-            available_jokes = [j for j in jokes if j not in excluded] or list(jokes)
+            available_jokes = [j for j in jokes if j not in excluded]
+        if not available_jokes:
+            return None
 
         random.shuffle(available_jokes)
         chosen = None
@@ -761,12 +771,18 @@ class ArchBanter(commands.Cog):
             return False
 
         self._prune_tracked_roasts(now_mono)
+        consumed = self._consumed_roasts.get(ref_msg_id)
+        if consumed is not None and consumed[1] == channel_id:
+            # Already received its single volley (or is itself a comeback);
+            # consume the reply without falling through to detect_distro().
+            return True
+
         tracked = self._tracked_roasts.get(ref_msg_id)
         if tracked is None or tracked.channel_id != channel_id:
             return False
 
         if not (message.content and message.content.strip()):
-            return False
+            return True
 
         # Fail closed before any cooldown update, LLM call, or fallback if the
         # operator blocklist is configured but unreadable.
@@ -779,18 +795,19 @@ class ArchBanter(commands.Cog):
         user_id = message.author.id
         last_user = self._comeback_user_cooldowns.get(user_id)
         if last_user is not None and (now_mono - last_user) < self.comeback_user_cooldown_seconds:
-            return False
+            return True
         last_chan = self._comeback_channel_cooldowns.get(channel_id)
         if last_chan is not None and (now_mono - last_chan) < self.comeback_channel_cooldown_seconds:
-            return False
+            return True
 
         if self.comeback_chance <= 0.0 or random.random() >= self.comeback_chance:
-            return False
+            return True
 
         # Consume the tracked roast atomically BEFORE any await so concurrent
         # replies during LLM latency can never trigger a second volley, and
         # never track the comeback message ID itself (zero loops).
         self._tracked_roasts.pop(ref_msg_id, None)
+        self._mark_roast_consumed(ref_msg_id, channel_id, now_mono)
         self._comeback_user_cooldowns[user_id] = now_mono
         self._comeback_channel_cooldowns[channel_id] = now_mono
         if len(self._comeback_user_cooldowns) > _COOLDOWN_DICT_MAX:
@@ -838,6 +855,7 @@ class ArchBanter(commands.Cog):
         try:
             sent_msg = await message.channel.send(response, allowed_mentions=allowed_mentions)
             sent_mono = time.monotonic()
+            self._mark_roast_consumed(getattr(sent_msg, "id", None), channel_id, sent_mono)
             self._record_bot_sent_context(channel_id, sent_msg, comeback, sent_mono)
             mode = "AI comeback" if used_ai else "classic comeback"
             logger.info(f"Responded with {distro} comeback to {message.author.name} in {message.guild.name} [{mode}]")

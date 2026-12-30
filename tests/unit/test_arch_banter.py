@@ -1412,3 +1412,113 @@ async def test_static_mixin_still_respects_operator_blocklist_fail_closed(monkey
     msg = make_message("i use arch btw", user_id=961)
     await cog.on_message(msg)
     assert msg.sent == []
+
+
+# -- Daybreak R1 regression tests (426-1, 426-2, 426-3) ---------------------
+
+
+async def test_declined_or_consumed_tracked_reply_never_falls_through_to_distro_roast(monkeypatch, tmp_path):
+    monkeypatch.setenv("DATA_DIR", str(tmp_path))
+    # 426-1a: comeback_chance=0.0 with ordinary cooldown=0 must NOT fall through
+    cog = ArchBanter(
+        bot=bot_with_config(
+            ARCH_BANTER_LLM="false",
+            ARCH_BANTER_COOLDOWN_SECONDS="0",
+            ARCH_BANTER_COMEBACK_CHANCE="0.0",
+        )
+    )
+    now = [8000.0]
+    monkeypatch.setattr("cogs.arch_banter.time.monotonic", lambda: now[0])
+    cog._track_roast_message(types.SimpleNamespace(id=9401), "arch", 2, "orig roast", now[0])
+
+    reply_zero = make_message(
+        "I use Arch btw",
+        user_id=970,
+        channel_id=2,
+        reference=types.SimpleNamespace(message_id=9401, channel_id=2, type=None),
+    )
+    await cog.on_message(reply_zero)
+    assert reply_zero.sent == []
+
+    # 426-1b: After 1 comeback fires, replying to either the original roast or the comeback
+    # with "I use Arch btw" (and cooldown=0) must NOT trigger a second volley.
+    cog2 = ArchBanter(
+        bot=bot_with_config(
+            ARCH_BANTER_LLM="false",
+            ARCH_BANTER_COOLDOWN_SECONDS="0",
+            ARCH_BANTER_COMEBACK_CHANCE="1.0",
+            ARCH_BANTER_COMEBACK_USER_COOLDOWN_SECONDS="0",
+            ARCH_BANTER_COMEBACK_CHANNEL_COOLDOWN_SECONDS="0",
+        )
+    )
+    cog2._track_roast_message(types.SimpleNamespace(id=9402), "arch", 2, "orig roast", now[0])
+
+    first = make_message(
+        "I use Arch btw",
+        user_id=971,
+        channel_id=2,
+        reference=types.SimpleNamespace(message_id=9402, channel_id=2, type=None),
+        send_return_id=9403,
+    )
+    await cog2.on_message(first)
+    assert len(first.sent) == 1
+
+    second_on_orig = make_message(
+        "I use Arch btw",
+        user_id=972,
+        channel_id=2,
+        reference=types.SimpleNamespace(message_id=9402, channel_id=2, type=None),
+    )
+    await cog2.on_message(second_on_orig)
+    assert second_on_orig.sent == []
+
+    reply_on_comeback = make_message(
+        "I use Arch btw",
+        user_id=972,
+        channel_id=2,
+        reference=types.SimpleNamespace(message_id=9403, channel_id=2, type=None),
+    )
+    await cog2.on_message(reply_on_comeback)
+    assert reply_on_comeback.sent == []
+
+
+async def test_context_ring_redacts_phone_numbers_inside_urls(banter):
+    # 426-2: phone-shaped substrings inside URLs must be redacted too
+    msg = make_message("check https://example.test/313-555-8282 right now", user_id=973, channel_id=71)
+    await banter.on_message(msg)
+    entry = banter._context[71][-1]
+    assert "313-555-8282" not in entry.text
+    assert "[redacted]" in entry.text
+
+
+async def test_single_joke_override_comeback_skips_instead_of_repeating_original(monkeypatch, tmp_path):
+    import json
+    from tests.unit.test_roast_data import good
+
+    # 426-3: with a 1-joke operator override, comeback must not repeat the original roast verbatim
+    (tmp_path / "ov").mkdir()
+    (tmp_path / "ov" / "nix.json").write_text(json.dumps(good(fallback_jokes=["the only nix joke"])))
+    monkeypatch.setenv("DATA_DIR", str(tmp_path))
+
+    cog = ArchBanter(
+        bot=bot_with_config(
+            ARCH_BANTER_LLM="false",
+            ARCH_BANTER_DATA_DIR=str(tmp_path / "ov"),
+            ARCH_BANTER_COOLDOWN_SECONDS="0",
+            ARCH_BANTER_COMEBACK_CHANCE="1.0",
+            ARCH_BANTER_COMEBACK_USER_COOLDOWN_SECONDS="0",
+            ARCH_BANTER_COMEBACK_CHANNEL_COOLDOWN_SECONDS="0",
+        )
+    )
+    initial = make_message("finally installed NixOS", user_id=974, message_id=9500, send_return_id=9501)
+    await cog.on_message(initial)
+    assert initial.sent == ["<@974> the only nix joke"]
+
+    reply = make_message(
+        "hey that is unfair",
+        user_id=974,
+        message_id=9502,
+        reference=types.SimpleNamespace(message_id=9501, channel_id=2, type=None),
+    )
+    await cog.on_message(reply)
+    assert reply.sent == []

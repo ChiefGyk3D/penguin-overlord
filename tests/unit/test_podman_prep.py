@@ -5,6 +5,7 @@
 """Static and unit checks for rootless Podman + systemd Quadlet readiness."""
 
 import configparser
+import os
 import re
 import shutil
 import subprocess
@@ -21,6 +22,7 @@ MAIN_QUADLET = PODMAN_DIR / "penguin-overlord.container"
 NEWS_QUADLET = PODMAN_DIR / "penguin-news@.container"
 NEWS_TIMER = PODMAN_DIR / "penguin-news@.timer"
 PODMAN_DOC = REPO_ROOT / "docs" / "deployment" / "PODMAN.md"
+QUADLET_BIN = Path("/usr/libexec/podman/quadlet")
 
 # Matches RFC 1918 private IPv4 addresses (10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16).
 _RFC1918_RE = re.compile(
@@ -76,6 +78,7 @@ def test_main_quadlet_has_required_sections_and_directives():
         assert unit.has_section(section), f"Missing [{section}] section in {MAIN_QUADLET.name}"
 
     container = unit["Container"]
+    assert container.get("ContainerName") == "penguin-overlord"
     assert container.get("Image") == "ghcr.io/chiefgyk3d/penguin-overlord:latest"
     assert container.get("UserNS") == "keep-id:uid=999,gid=999"
     assert container.get("LogDriver") == "journald"
@@ -104,15 +107,25 @@ def test_news_template_quadlet_and_timer_consistency():
     container_unit = _parse_unit(NEWS_QUADLET)
     for section in ("Unit", "Container", "Service"):
         assert container_unit.has_section(section), f"Missing [{section}] in {NEWS_QUADLET.name}"
+    assert not container_unit.has_section("Install"), (
+        "Timer-triggered template .container units should not self-enable via [Install]"
+    )
 
     container = container_unit["Container"]
+    assert container.get("ContainerName") == "penguin-news-%i"
+    assert container.get("Image") == "ghcr.io/chiefgyk3d/penguin-overlord:latest"
+    assert container.get("EnvironmentFile"), "EnvironmentFile must be set in news Quadlet"
     assert container.get("UserNS") == "keep-id:uid=999,gid=999"
     assert container.get("LogDriver") == "journald"
+    assert container.get("HealthCmd") == "none"
     volume = container.get("Volume", "")
     assert ":/app/data:" in volume and "z" in volume.split(":")[-1].split(","), (
         f"News template must share /app/data with :z label, got: {volume!r}"
     )
-    assert "news_runner.py" in container.get("Exec", "")
+    exec_cmd = container.get("Exec", "")
+    assert "news_runner.py" in exec_cmd and "--category %i" in exec_cmd, (
+        f"Expected news_runner.py --category %i in Exec=, got: {exec_cmd!r}"
+    )
 
     service = container_unit["Service"]
     assert service.get("Type") == "oneshot"
@@ -121,8 +134,30 @@ def test_news_template_quadlet_and_timer_consistency():
     timer_unit = _parse_unit(NEWS_TIMER)
     for section in ("Unit", "Timer", "Install"):
         assert timer_unit.has_section(section), f"Missing [{section}] in {NEWS_TIMER.name}"
+    assert timer_unit["Unit"].get("Requires") is None, (
+        "Timer unit must not set Requires= on its service (triggers immediate runs on enable/start)"
+    )
     assert timer_unit["Timer"].get("Unit") == "penguin-news@%i.service"
+    assert timer_unit["Timer"].get("RandomizedDelaySec"), "Timer must set RandomizedDelaySec to stagger category runs"
+    assert timer_unit["Timer"].get("FixedRandomDelay") == "true"
     assert timer_unit["Timer"].get("Persistent") == "true"
+
+
+@pytest.mark.parametrize("path", [MAIN_QUADLET, PODMAN_DOC])
+def test_macvlan_network_examples_do_not_set_network_level_dns(path: Path):
+    text = path.read_text(encoding="utf-8")
+    # Netavark rejects --dns on macvlan networks; DNS= belongs in [Container].
+    network_blocks = re.findall(
+        r"\[Network\]\n(.*?)(?:\n\s*#?\s*\n|\n```|\n\s*(?:#\s*)?\[|\Z)",
+        text,
+        flags=re.DOTALL,
+    )
+    assert network_blocks, f"Expected [Network] macvlan example in {path.relative_to(REPO_ROOT)}"
+    for block in network_blocks:
+        if "Driver=macvlan" in block:
+            assert not re.search(r"^\s*#?\s*DNS=", block, flags=re.MULTILINE), (
+                f"macvlan [Network] block in {path.relative_to(REPO_ROOT)} must not set DNS="
+            )
 
 
 @pytest.mark.parametrize(
@@ -142,6 +177,11 @@ def test_podman_templates_and_docs_contain_no_private_ips_or_em_dashes(path: Pat
     assert "\u2014" not in text, f"Em dash found in {path.relative_to(REPO_ROOT)}"
 
 
+@pytest.mark.parametrize("path", [DOCKERFILE, DOCKER_COMPOSE, ENTRYPOINT])
+def test_container_files_contain_no_em_dashes(path: Path):
+    assert "\u2014" not in path.read_text(encoding="utf-8"), f"Em dash found in {path.relative_to(REPO_ROOT)}"
+
+
 def test_entrypoint_mentions_docker_and_podman_and_passes_syntax_checks():
     text = ENTRYPOINT.read_text(encoding="utf-8")
     assert "podman unshare" in text
@@ -153,6 +193,7 @@ def test_entrypoint_mentions_docker_and_podman_and_passes_syntax_checks():
         ["bash", "-n", str(ENTRYPOINT)],
         capture_output=True,
         text=True,
+        timeout=30,
         check=False,
     )
     assert bash_check.returncode == 0, f"bash -n failed: {bash_check.stderr}"
@@ -163,6 +204,39 @@ def test_entrypoint_mentions_docker_and_podman_and_passes_syntax_checks():
             [shellcheck_bin, str(ENTRYPOINT)],
             capture_output=True,
             text=True,
+            timeout=30,
             check=False,
         )
         assert sc.returncode == 0, f"shellcheck failed:\n{sc.stdout}\n{sc.stderr}"
+
+
+def test_quadlet_generator_dryrun_when_installed():
+    if not QUADLET_BIN.is_file():
+        pytest.skip("podman quadlet generator not installed on this host")
+
+    ver_proc = subprocess.run(
+        [str(QUADLET_BIN), "-version"],
+        capture_output=True,
+        text=True,
+        timeout=15,
+        check=False,
+    )
+    ver_match = re.search(r"(\d+)\.(\d+)", ver_proc.stdout + ver_proc.stderr)
+    if not ver_match or (int(ver_match.group(1)), int(ver_match.group(2))) < (5, 0):
+        pytest.skip(f"quadlet >= 5.0 required for template/oneshot units (found: {ver_proc.stdout.strip()!r})")
+
+    env = os.environ.copy()
+    env["QUADLET_UNIT_DIRS"] = str(PODMAN_DIR)
+    proc = subprocess.run(
+        [str(QUADLET_BIN), "-dryrun", "-user", "-no-kmsg-log"],
+        capture_output=True,
+        text=True,
+        env=env,
+        timeout=30,
+        check=False,
+    )
+    assert proc.returncode == 0, f"quadlet -dryrun failed:\n{proc.stdout}\n{proc.stderr}"
+    assert "---penguin-overlord.service---" in proc.stdout
+    assert "---penguin-news@.service---" in proc.stdout
+    assert "--userns keep-id:uid=999,gid=999" in proc.stdout
+    assert "--log-driver journald" in proc.stdout

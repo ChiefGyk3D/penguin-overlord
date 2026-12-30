@@ -14,8 +14,8 @@
 
 [Unit]
 Description=Penguin Overlord Discord Bot (Podman Quadlet)
-After=network-online.target
-Wants=network-online.target
+# Quadlet automatically adds Wants/After=podman-user-wait-network-online.service
+# in rootless user mode (and network-online.target in rootful mode).
 
 [Container]
 ContainerName=penguin-overlord
@@ -66,10 +66,10 @@ HealthOnFailure=none
 #     Driver=macvlan
 #     Subnet=192.0.2.0/24
 #     Gateway=192.0.2.1
-#     DNS=192.0.2.1
 #     Options=parent=eth0
 #
-#   In this [Container] section:
+#   In this [Container] section (set DNS= here, not in [Network], because
+#   Netavark disables network-level DNS for macvlan networks):
 # Network=penguin-vlan.network
 # IP=192.0.2.54
 # DNS=192.0.2.1

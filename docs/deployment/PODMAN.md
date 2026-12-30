@@ -10,9 +10,12 @@ removing the root-privileged Docker daemon from the runtime path.
 
 ## 1. Prerequisites
 
-- **Podman 4.4 or newer** (Podman 5.x recommended) with the Quadlet systemd
-  generator (`/usr/libexec/podman/quadlet` or
-  `/usr/lib/systemd/system-generators/podman-system-generator`).
+- **Podman 5.0 or newer** with the Quadlet systemd generator
+  (`/usr/libexec/podman/quadlet` or
+  `/usr/lib/systemd/system-generators/podman-system-generator`). Template
+  `.container` units (`penguin-news@.container`) and `Type=oneshot` container
+  units require Podman 5.0+; hosts on Podman 4.7 to 4.9 (such as stock Ubuntu
+  24.04 with Podman 4.9.3) can only use non-templated main-bot units.
 - **Rootless networking backend**: `pasta` (default in Podman 5+) or
   `slirp4netns`.
 - **Subordinate UID/GID ranges** configured in `/etc/subuid` and `/etc/subgid`
@@ -43,11 +46,21 @@ Integrity, and Availability:
 | **Integrity** | Duplicate Discord posts if Docker and Podman run simultaneously, or state file corruption from mismatched UIDs | Stop and disable the old Docker units before starting Quadlet; back up `./data` first; verify `UserNS=keep-id:uid=999,gid=999` on every unit |
 | **Availability** | Bot stops on SSH logout, or SELinux denies `/app/data` writes across bot and timers | Verify `loginctl enable-linger "$USER"`, validate Quadlet syntax with `-dryrun`, use `:z` (shared) on `/app/data`, and keep the Docker service file intact until Podman is verified live |
 
-Back up your existing state directory before making changes:
+Back up your existing state before making changes (choose the command matching
+your current Docker storage):
 
 ```bash
-cp -a ~/penguin-overlord/data ~/penguin-overlord/data.pre-podman.bak
 chmod 600 ~/penguin-overlord/.env
+
+# Option A: if your Docker setup uses a host bind mount (~/penguin-overlord/data):
+cp -a ~/penguin-overlord/data ~/penguin-overlord/data.pre-podman.bak
+
+# Option B: if your Docker setup uses the named volume (penguin-overlord_penguin-data):
+docker run --rm \
+  -v penguin-overlord_penguin-data:/src:ro \
+  -v "${HOME}/penguin-overlord:/backup" \
+  docker.io/library/alpine:latest \
+  tar -czf /backup/data.pre-podman.tar.gz -C /src .
 ```
 
 ## 3. UID/GID 999:999 Ownership and SELinux `:z`
@@ -150,8 +163,7 @@ only `ContainerName=` and `Exec=`:
 ```ini
 [Unit]
 Description=Penguin Overlord KEV Poster (Podman Quadlet)
-After=network-online.target
-Wants=network-online.target
+# Quadlet automatically injects podman-user-wait-network-online.service in user mode.
 
 [Container]
 ContainerName=penguin-kev
@@ -241,13 +253,13 @@ documentation IPs shown; substitute your own subnet and parent interface):
 Driver=macvlan
 Subnet=192.0.2.0/24
 Gateway=192.0.2.1
-DNS=192.0.2.1
 Options=parent=eth0
 ```
 
 Then in `/etc/containers/systemd/penguin-overlord.container` (note that rootful
-units use absolute paths instead of `%h` and omit `UserNS=keep-id:...`, keeping
-`chown -R 999:999` on the host data directory):
+units use absolute paths instead of `%h`, omit `UserNS=keep-id:...`, keep
+`chown -R 999:999` on the host data directory, and set `DNS=` on `[Container]`
+because Netavark disables network-level DNS for `macvlan` networks):
 
 ```ini
 Network=penguin-vlan.network
@@ -280,7 +292,7 @@ podman pull ghcr.io/chiefgyk3d/penguin-overlord:latest
 ```bash
 # Stop and disable the legacy rootful Docker service (and timers, if installed)
 sudo systemctl disable --now penguin-overlord.service
-for unit in $(systemctl list-unit-files 'penguin-*.timer' --no-legend | awk '{print $1}'); do
+for unit in $(systemctl list-units --type=timer --all 'penguin-*.timer' --no-legend --plain | awk '{print $1}'); do
   sudo systemctl disable --now "$unit"
 done
 
@@ -327,9 +339,9 @@ Confirm in Discord that the bot responds to `/help` (or `!help`) and no
 If anything fails during cutover, revert cleanly to the previous Docker unit:
 
 ```bash
-# 1. Stop Quadlet user service and any enabled user timers
+# 1. Stop Quadlet user service and any enabled instantiated user timers
 systemctl --user stop penguin-overlord.service
-for unit in $(systemctl --user list-unit-files 'penguin-*.timer' --no-legend | awk '{print $1}'); do
+for unit in $(systemctl --user list-units --type=timer --all 'penguin-*.timer' --no-legend --plain | awk '{print $1}'); do
   systemctl --user disable --now "$unit"
 done
 

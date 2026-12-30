@@ -26,11 +26,17 @@
 
 [Unit]
 Description=Penguin Overlord News Fetcher Timer (%i)
-Requires=penguin-news@%i.service
+# Do NOT add Requires=penguin-news@%i.service here: in systemd, Requires= on a
+# .timer unit activates the service immediately when the timer starts instead
+# of waiting for OnCalendar=, and couples timer health to service exit status.
 
 [Timer]
 Unit=penguin-news@%i.service
 OnCalendar=*-*-* 00,04,08,12,16,20:00:00
+# Deterministic per-instance stagger across 15 minutes so multiple enabled
+# categories do not fire simultaneously even without per-category drop-ins.
+RandomizedDelaySec=15min
+FixedRandomDelay=true
 Persistent=true
 AccuracySec=1min
 

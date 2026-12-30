@@ -298,3 +298,46 @@ def test_automod_keywords_cover_the_denylist_and_name_terms():
     assert 'hitler' in words and 'kike' in words
     assert len(words) <= 1000 and all(len(w) <= 60 for w in words)
     assert len(set(words)) == len(words)
+
+
+async def test_profile_screen_handles_unreadable_operator_blocklist(monkeypatch, tmp_path, cog):
+    import os
+
+    monkeypatch.setenv('DATA_DIR', str(tmp_path))
+    os.mkfifo(tmp_path / 'blocklist.txt')
+
+    # Never raises TypeError on tuple concatenation
+    assert isinstance(ps._name_terms(), tuple)
+    assert ps.screen_terms(['normal_user']) is None
+    assert 'hitler' in ps.automod_keywords()
+
+    # /profile status reports the configuration error without crashing
+    status_replies = []
+    interaction = types.SimpleNamespace(
+        response=types.SimpleNamespace(
+            send_message=lambda text, **kw: _async_append(status_replies, text),
+            defer=lambda **kw: _async_noop(),
+        ),
+        followup=types.SimpleNamespace(
+            send=lambda text, **kw: _async_append(status_replies, text),
+        ),
+        guild=types.SimpleNamespace(),
+    )
+    await cog.profile_status.callback(cog, interaction)
+    assert any('ERROR' in msg for msg in status_replies)
+
+    # /profile sync-automod refuses to overwrite AutoMod with incomplete keywords
+    sync_replies = []
+    interaction.followup = types.SimpleNamespace(
+        send=lambda text, **kw: _async_append(sync_replies, text),
+    )
+    await cog.profile_sync_automod.callback(cog, interaction)
+    assert any('refusing to overwrite' in msg for msg in sync_replies)
+
+
+async def _async_append(bucket, value):
+    bucket.append(value)
+
+
+async def _async_noop():
+    return None

@@ -132,7 +132,7 @@ async def test_prompt_carries_k_angles_and_the_user_text():
 async def test_defaults_keep_temperature_and_max_tokens():
     m = FakeManager(['abc 🔥'])
     await roaster(m).roast('x', 'u')
-    assert m.calls[0]['temperature'] == 0.85 and m.calls[0]['max_tokens'] == 80
+    assert m.calls[0]['temperature'] == 0.85 and m.calls[0]['max_tokens'] == 110
 
 
 async def test_temperature_and_max_tokens_are_configurable():

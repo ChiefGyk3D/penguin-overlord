@@ -1178,3 +1178,25 @@ async def test_routed_second_stage_does_not_inherit_the_guards_ctx(monkeypatch):
     call = manager.calls[1]
     assert call['host'] == 'http://host-b:5002'
     assert call['num_ctx'] is None and call['keep_alive'] is None
+
+
+async def test_moderation_analyze_does_not_mislabel_safe_message_on_broken_blocklist(monkeypatch, tmp_path):
+    import os
+    from ai.features.moderation import ModerationAnalyzer
+
+    monkeypatch.setenv('DATA_DIR', str(tmp_path))
+    os.mkfifo(tmp_path / 'blocklist.txt')
+
+    class SafeManager:
+        ai_settings = None
+
+        async def generate(self, **kw):
+            return 'SAFE: true\nCATEGORY: safe\nCONFIDENCE: 0.99\nREASON: benign\nACTION: none\nPII: none'
+
+    analyzer = ModerationAnalyzer(SafeManager())
+    safe_result = await analyzer.analyze('hello world, nice linux setup', 'alice')
+    assert safe_result.is_safe is True and safe_result.category == 'safe'
+
+    # Built-in deny-list terms are still caught even when operator blocklist fails
+    slur_result = await analyzer.analyze('1488', 'mallory')
+    assert slur_result.is_safe is False and slur_result.category == 'hate_speech'

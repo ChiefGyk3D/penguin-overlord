@@ -634,3 +634,11 @@ def test_mod_ignore_moderators_parses_and_validates():
     message = _problems(MOD_IGNORE_MODERATORS='maybe')
     assert 'MOD_IGNORE_MODERATORS' in message
     assert 'true/false' in message
+
+
+def test_mod_context_max_age_seconds_parses_and_validates():
+    assert _load().moderation.context_max_age_seconds == 900.0
+    assert _load(MOD_CONTEXT_MAX_AGE_SECONDS='600').moderation.context_max_age_seconds == 600.0
+    for bad in ('0', '-10', '999999', 'nan', 'soon'):
+        message = _problems(MOD_CONTEXT_MAX_AGE_SECONDS=bad)
+        assert 'MOD_CONTEXT_MAX_AGE_SECONDS' in message

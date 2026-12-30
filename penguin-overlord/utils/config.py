@@ -239,6 +239,7 @@ class ModerationConfig:
     timeout_minutes: int = 10
     min_message_length: int = 6
     user_cooldown_seconds: float = 20.0
+    context_max_age_seconds: float = 900.0
     retention_days: int = 90
     alert_channel_id: Optional[int] = None
     ping_role_id: Optional[int] = None
@@ -743,6 +744,8 @@ def _load_moderation(r: _Reader) -> ModerationConfig:
         timeout_minutes=r.int('MOD_TIMEOUT_MINUTES', 10),
         min_message_length=r.int('MOD_MIN_MESSAGE_LENGTH', 6),
         user_cooldown_seconds=r.float('MOD_USER_COOLDOWN_SECONDS', 20.0),
+        context_max_age_seconds=_ranged_float(
+            r, 'MOD_CONTEXT_MAX_AGE_SECONDS', 900.0, 1.0, 86400.0),
         retention_days=r.int('MOD_RETENTION_DAYS', 90),
         alert_channel_id=r.snowflake('MOD_ALERT_CHANNEL_ID'),
         ping_role_id=r.snowflake('MOD_PING_ROLE_ID'),

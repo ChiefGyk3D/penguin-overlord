@@ -274,11 +274,14 @@ class ModerationDatabase:
 
     async def get_user_infraction_count(self, guild_id: int, user_id: int,
                                         days: int = 30,
-                                        exclude_false_positives: bool = True) -> int:
+                                        exclude_false_positives: bool = True,
+                                        confirmed_only: bool = False) -> int:
         cutoff = (datetime.now(timezone.utc) - timedelta(days=days)).isoformat()
         query = ("SELECT COUNT(*) AS n FROM mod_infractions "
                  "WHERE guild_id = ? AND user_id = ? AND created_at >= ?")
-        if exclude_false_positives:
+        if confirmed_only:
+            query += " AND human_verdict = 'confirmed'"
+        elif exclude_false_positives:
             query += " AND (human_verdict IS NULL OR human_verdict != 'false_positive')"
         cursor = await self._conn.execute(query, (guild_id, user_id, cutoff))
         row = await cursor.fetchone()

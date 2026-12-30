@@ -10,18 +10,104 @@ Because Arch users are the crossfit vegans of Linux!
 import logging
 import random
 import re
+import time
+from collections import OrderedDict, deque
+from dataclasses import dataclass
 from datetime import datetime
-from typing import Optional
+from typing import Any, Optional
 
 import discord
 from discord.ext import commands
 
+from ai.features.arch_roaster import has_context_injection
+from ai.features.moderation import PII_PATTERNS, _is_public_ip, sanitize_inline
 from ai.features.roast_loader import DISTROS, load_roast_data
-from ai.guardrails import OperatorListError, _load_operator_blocklist, find_blocked_terms
+from ai.guardrails import OperatorListError, _load_operator_blocklist, find_blocked_terms, strip_invisible
 from utils.config import section_config
 from utils.state import load_json_state, save_json_state, state_path
 
 logger = logging.getLogger(__name__)
+
+# Bounded per-channel context ring and reply-to-bot comeback tracking.
+BANTER_CONTEXT_RING_SIZE = 8
+BANTER_CONTEXT_PROMPT_LINES = 6
+BANTER_CONTEXT_MAX_AGE_SECONDS = 300.0
+BANTER_CONTEXT_MAX_CHANNELS = 256
+BANTER_CONTEXT_MAX_TEXT_CHARS = 180
+
+TRACKED_ROAST_MAX = 200
+TRACKED_ROAST_TTL_SECONDS = 900.0
+_COOLDOWN_DICT_MAX = 5000
+
+_USER_MENTION_RE = re.compile(r"<@!?\d+>")
+_CUSTOM_EMOJI_RE = re.compile(r"<a?:([A-Za-z0-9_]{1,64}):\d+>")
+_PII_URL_SPAN_RE = re.compile(r"https?://[^\s<>`]+", re.IGNORECASE)
+
+
+@dataclass(frozen=True)
+class BanterContextEntry:
+    """Sanitized message stored in the per-channel banter context ring."""
+
+    monotonic_ts: float
+    display_name: str
+    role_tag: str = ""
+    text: str = ""
+    message_id: Optional[int] = None
+
+
+@dataclass(frozen=True)
+class _TrackedRoast:
+    """Tracked bot roast eligible for at most one cooldown-capped comeback volley."""
+
+    distro: str
+    monotonic_ts: float
+    channel_id: int
+    roast_text: str
+    raw_roast_text: str = ""
+
+
+def _format_relative_age(age_seconds: float) -> str:
+    """Compact relative timestamp prefix such as [-12s] or [-2m]."""
+    age = max(0, int(age_seconds))
+    if age < 60:
+        return f"[-{age}s]"
+    if age < 3600:
+        return f"[-{age // 60}m]"
+    return f"[-{age // 3600}h]"
+
+
+def _redact_pii(text: str) -> str:
+    """Redact regex-matched raw PII before storing text in the banter context ring."""
+    if not text:
+        return ""
+    cleaned = strip_invisible(text)
+    for name, pattern in PII_PATTERNS.items():
+        if name == "ip_address":
+            cleaned = pattern.sub(
+                lambda m: "[redacted]" if _is_public_ip(m.group(0)) else m.group(0),
+                cleaned,
+            )
+        elif name == "phone":
+            url_spans = [m.span() for m in _PII_URL_SPAN_RE.finditer(cleaned)]
+
+            def _replace_phone(match, spans=url_spans):
+                start, end = match.span()
+                if any(u_start <= start and end <= u_end for u_start, u_end in spans):
+                    return match.group(0)
+                return "[redacted]"
+
+            cleaned = pattern.sub(_replace_phone, cleaned)
+        else:
+            cleaned = pattern.sub("[redacted]", cleaned)
+    return cleaned
+
+
+def _is_forwarded_reference(ref) -> bool:
+    """True when *ref* is a Discord message forward rather than a direct reply."""
+    ref_type = getattr(ref, "type", None)
+    forward_enum = getattr(getattr(discord, "MessageReferenceType", None), "forward", None)
+    return forward_enum is not None and ref_type == forward_enum
+
 
 # Shipped roast data (jokes, house jokes). A malformed shipped file is a
 # packaging bug and fails the import, which tests/unit/test_cog_loading.py catches.
@@ -268,19 +354,32 @@ class ArchBanter(commands.Cog):
 
     def __init__(self, bot):
         self.bot = bot
-        # Track recent responses to avoid spam (user_id: timestamp)
-        self.recent_responses = {}
-        self.cooldown_seconds = 300  # 5 minutes between jokes per user
+        # Optional AI-generated roasts (requires AI_ENABLED + AI_ROASTING_ENABLED
+        # too); the static joke list below is always the fallback.
+        banter = section_config(bot, "banter")
+        self.llm_enabled = banter.arch_llm
+        # Track recent responses to avoid spam ((user_id, distro): timestamp)
+        self.recent_responses: dict[tuple[int, str], float] = {}
+        self.cooldown_seconds = banter.arch_cooldown_seconds
+        self.static_chance = banter.arch_static_chance
 
         # Track recently used jokes to avoid repetition (keep last 20)
         self.recent_jokes = []
         self.max_recent_jokes = 20
 
-        # Optional AI-generated roasts (requires AI_ENABLED + AI_ROASTING_ENABLED
-        # too); the static joke list below is always the fallback.
-        banter = section_config(bot, "banter")
-        self.llm_enabled = banter.arch_llm
+        self.comeback_chance = banter.comeback_chance
+        self.comeback_user_cooldown_seconds = banter.comeback_user_cooldown_seconds
+        self.comeback_channel_cooldown_seconds = banter.comeback_channel_cooldown_seconds
+        self.context_max_age_seconds = BANTER_CONTEXT_MAX_AGE_SECONDS
+        self.tracked_roast_ttl_seconds = TRACKED_ROAST_TTL_SECONDS
         self._roaster = None
+
+        # Bounded per-channel room context ring (channel_id -> deque[BanterContextEntry])
+        # and recent bot roast IDs eligible for one comeback volley.
+        self._context: OrderedDict[int, deque[BanterContextEntry]] = OrderedDict()
+        self._tracked_roasts: OrderedDict[int, _TrackedRoast] = OrderedDict()
+        self._comeback_user_cooldowns: dict[int, float] = {}
+        self._comeback_channel_cooldowns: dict[int, float] = {}
 
         # Roast data: shipped files, each replaced wholesale by a valid
         # override file in ARCH_BANTER_DATA_DIR (invalid ones are logged and
@@ -289,6 +388,8 @@ class ArchBanter(commands.Cog):
         self.ARCH_JOKES = list(self._roast_data["arch"].fallback_jokes)
         self.NIX_JOKES = list(self._roast_data["nix"].fallback_jokes)
         self.OMARCHY_JOKES = list(self._roast_data["omarchy"].fallback_jokes)
+        self.ARCH_RARE_FALLBACKS = list(self._roast_data["arch"].rare_fallbacks)
+        self.NIX_RARE_FALLBACKS = list(self._roast_data["nix"].rare_fallbacks)
         self.OMARCHY_RARE_FALLBACKS = list(self._roast_data["omarchy"].rare_fallbacks)
         house = self._roast_data["arch"].house_jokes
         if house:
@@ -346,6 +447,8 @@ class ArchBanter(commands.Cog):
     HOUSE_JOKE_CHANCE = _SHIPPED["arch"].house_jokes.chance
     OMARCHY_HOUSE_JOKES = list(_SHIPPED["omarchy"].house_jokes.jokes)
     OMARCHY_HOUSE_JOKE_CHANCE = _SHIPPED["omarchy"].house_jokes.chance
+    ARCH_RARE_FALLBACKS = list(_SHIPPED["arch"].rare_fallbacks)
+    NIX_RARE_FALLBACKS = list(_SHIPPED["nix"].rare_fallbacks)
     OMARCHY_RARE_FALLBACKS = list(_SHIPPED["omarchy"].rare_fallbacks)
     RARE_FALLBACK_CHANCE = 0.05
     ARCH_JOKES = list(_SHIPPED["arch"].fallback_jokes)
@@ -394,36 +497,405 @@ class ArchBanter(commands.Cog):
         # Save to disk
         self._save_stats()
 
+    def _context_for(self, channel_id: int) -> deque[BanterContextEntry]:
+        """Return the bounded context deque for *channel_id*, evicting LRU channels."""
+        ring = self._context.get(channel_id)
+        if ring is not None:
+            self._context.move_to_end(channel_id)
+            return ring
+        while len(self._context) >= BANTER_CONTEXT_MAX_CHANNELS:
+            self._context.popitem(last=False)
+        ring = deque(maxlen=BANTER_CONTEXT_RING_SIZE)
+        self._context[channel_id] = ring
+        return ring
+
+    def _resolve_mentions(self, message, raw_content: str) -> str:
+        """Resolve Discord mentions to sanitized display labels (never raw <@id>)."""
+        text = raw_content or ""
+        if not text:
+            return ""
+
+        def _safe_label(raw_name, fallback: str, prefix: str) -> str:
+            if not isinstance(raw_name, str) or not raw_name.strip():
+                return fallback
+            if has_context_injection(raw_name):
+                return fallback
+            safe = sanitize_inline(raw_name, 64, strip_double_quotes=True)
+            return f"{prefix}{safe}" if safe else fallback
+
+        mentions = getattr(message, "mentions", None)
+        if isinstance(mentions, (list, tuple)):
+            for user in mentions:
+                uid = getattr(user, "id", None)
+                name = getattr(user, "display_name", None) or getattr(user, "name", "")
+                if uid is not None:
+                    rep = _safe_label(name, "[user]", "@")
+                    text = re.sub(rf"<@!?{re.escape(str(uid))}>", lambda _m, r=rep: r, text)
+
+        if _USER_MENTION_RE.search(text):
+            guild = getattr(message, "guild", None)
+            get_member = getattr(guild, "get_member", None)
+            if callable(get_member):
+
+                def _lookup_member(match):
+                    raw_id = match.group(0).lstrip("<@!").rstrip(">")
+                    try:
+                        member = get_member(int(raw_id))
+                    except (ValueError, TypeError):
+                        return "[user]"
+                    if member is None:
+                        return "[user]"
+                    name = getattr(member, "display_name", None) or getattr(member, "name", "")
+                    return _safe_label(name, "[user]", "@")
+
+                text = _USER_MENTION_RE.sub(_lookup_member, text)
+
+        role_mentions = getattr(message, "role_mentions", None)
+        if isinstance(role_mentions, (list, tuple)):
+            for role in role_mentions:
+                rid = getattr(role, "id", None)
+                rname = getattr(role, "name", None)
+                if rid is not None:
+                    rep = _safe_label(rname, "[role]", "@")
+                    text = re.sub(rf"<@&{re.escape(str(rid))}>", lambda _m, r=rep: r, text)
+
+        channel_mentions = getattr(message, "channel_mentions", None)
+        if isinstance(channel_mentions, (list, tuple)):
+            for chan in channel_mentions:
+                cid = getattr(chan, "id", None)
+                cname = getattr(chan, "name", None)
+                if cid is not None:
+                    rep = _safe_label(cname, "[channel]", "#")
+                    text = re.sub(rf"<#{re.escape(str(cid))}>", lambda _m, r=rep: r, text)
+
+        # Normalize custom emoji syntax and strip any leftover unresolved IDs.
+        text = _CUSTOM_EMOJI_RE.sub(r":\1:", text)
+        return text
+
+    def _append_context_entry(self, channel_id: int, entry: BanterContextEntry) -> None:
+        ring = self._context_for(channel_id)
+        if entry.message_id is not None and any(e.message_id == entry.message_id for e in ring):
+            return
+        ring.append(entry)
+
+    def _record_context_message(self, message, *, now: Optional[float] = None) -> None:
+        """Record a non-empty guild message into the channel context ring."""
+        raw_content = getattr(message, "content", None) or ""
+        if not raw_content.strip():
+            return
+        channel_id = getattr(getattr(message, "channel", None), "id", None)
+        if channel_id is None:
+            return
+        author = getattr(message, "author", None)
+        raw_name = getattr(author, "display_name", None) or getattr(author, "name", None) or "unknown"
+        if has_context_injection(raw_content) or has_context_injection(raw_name):
+            return
+
+        resolved = self._resolve_mentions(message, raw_content)
+        redacted = _redact_pii(resolved)
+        safe_text = sanitize_inline(redacted, BANTER_CONTEXT_MAX_TEXT_CHARS, strip_double_quotes=True)
+        if not safe_text:
+            return
+        if find_blocked_terms(safe_text, extra_terms=()):
+            return
+
+        safe_name = sanitize_inline(_redact_pii(raw_name), 64, strip_double_quotes=True) or "unknown"
+        if find_blocked_terms(safe_name, extra_terms=()):
+            safe_name = "user"
+        role_tag = "[bot]" if getattr(author, "bot", False) else ""
+        msg_id = getattr(message, "id", None)
+        ts = time.monotonic() if now is None else now
+        self._append_context_entry(
+            channel_id,
+            BanterContextEntry(
+                monotonic_ts=ts,
+                display_name=safe_name,
+                role_tag=role_tag,
+                text=safe_text,
+                message_id=msg_id if isinstance(msg_id, int) else None,
+            ),
+        )
+
+    def _record_bot_sent_context(self, channel_id: int, sent_msg, text: str, now: float) -> None:
+        """Record the bot's own roast or comeback into the room ring immediately."""
+        if not text:
+            return
+        redacted = _redact_pii(text)
+        safe_text = sanitize_inline(redacted, BANTER_CONTEXT_MAX_TEXT_CHARS, strip_double_quotes=True)
+        if not safe_text:
+            return
+        bot_user = getattr(self.bot, "user", None)
+        raw_name = getattr(bot_user, "display_name", None) or getattr(bot_user, "name", None) or "Penguin Overlord"
+        safe_name = sanitize_inline(raw_name, 64, strip_double_quotes=True) or "Penguin Overlord"
+        sent_id = getattr(sent_msg, "id", None)
+        self._append_context_entry(
+            channel_id,
+            BanterContextEntry(
+                monotonic_ts=now,
+                display_name=safe_name,
+                role_tag="[bot]",
+                text=safe_text,
+                message_id=sent_id if isinstance(sent_id, int) else None,
+            ),
+        )
+
+    def _fresh_context_lines(
+        self,
+        channel_id: int,
+        now: float,
+        *,
+        exclude_message_id: Optional[int] = None,
+    ) -> list[str]:
+        """Return up to BANTER_CONTEXT_PROMPT_LINES recent lines with relative ages."""
+        ring = self._context.get(channel_id)
+        if not ring:
+            return []
+        fresh = [
+            entry
+            for entry in ring
+            if (now - entry.monotonic_ts) <= self.context_max_age_seconds
+            and (exclude_message_id is None or entry.message_id != exclude_message_id)
+        ]
+        lines = []
+        for entry in fresh[-BANTER_CONTEXT_PROMPT_LINES:]:
+            age_tag = _format_relative_age(now - entry.monotonic_ts)
+            tag_part = f" {entry.role_tag}" if entry.role_tag else ""
+            lines.append(f"{age_tag} {entry.display_name}{tag_part}: {entry.text}")
+        return lines
+
+    def _prune_tracked_roasts(self, now: float) -> None:
+        expired = [
+            msg_id
+            for msg_id, tracked in self._tracked_roasts.items()
+            if (now - tracked.monotonic_ts) > self.tracked_roast_ttl_seconds
+        ]
+        for msg_id in expired:
+            self._tracked_roasts.pop(msg_id, None)
+        while len(self._tracked_roasts) > TRACKED_ROAST_MAX:
+            self._tracked_roasts.popitem(last=False)
+
+    def _track_roast_message(self, sent_msg, distro: str, channel_id: int, roast_text: str, now: float) -> None:
+        """Remember a sent roast message ID so a direct reply can trigger one comeback."""
+        self._prune_tracked_roasts(now)
+        sent_id = getattr(sent_msg, "id", None)
+        if not isinstance(sent_id, int):
+            return
+        safe_roast = sanitize_inline(roast_text, 250, strip_double_quotes=True)
+        self._tracked_roasts[sent_id] = _TrackedRoast(
+            distro=distro,
+            monotonic_ts=now,
+            channel_id=channel_id,
+            roast_text=safe_roast,
+            raw_roast_text=roast_text,
+        )
+        self._tracked_roasts.move_to_end(sent_id)
+        while len(self._tracked_roasts) > TRACKED_ROAST_MAX:
+            self._tracked_roasts.popitem(last=False)
+
+    @staticmethod
+    def _prune_cooldowns(mapping: dict[Any, float], now: float, window: float) -> None:
+        expired = [key for key, ts in mapping.items() if (now - ts) >= window]
+        for key in expired:
+            mapping.pop(key, None)
+        if len(mapping) > _COOLDOWN_DICT_MAX:
+            overflow = len(mapping) - _COOLDOWN_DICT_MAX
+            for key, _ts in sorted(mapping.items(), key=lambda item: item[1])[:overflow]:
+                mapping.pop(key, None)
+
+    def _pick_static_joke(
+        self,
+        distro: str,
+        *,
+        extra_terms: tuple,
+        exclude: Optional[set[str]] = None,
+    ) -> Optional[str]:
+        """Pick an unused, deny-list-clean static joke for *distro*."""
+        joke_banks = {
+            "arch": self.ARCH_JOKES,
+            "nix": self.NIX_JOKES,
+            "omarchy": self.OMARCHY_JOKES,
+        }
+        jokes = joke_banks[distro]
+        excluded = exclude or set()
+        available_jokes = [j for j in jokes if j not in self.recent_jokes and j not in excluded]
+        if len(available_jokes) < 10:
+            self.recent_jokes = []
+            available_jokes = [j for j in jokes if j not in excluded] or list(jokes)
+
+        random.shuffle(available_jokes)
+        chosen = None
+        for candidate in available_jokes[:16]:
+            if not find_blocked_terms(candidate, extra_terms=extra_terms):
+                chosen = candidate
+                break
+        if not chosen:
+            return None
+
+        self.recent_jokes.append(chosen)
+        if len(self.recent_jokes) > self.max_recent_jokes:
+            self.recent_jokes.pop(0)
+        return chosen
+
+    async def _maybe_handle_comeback(
+        self,
+        message: discord.Message,
+        now_mono: float,
+        context_lines: list[str],
+    ) -> bool:
+        """Handle a human direct reply to one of our tracked roast messages.
+
+        Returns True when the message is handled (comeback sent or fail-closed
+        on operator blocklist error) so on_message does not double-reply.
+        """
+        ref = getattr(message, "reference", None)
+        if ref is None or _is_forwarded_reference(ref):
+            return False
+
+        ref_msg_id = getattr(ref, "message_id", None)
+        if not isinstance(ref_msg_id, int):
+            return False
+
+        channel_id = message.channel.id
+        ref_chan_id = getattr(ref, "channel_id", None)
+        if ref_chan_id is not None and ref_chan_id != channel_id:
+            return False
+
+        self._prune_tracked_roasts(now_mono)
+        tracked = self._tracked_roasts.get(ref_msg_id)
+        if tracked is None or tracked.channel_id != channel_id:
+            return False
+
+        if not (message.content and message.content.strip()):
+            return False
+
+        # Fail closed before any cooldown update, LLM call, or fallback if the
+        # operator blocklist is configured but unreadable.
+        try:
+            extra_terms = _load_operator_blocklist()
+        except OperatorListError as err:
+            logger.error(f"Operator blocklist error in banter cog: {err}")
+            return True
+
+        user_id = message.author.id
+        last_user = self._comeback_user_cooldowns.get(user_id)
+        if last_user is not None and (now_mono - last_user) < self.comeback_user_cooldown_seconds:
+            return False
+        last_chan = self._comeback_channel_cooldowns.get(channel_id)
+        if last_chan is not None and (now_mono - last_chan) < self.comeback_channel_cooldown_seconds:
+            return False
+
+        if self.comeback_chance <= 0.0 or random.random() >= self.comeback_chance:
+            return False
+
+        # Consume the tracked roast atomically BEFORE any await so concurrent
+        # replies during LLM latency can never trigger a second volley, and
+        # never track the comeback message ID itself (zero loops).
+        self._tracked_roasts.pop(ref_msg_id, None)
+        self._comeback_user_cooldowns[user_id] = now_mono
+        self._comeback_channel_cooldowns[channel_id] = now_mono
+        if len(self._comeback_user_cooldowns) > _COOLDOWN_DICT_MAX:
+            self._prune_cooldowns(self._comeback_user_cooldowns, now_mono, self.comeback_user_cooldown_seconds)
+        if len(self._comeback_channel_cooldowns) > _COOLDOWN_DICT_MAX:
+            self._prune_cooldowns(self._comeback_channel_cooldowns, now_mono, self.comeback_channel_cooldown_seconds)
+
+        distro = tracked.distro
+        comeback = None
+        used_ai = False
+        roaster = await self._get_roaster(distro)
+        if roaster:
+            try:
+                candidate = await roaster.comeback(
+                    message.content,
+                    message.author.display_name,
+                    tracked.roast_text,
+                    context=f"#{message.channel.name}",
+                    context_messages=context_lines,
+                )
+                if candidate and not find_blocked_terms(candidate, extra_terms=extra_terms):
+                    comeback = candidate
+                    used_ai = True
+            except Exception as e:
+                logger.error(f"AI comeback failed, falling back to static joke: {type(e).__name__}")
+                comeback = None
+
+        if not comeback:
+            excluded_roasts = {tracked.roast_text}
+            if tracked.raw_roast_text:
+                excluded_roasts.add(tracked.raw_roast_text)
+            comeback = self._pick_static_joke(
+                distro,
+                extra_terms=extra_terms,
+                exclude=excluded_roasts,
+            )
+            if not comeback:
+                logger.warning(f"All static {distro} fallback jokes blocked by deny-list; skipping comeback")
+                return True
+
+        self._record_roast(user_id, message.author.name)
+
+        response = f"{message.author.mention} {comeback}"
+        allowed_mentions = discord.AllowedMentions(everyone=False, roles=False, users=[message.author])
+        try:
+            sent_msg = await message.channel.send(response, allowed_mentions=allowed_mentions)
+            sent_mono = time.monotonic()
+            self._record_bot_sent_context(channel_id, sent_msg, comeback, sent_mono)
+            mode = "AI comeback" if used_ai else "classic comeback"
+            logger.info(f"Responded with {distro} comeback to {message.author.name} in {message.guild.name} [{mode}]")
+        except discord.Forbidden:
+            logger.warning(f"Missing permissions to send Arch banter comeback in {message.channel.name}")
+        except Exception as e:
+            logger.error(f"Error sending Arch banter comeback: {e}")
+        return True
+
     @commands.Cog.listener()
     async def on_message(self, message: discord.Message):
-        """Listen for Arch Linux mentions and respond with banter."""
-
-        # Ignore bot messages
-        if message.author.bot:
-            return
+        """Listen for distro mentions and direct replies to tracked roasts."""
 
         # Ignore DMs
         if not message.guild:
+            return
+
+        now_mono = time.monotonic()
+
+        # Record bot messages into the room context ring (tagged [bot]) but
+        # never trigger roasts or comebacks on bots.
+        if message.author.bot:
+            self._record_context_message(message, now=now_mono)
+            return
+
+        # Snapshot fresh channel context BEFORE appending this message so the
+        # triggering message never appears in its own BACKGROUND block.
+        msg_id = getattr(message, "id", None)
+        context_lines = self._fresh_context_lines(
+            message.channel.id,
+            now_mono,
+            exclude_message_id=msg_id if isinstance(msg_id, int) else None,
+        )
+        self._record_context_message(message, now=now_mono)
+
+        if await self._maybe_handle_comeback(message, now_mono, context_lines):
             return
 
         distro = detect_distro(message.content)
         if distro is None:
             return
 
-        # Check cooldown for this user
-        import time
-
+        # Check per-(user_id, distro) cooldown so triggering one distro does
+        # not mute another while still preventing spam on the same topic.
         current_time = time.time()
         user_id = message.author.id
+        cooldown_key = (user_id, distro)
 
-        if user_id in self.recent_responses:
-            last_response_time = self.recent_responses[user_id]
+        if cooldown_key in self.recent_responses:
+            last_response_time = self.recent_responses[cooldown_key]
             if current_time - last_response_time < self.cooldown_seconds:
                 # Still in cooldown, don't respond
                 return
 
         # Update cooldown tracker
-        self.recent_responses[user_id] = current_time
+        self.recent_responses[cooldown_key] = current_time
+        if len(self.recent_responses) > _COOLDOWN_DICT_MAX:
+            self._prune_cooldowns(self.recent_responses, current_time, self.cooldown_seconds)
 
         # Fail closed before any rare/house/LLM/static roast path if the
         # operator blocklist is configured but unreadable.
@@ -438,9 +910,13 @@ class ArchBanter(commands.Cog):
         joke = None
         used_ai = False
 
-        # Rare spawns fire verbatim on a low chance (without LLM truncation),
-        # falling through cleanly when absent (e.g. arch.json / nix.json).
-        rare_fallbacks = self.OMARCHY_RARE_FALLBACKS if distro == "omarchy" else self._roast_data[distro].rare_fallbacks
+        # Rare spawns fire verbatim on a low chance (without LLM truncation).
+        rare_banks = {
+            "arch": self.ARCH_RARE_FALLBACKS,
+            "nix": self.NIX_RARE_FALLBACKS,
+            "omarchy": self.OMARCHY_RARE_FALLBACKS,
+        }
+        rare_fallbacks = rare_banks[distro]
         if rare_fallbacks and random.random() < self.RARE_FALLBACK_CHANCE:
             candidates = list(rare_fallbacks)
             random.shuffle(candidates)
@@ -468,48 +944,30 @@ class ArchBanter(commands.Cog):
                         joke = candidate
                         break
 
-        # Try an AI-generated roast (opt-in); the static list is the fallback
-        roaster = None if joke else await self._get_roaster(distro)
+        # Try an AI-generated roast (opt-in), mixing in curated static roasts at
+        # self.static_chance so hand-picked lines surface alongside live LLM burns.
+        use_static = not joke and self.llm_enabled and self.static_chance > 0.0 and random.random() < self.static_chance
+        roaster = None if (joke or use_static) else await self._get_roaster(distro)
         if roaster:
             try:
-                joke = await roaster.roast(
+                candidate = await roaster.roast(
                     message.content,
                     message.author.display_name,
                     context=f"#{message.channel.name}",
+                    context_messages=context_lines,
                 )
-                used_ai = joke is not None
+                if candidate and not find_blocked_terms(candidate, extra_terms=extra_terms):
+                    joke = candidate
+                    used_ai = True
             except Exception as e:
                 logger.error(f"AI roast failed, falling back to static joke: {type(e).__name__}")
                 joke = None
 
         if not joke:
-            joke_banks = {
-                "arch": self.ARCH_JOKES,
-                "nix": self.NIX_JOKES,
-                "omarchy": self.OMARCHY_JOKES,
-            }
-            jokes = joke_banks[distro]
-            # Pick a random joke that hasn't been used recently
-            available_jokes = [j for j in jokes if j not in self.recent_jokes]
-
-            # If we've used most jokes recently, reset the recent list
-            if len(available_jokes) < 10:
-                self.recent_jokes = []
-                available_jokes = list(jokes)
-
-            random.shuffle(available_jokes)
-            for candidate in available_jokes[:16]:
-                if not find_blocked_terms(candidate, extra_terms=extra_terms):
-                    joke = candidate
-                    break
+            joke = self._pick_static_joke(distro, extra_terms=extra_terms)
             if not joke:
                 logger.warning(f"All static {distro} fallback jokes blocked by deny-list; skipping reply")
                 return
-
-            # Track this joke as recently used
-            self.recent_jokes.append(joke)
-            if len(self.recent_jokes) > self.max_recent_jokes:
-                self.recent_jokes.pop(0)  # Remove oldest
 
         # Record the roast
         self._record_roast(user_id, message.author.name)
@@ -520,7 +978,10 @@ class ArchBanter(commands.Cog):
         allowed_mentions = discord.AllowedMentions(everyone=False, roles=False, users=[message.author])
 
         try:
-            await message.channel.send(response, allowed_mentions=allowed_mentions)
+            sent_msg = await message.channel.send(response, allowed_mentions=allowed_mentions)
+            sent_mono = time.monotonic()
+            self._track_roast_message(sent_msg, distro, message.channel.id, joke, sent_mono)
+            self._record_bot_sent_context(message.channel.id, sent_msg, joke, sent_mono)
             mode = "AI" if used_ai else "classic"
             logger.info(
                 f"Responded to {distro} mention by {message.author.name} in {message.guild.name} [{mode}] (Total roasts: {self.stats['total_roasts']})"
@@ -531,14 +992,18 @@ class ArchBanter(commands.Cog):
             logger.error(f"Error sending Arch banter: {e}")
 
     def _total_jokes_available(self) -> int:
-        """Count static jokes across all advertised distro banks."""
-        return (
-            len(self.ARCH_JOKES)
-            + len(self.HOUSE_JOKES)
-            + len(self.NIX_JOKES)
-            + len(self.OMARCHY_JOKES)
-            + len(self.OMARCHY_HOUSE_JOKES)
-            + len(self.OMARCHY_RARE_FALLBACKS)
+        """Count unique static jokes across all advertised distro banks."""
+        return len(
+            {
+                *self.ARCH_JOKES,
+                *self.HOUSE_JOKES,
+                *self.ARCH_RARE_FALLBACKS,
+                *self.NIX_JOKES,
+                *self.NIX_RARE_FALLBACKS,
+                *self.OMARCHY_JOKES,
+                *self.OMARCHY_HOUSE_JOKES,
+                *self.OMARCHY_RARE_FALLBACKS,
+            }
         )
 
     @commands.hybrid_command(name="arch_banter_stats", description="Show Arch banter statistics")
@@ -556,7 +1021,16 @@ class ArchBanter(commands.Cog):
             inline=True,
         )
 
-        embed.add_field(name="⏱️ Cooldown", value=f"{self.cooldown_seconds // 60} minutes per user", inline=True)
+        if self.cooldown_seconds == 0:
+            cooldown_value = "None"
+        elif self.cooldown_seconds % 60 == 0:
+            mins = self.cooldown_seconds // 60
+            cooldown_value = f"{mins} minute{'s' if mins != 1 else ''} per user per distro"
+        else:
+            cooldown_value = (
+                f"{self.cooldown_seconds} second{'s' if self.cooldown_seconds != 1 else ''} per user per distro"
+            )
+        embed.add_field(name="⏱️ Cooldown", value=cooldown_value, inline=True)
 
         embed.add_field(name="🔥 Total Roasts Delivered", value=f"{self.stats['total_roasts']} times", inline=True)
 

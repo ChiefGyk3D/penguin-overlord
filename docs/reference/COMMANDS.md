@@ -17,7 +17,7 @@ the same PR.
 - *Gate* is the `.env` flag the cog needs; without it the command is
   absent or answers "off".
 
-Totals: 104 commands in 28 cogs (67 hybrid, 30 slash-only, 7 prefix-only).
+Totals: 105 commands in 28 cogs (67 hybrid, 31 slash-only, 7 prefix-only).
 Six more cogs have no commands and are listed at the end.
 
 ## Help and admin
@@ -217,6 +217,7 @@ Reminders tag the picker roles for the event's topic, region and country.
 | `patchgremlin` | A chaotic reminder to update. |
 | `arch_banter_stats` | How often the Arch roaster has fired (gate `ARCH_BANTER_LLM` for the AI version). |
 | `arch_leaderboard` | The Arch user hall of shame. |
+| `/roast_exemption [action] [member]` | Slash-only (ephemeral): opt out of or back into Arch, NixOS, Omarchy roasts, direct reply comebacks, and Skid Detector (`member` is moderator-only). |
 
 ## Cogs with no commands
 
@@ -226,8 +227,8 @@ These run on listeners or timers and are driven entirely by `.env`.
 | --- | --- | --- |
 | `welcome_greeter` | Verify reminder in #welcome-newbies a few minutes after the member clears membership screening (the moment MEE6 says hello); one daily group welcome in #general for the newly verified; edits leavers back out of recent greetings. | `WELCOME_ENABLED`, `WELCOME_JOIN_ENABLED`, `WELCOME_VERIFY_ENABLED` |
 | `newcomer_helper` | Points brand-new members at the resources channel when they ask where to start. | `HELPER_ENABLED` |
-| `skid_detector` | The script-kiddie alarm: roasts the energy, then corrects course. | `SKID_DETECTOR_ENABLED` (default on), `SKID_DETECTOR_LLM` |
-| `arch_banter` | Roasts Arch, NixOS, and Omarchy mentions (listener side; the two stats commands are above). | `ARCH_BANTER_LLM` |
+| `skid_detector` | The script-kiddie alarm: roasts the energy, then corrects course (respects `/roast_exemption`). | `SKID_DETECTOR_ENABLED` (default on), `SKID_DETECTOR_LLM` |
+| `arch_banter` | Roasts Arch, NixOS, and Omarchy mentions (listener side; stats and `/roast_exemption` commands are above). | `ARCH_BANTER_LLM` |
 | `rules_sync` | Reads #rules daily into the moderation prompt; announces changes in the mod channel. | `MOD_RULES_CHANNEL_ID` |
 | `vendor_alerts` | Polls vendor status and security advisory feeds every 30 minutes. | `NEWS_AUTO_POST`, configured via `/news ... vendor_alerts` |
 | `metrics` | Prometheus exporter and gateway heartbeat. | `METRICS_ENABLED` |

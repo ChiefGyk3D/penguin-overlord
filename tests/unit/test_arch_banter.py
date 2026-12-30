@@ -10,14 +10,30 @@ import pytest
 
 from cogs.arch_banter import ArchBanter, detect_distro
 from tests.conftest import bot_with_config
+from utils.roast_optout import (
+    DISCORD_MESSAGE_MAX_LEN,
+    ROAST_EXEMPTION_FOOTER,
+    reset_roast_optout_cache,
+    set_roast_exempt,
+)
+
+
+def strip_roast_envelope(text: str, user_id: int) -> str:
+    prefix = f"<@{user_id}> "
+    assert text.startswith(prefix), f"Missing mention prefix in {text!r}"
+    assert text.endswith(ROAST_EXEMPTION_FOOTER), f"Missing opt-out footer in {text!r}"
+    assert len(text) <= DISCORD_MESSAGE_MAX_LEN
+    return text[len(prefix) : -len(ROAST_EXEMPTION_FOOTER)]
 
 
 @pytest.fixture
 def banter(monkeypatch, tmp_path):
     monkeypatch.setenv("DATA_DIR", str(tmp_path))
     monkeypatch.setenv("ARCH_BANTER_LLM", "false")
+    reset_roast_optout_cache()
     cog = ArchBanter(bot=types.SimpleNamespace())
     cog.cooldown_seconds = 0
+    cog.channel_cooldown_seconds = 0
     return cog
 
 
@@ -78,7 +94,7 @@ async def test_arch_mention_gets_an_arch_joke(banter):
     msg = make_message("i use arch btw", user_id=10)
     await banter.on_message(msg)
     assert len(msg.sent) == 1
-    joke = msg.sent[0].replace("<@10> ", "")
+    joke = strip_roast_envelope(msg.sent[0], 10)
     assert joke in banter.ARCH_JOKES or joke in banter.HOUSE_JOKES or joke in banter.ARCH_RARE_FALLBACKS
 
 
@@ -86,7 +102,7 @@ async def test_nix_mention_gets_a_nix_joke(banter):
     msg = make_message("rewrote my whole flake.nix again last night", user_id=11)
     await banter.on_message(msg)
     assert len(msg.sent) == 1
-    joke = msg.sent[0].replace("<@11> ", "")
+    joke = strip_roast_envelope(msg.sent[0], 11)
     assert joke in banter.NIX_JOKES or joke in banter.NIX_RARE_FALLBACKS
 
 
@@ -94,7 +110,7 @@ async def test_omarchy_mention_gets_an_omarchy_joke(banter):
     msg = make_message("just installed omarchy on my thinkpad", user_id=12)
     await banter.on_message(msg)
     assert len(msg.sent) == 1
-    joke = msg.sent[0].replace("<@12> ", "")
+    joke = strip_roast_envelope(msg.sent[0], 12)
     assert joke in banter.OMARCHY_JOKES or joke in banter.OMARCHY_HOUSE_JOKES or joke in banter.OMARCHY_RARE_FALLBACKS
 
 
@@ -110,7 +126,7 @@ async def test_omarchy_wins_over_arch_and_nix(banter):
         msg = make_message(text, user_id=14 + i)
         await banter.on_message(msg)
         assert len(msg.sent) == 1, text
-        joke = msg.sent[0].replace(f"<@{14 + i}> ", "")
+        joke = strip_roast_envelope(msg.sent[0], 14 + i)
         assert (
             joke in banter.OMARCHY_JOKES or joke in banter.OMARCHY_HOUSE_JOKES or joke in banter.OMARCHY_RARE_FALLBACKS
         ), text
@@ -132,7 +148,7 @@ async def test_omarchy_rare_fallback_fires_verbatim_even_with_llm_on(monkeypatch
     msg = make_message("omarchy btw", user_id=50)
     await cog.on_message(msg)
     assert not called
-    joke = msg.sent[0].replace("<@50> ", "")
+    joke = strip_roast_envelope(msg.sent[0], 50)
     assert joke in cog.OMARCHY_RARE_FALLBACKS
     assert len(cog.OMARCHY_RARE_FALLBACKS) == 11
 
@@ -142,7 +158,7 @@ async def test_omarchy_house_joke_surfaces_on_its_rotation(banter, monkeypatch):
     monkeypatch.setattr("cogs.arch_banter.random.random", lambda: next(rolls))
     msg = make_message("omarchy btw", user_id=51)
     await banter.on_message(msg)
-    joke = msg.sent[0].replace("<@51> ", "")
+    joke = strip_roast_envelope(msg.sent[0], 51)
     assert joke in banter.OMARCHY_HOUSE_JOKES
 
 
@@ -206,7 +222,7 @@ async def test_arch_wins_when_both_are_mentioned(banter):
     msg = make_message("migrating from arch linux to nixos this weekend", user_id=40)
     await banter.on_message(msg)
     assert len(msg.sent) == 1
-    joke = msg.sent[0].replace("<@40> ", "")
+    joke = strip_roast_envelope(msg.sent[0], 40)
     assert joke in banter.ARCH_JOKES or joke in banter.HOUSE_JOKES or joke in banter.ARCH_RARE_FALLBACKS
 
 
@@ -380,7 +396,7 @@ async def test_ai_none_falls_back_to_the_static_bank(monkeypatch, tmp_path):
     cog.cooldown_seconds = 0
     msg = make_message("finally installed NixOS", user_id=60)
     await cog.on_message(msg)
-    assert msg.sent[0].replace("<@60> ", "") in cog.NIX_JOKES
+    assert strip_roast_envelope(msg.sent[0], 60) in cog.NIX_JOKES
 
 
 # -- trigger detection regression tests (issue #412) ------------------------
@@ -809,7 +825,7 @@ async def test_omarchy_still_roasts_moderators(monkeypatch, tmp_path):
     msg.author.guild_permissions = types.SimpleNamespace(moderate_members=True, administrator=True)
     await cog.on_message(msg)
     assert len(msg.sent) == 1
-    joke = msg.sent[0].replace("<@222> ", "")
+    joke = strip_roast_envelope(msg.sent[0], 222)
     assert joke in cog.OMARCHY_JOKES or joke in cog.OMARCHY_HOUSE_JOKES or joke in cog.OMARCHY_RARE_FALLBACKS
 
 
@@ -839,7 +855,7 @@ async def test_arch_and_nix_rare_fallbacks_fire_verbatim_with_llm_on(monkeypatch
     msg = make_message(prompt_text, user_id=300)
     await cog.on_message(msg)
     assert not called
-    joke = msg.sent[0].replace("<@300> ", "")
+    joke = strip_roast_envelope(msg.sent[0], 300)
     assert joke in getattr(cog, attr)
     assert len(getattr(cog, attr)) == 7
 
@@ -1053,7 +1069,7 @@ async def test_reply_to_tracked_roast_falls_back_cleanly_when_llm_disabled(monke
     initial = make_message("finally installed NixOS", user_id=410, message_id=6100, send_return_id=7100)
     await cog.on_message(initial)
     assert 7100 in cog._tracked_roasts
-    orig_joke = initial.sent[0].replace("<@410> ", "")
+    orig_joke = strip_roast_envelope(initial.sent[0], 410)
 
     reply = make_message(
         "hey flakes are awesome!",
@@ -1064,7 +1080,7 @@ async def test_reply_to_tracked_roast_falls_back_cleanly_when_llm_disabled(monke
     )
     await cog.on_message(reply)
     assert len(reply.sent) == 1
-    comeback_joke = reply.sent[0].replace("<@410> ", "")
+    comeback_joke = strip_roast_envelope(reply.sent[0], 410)
     assert comeback_joke in cog.NIX_JOKES
     assert comeback_joke != orig_joke
     assert 7101 not in cog._tracked_roasts
@@ -1251,7 +1267,7 @@ async def test_comeback_still_fires_on_moderators(monkeypatch, tmp_path):
     mod_reply.author.guild_permissions = types.SimpleNamespace(moderate_members=True, administrator=True)
     await cog.on_message(mod_reply)
     assert len(mod_reply.sent) == 1
-    assert mod_reply.sent[0].replace("<@888> ", "") in cog.ARCH_JOKES
+    assert strip_roast_envelope(mod_reply.sent[0], 888) in cog.ARCH_JOKES
 
 
 async def test_context_ring_redacts_zero_width_pii_and_author_pii_or_slurs(banter):
@@ -1335,8 +1351,14 @@ async def test_concurrent_replies_to_same_tracked_roast_fire_at_most_one_comebac
 
 async def test_per_distro_cooldown_isolates_arch_nix_and_omarchy(monkeypatch, tmp_path):
     monkeypatch.setenv("DATA_DIR", str(tmp_path))
-    cog = ArchBanter(bot=bot_with_config(ARCH_BANTER_LLM="false"))
+    cog = ArchBanter(
+        bot=bot_with_config(
+            ARCH_BANTER_LLM="false",
+            ARCH_BANTER_CHANNEL_COOLDOWN_SECONDS="0",
+        )
+    )
     assert cog.cooldown_seconds == 180
+    assert cog.channel_cooldown_seconds == 0
 
     now = [10_000.0]
     monkeypatch.setattr("cogs.arch_banter.time.time", lambda: now[0])
@@ -1381,6 +1403,7 @@ async def test_static_mixin_chance_serves_curated_roast_without_calling_llm(monk
         bot=bot_with_config(
             ARCH_BANTER_LLM="true",
             ARCH_BANTER_COOLDOWN_SECONDS="0",
+            ARCH_BANTER_CHANNEL_COOLDOWN_SECONDS="0",
             ARCH_BANTER_STATIC_CHANCE="0.35",
         )
     )
@@ -1404,7 +1427,7 @@ async def test_static_mixin_chance_serves_curated_roast_without_calling_llm(monk
     m_static = make_message("i use arch btw", user_id=960)
     await cog.on_message(m_static)
     assert llm_calls == []
-    joke = m_static.sent[0].replace("<@960> ", "")
+    joke = strip_roast_envelope(m_static.sent[0], 960)
     assert joke in cog.ARCH_JOKES
     assert joke in cog.recent_jokes
 
@@ -1535,7 +1558,7 @@ async def test_single_joke_override_comeback_skips_instead_of_repeating_original
     )
     initial = make_message("finally installed NixOS", user_id=974, message_id=9500, send_return_id=9501)
     await cog.on_message(initial)
-    assert initial.sent == ["<@974> the only nix joke"]
+    assert strip_roast_envelope(initial.sent[0], 974) == "the only nix joke"
 
     reply = make_message(
         "hey that is unfair",
@@ -1545,3 +1568,260 @@ async def test_single_joke_override_comeback_skips_instead_of_repeating_original
     )
     await cog.on_message(reply)
     assert reply.sent == []
+
+
+# -- channel-wide distro-roast cooldown (issue #438) ------------------------
+
+
+async def test_channel_cooldown_blocks_other_users_and_distros_but_allows_other_channels_and_comebacks(
+    monkeypatch, tmp_path
+):
+    monkeypatch.setenv("DATA_DIR", str(tmp_path))
+    cog = ArchBanter(
+        bot=bot_with_config(
+            ARCH_BANTER_LLM="false",
+            ARCH_BANTER_COMEBACK_CHANCE="1.0",
+            ARCH_BANTER_COMEBACK_USER_COOLDOWN_SECONDS="0",
+            ARCH_BANTER_COMEBACK_CHANNEL_COOLDOWN_SECONDS="0",
+        )
+    )
+    assert cog.channel_cooldown_seconds == 300
+    assert cog.cooldown_seconds == 180
+
+    mono = [20_000.0]
+    wall = [1_700_000_000.0]
+    monkeypatch.setattr("cogs.arch_banter.time.monotonic", lambda: mono[0])
+    monkeypatch.setattr("cogs.arch_banter.time.time", lambda: wall[0])
+    monkeypatch.setattr("cogs.arch_banter.random.random", lambda: 0.99)
+
+    # 1. User A triggers Arch in channel 10 -> fires and tracks roast message 5001
+    m_arch = make_message("i use arch btw", user_id=1001, channel_id=10, message_id=4001, send_return_id=5001)
+    await cog.on_message(m_arch)
+    assert len(m_arch.sent) == 1
+    assert 5001 in cog._tracked_roasts
+
+    # 2. User A replies directly to the bot's roast 5s later while 5m channel cooldown is active -> comeback STILL fires
+    mono[0] = 20_005.0
+    wall[0] = 1_700_000_005.0
+    m_reply = make_message(
+        "hey my audio works great!",
+        user_id=1001,
+        channel_id=10,
+        message_id=4002,
+        reference=types.SimpleNamespace(message_id=5001, channel_id=10, type=None),
+        send_return_id=5002,
+    )
+    await cog.on_message(m_reply)
+    assert len(m_reply.sent) == 1
+
+    # 3. User B mentions NixOS and Omarchy 10s later in SAME channel -> both blocked!
+    mono[0] = 20_010.0
+    wall[0] = 1_700_000_010.0
+    m_nix_same = make_message("finally installed NixOS", user_id=1002, channel_id=10, message_id=4003)
+    await cog.on_message(m_nix_same)
+    assert m_nix_same.sent == []
+
+    m_omarchy_same = make_message("just switched to omarchy", user_id=1002, channel_id=10, message_id=4004)
+    await cog.on_message(m_omarchy_same)
+    assert m_omarchy_same.sent == []
+
+    # 4. User B mentions Omarchy 10s later in a DIFFERENT channel -> fires (and was not poisoned by step 3)!
+    m_omarchy_other = make_message("just switched to omarchy", user_id=1002, channel_id=11, message_id=4005)
+    await cog.on_message(m_omarchy_other)
+    assert len(m_omarchy_other.sent) == 1
+
+    # 5. Still blocked at 299s in channel 10
+    mono[0] = 20_299.0
+    wall[0] = 1_700_000_299.0
+    m_still_blocked = make_message("finally installed NixOS", user_id=1003, channel_id=10, message_id=4006)
+    await cog.on_message(m_still_blocked)
+    assert m_still_blocked.sent == []
+
+    # 6. After 301s in channel 10 -> next distro roast fires again
+    mono[0] = 20_301.0
+    wall[0] = 1_700_000_301.0
+    m_after = make_message("finally installed NixOS", user_id=1003, channel_id=10, message_id=4007)
+    await cog.on_message(m_after)
+    assert len(m_after.sent) == 1
+
+
+async def test_per_user_cooldown_rejection_does_not_refresh_channel_cooldown(monkeypatch, tmp_path):
+    monkeypatch.setenv("DATA_DIR", str(tmp_path))
+    cog = ArchBanter(
+        bot=bot_with_config(
+            ARCH_BANTER_LLM="false",
+            ARCH_BANTER_CHANNEL_COOLDOWN_SECONDS="60",
+            ARCH_BANTER_COOLDOWN_SECONDS="180",
+        )
+    )
+    mono = [30_000.0]
+    wall = [1_700_000_000.0]
+    monkeypatch.setattr("cogs.arch_banter.time.monotonic", lambda: mono[0])
+    monkeypatch.setattr("cogs.arch_banter.time.time", lambda: wall[0])
+    monkeypatch.setattr("cogs.arch_banter.random.random", lambda: 0.99)
+
+    # User A triggers Arch in channel 20
+    m1 = make_message("i use arch btw", user_id=1101, channel_id=20)
+    await cog.on_message(m1)
+    assert len(m1.sent) == 1
+
+    # 70s later: channel cooldown (60s) expired, but User A's Arch cooldown (180s) still blocks User A.
+    # Rejection must NOT refresh channel 20's cooldown timestamp.
+    mono[0] = 30_070.0
+    wall[0] = 1_700_000_070.0
+    m2 = make_message("i use arch btw", user_id=1101, channel_id=20)
+    await cog.on_message(m2)
+    assert m2.sent == []
+
+    # 5s later: User B mentions NixOS in channel 20 -> still fires!
+    mono[0] = 30_075.0
+    wall[0] = 1_700_000_075.0
+    m3 = make_message("finally installed NixOS", user_id=1102, channel_id=20)
+    await cog.on_message(m3)
+    assert len(m3.sent) == 1
+
+
+async def test_concurrent_distro_roasts_in_same_channel_fire_at_most_once(monkeypatch, tmp_path):
+    import asyncio
+
+    monkeypatch.setenv("DATA_DIR", str(tmp_path))
+    cog = ArchBanter(
+        bot=bot_with_config(
+            ARCH_BANTER_LLM="true",
+            ARCH_BANTER_STATIC_CHANCE="0.0",
+            ARCH_BANTER_CHANNEL_COOLDOWN_SECONDS="300",
+            ARCH_BANTER_COOLDOWN_SECONDS="0",
+        )
+    )
+    monkeypatch.setattr("cogs.arch_banter.time.monotonic", lambda: 40_000.0)
+    monkeypatch.setattr("cogs.arch_banter.random.random", lambda: 0.99)
+
+    gate = asyncio.Event()
+    calls = 0
+
+    class SlowRoaster:
+        async def roast(self, message_content, username, context=None, context_messages=None):
+            nonlocal calls
+            calls += 1
+            await gate.wait()
+            return "single channel burn 🔥"
+
+    async def fake_get_roaster(_distro="arch"):
+        return SlowRoaster()
+
+    monkeypatch.setattr(cog, "_get_roaster", fake_get_roaster)
+
+    m1 = make_message("i use arch btw", user_id=1201, channel_id=30, message_id=7001)
+    m2 = make_message("finally installed NixOS", user_id=1202, channel_id=30, message_id=7002)
+
+    t1 = asyncio.create_task(cog.on_message(m1))
+    await asyncio.sleep(0)
+    t2 = asyncio.create_task(cog.on_message(m2))
+    gate.set()
+    await asyncio.gather(t1, t2)
+
+    assert calls == 1
+    assert len(m1.sent) + len(m2.sent) == 1
+
+
+async def test_channel_cooldown_dict_is_pruned_at_cap(monkeypatch, tmp_path):
+    from cogs.arch_banter import _COOLDOWN_DICT_MAX
+
+    monkeypatch.setenv("DATA_DIR", str(tmp_path))
+    cog = ArchBanter(bot=bot_with_config(ARCH_BANTER_LLM="false"))
+    monkeypatch.setattr("cogs.arch_banter.time.monotonic", lambda: 50_000.0)
+    monkeypatch.setattr("cogs.arch_banter.random.random", lambda: 0.99)
+
+    # Pre-fill with _COOLDOWN_DICT_MAX stale channel entries
+    for cid in range(1, _COOLDOWN_DICT_MAX + 1):
+        cog._channel_roast_cooldowns[cid] = 40_000.0
+
+    msg = make_message("i use arch btw", user_id=1301, channel_id=999_999)
+    await cog.on_message(msg)
+    assert len(msg.sent) == 1
+    assert len(cog._channel_roast_cooldowns) == 1
+    assert 999_999 in cog._channel_roast_cooldowns
+
+
+async def test_stats_embed_shows_both_channel_and_user_cooldowns(monkeypatch, tmp_path):
+    monkeypatch.setenv("DATA_DIR", str(tmp_path))
+    cog = ArchBanter(bot=bot_with_config(ARCH_BANTER_LLM="false"))
+    sent = []
+
+    async def send(*args, **kw):
+        sent.append(kw.get("embed"))
+
+    ctx = types.SimpleNamespace(send=send)
+    await cog.arch_banter_stats.callback(cog, ctx)
+    cooldown_field = next(f for f in sent[0].fields if "Cooldown" in f.name)
+    assert "5 minutes per channel (all distros)" in cooldown_field.value
+    assert "3 minutes per user per distro" in cooldown_field.value
+
+
+# -- /roast_exemption opt-out & subtext footer (issue #439) ------------------
+
+
+async def test_opted_out_user_is_skipped_by_all_distros_and_comebacks_without_burning_cooldowns(monkeypatch, tmp_path):
+    monkeypatch.setenv("DATA_DIR", str(tmp_path))
+    reset_roast_optout_cache()
+    cog = ArchBanter(
+        bot=bot_with_config(
+            ARCH_BANTER_LLM="false",
+            ARCH_BANTER_COMEBACK_CHANCE="1.0",
+            ARCH_BANTER_COMEBACK_USER_COOLDOWN_SECONDS="0",
+            ARCH_BANTER_COMEBACK_CHANNEL_COOLDOWN_SECONDS="0",
+        )
+    )
+    mono = [60_000.0]
+    monkeypatch.setattr("cogs.arch_banter.time.monotonic", lambda: mono[0])
+    monkeypatch.setattr("cogs.arch_banter.random.random", lambda: 0.99)
+
+    # User 2001 opts out in guild 1
+    assert set_roast_exempt(1, 2001, True) is True
+
+    # Arch, NixOS, and Omarchy mentions by opted-out user all stay silent
+    for text in ("i use arch btw", "finally installed NixOS", "switched to omarchy"):
+        m_skip = make_message(text, user_id=2001, channel_id=40)
+        await cog.on_message(m_skip)
+        assert m_skip.sent == []
+
+    # Channel 40 cooldown was NOT burned -> non-exempt User 2002 immediately gets roasted
+    assert 40 not in cog._channel_roast_cooldowns
+    assert cog.recent_responses == {}
+    m_other = make_message("i use arch btw", user_id=2002, channel_id=40, message_id=8100, send_return_id=8200)
+    await cog.on_message(m_other)
+    assert len(m_other.sent) == 1
+    assert m_other.sent[0].endswith(ROAST_EXEMPTION_FOOTER)
+    assert 8200 in cog._tracked_roasts
+
+    # Opted-out User 2001 replying directly to tracked roast 8200 gets NO comeback
+    # and does NOT consume the tracked roast
+    m_reply_skip = make_message(
+        "hey leave them alone!",
+        user_id=2001,
+        channel_id=40,
+        message_id=8101,
+        reference=types.SimpleNamespace(message_id=8200, channel_id=40, type=None),
+    )
+    await cog.on_message(m_reply_skip)
+    assert m_reply_skip.sent == []
+    assert 8200 in cog._tracked_roasts
+
+    # Non-exempt User 2002 replying directly to 8200 STILL gets the comeback with footer
+    m_reply_ok = make_message(
+        "my bluetooth works fine!",
+        user_id=2002,
+        channel_id=40,
+        message_id=8102,
+        reference=types.SimpleNamespace(message_id=8200, channel_id=40, type=None),
+    )
+    await cog.on_message(m_reply_ok)
+    assert len(m_reply_ok.sent) == 1
+    assert m_reply_ok.sent[0].endswith(ROAST_EXEMPTION_FOOTER)
+
+    # Opting back in restores roasting for User 2001 (in another channel outside channel 40's 5m window)
+    assert set_roast_exempt(1, 2001, False) is True
+    m_back = make_message("i use arch btw", user_id=2001, channel_id=41)
+    await cog.on_message(m_back)
+    assert len(m_back.sent) == 1
+    assert m_back.sent[0].endswith(ROAST_EXEMPTION_FOOTER)

@@ -41,6 +41,7 @@ import discord
 from discord.ext import commands
 
 from utils.config import section_config
+from utils.roast_optout import format_roast_message, is_roast_exempt
 
 logger = logging.getLogger(__name__)
 
@@ -160,6 +161,8 @@ class SkidDetector(commands.Cog):
     async def on_message(self, message: discord.Message):
         if not self.enabled or message.author.bot or not message.guild:
             return
+        if is_roast_exempt(message.guild.id, message.author.id):
+            return
         if not looks_like_skid(message.content):
             return
 
@@ -176,7 +179,9 @@ class SkidDetector(commands.Cog):
         if len(self._last) > 5000:
             self._last.clear()
 
-        verdict = await self._verdict(message)
+        verdict = format_roast_message(await self._verdict(message))
+        if is_roast_exempt(message.guild.id, message.author.id):
+            return
         try:
             await message.reply(
                 verdict, mention_author=False,

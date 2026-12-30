@@ -17,6 +17,7 @@ from datetime import datetime
 from typing import Any, Optional
 
 import discord
+from discord import app_commands
 from discord.ext import commands
 
 from ai.features.arch_roaster import has_context_injection
@@ -24,6 +25,12 @@ from ai.features.moderation import PII_PATTERNS, _is_public_ip, sanitize_inline
 from ai.features.roast_loader import DISTROS, load_roast_data
 from ai.guardrails import OperatorListError, _load_operator_blocklist, find_blocked_terms, strip_invisible
 from utils.config import section_config
+from utils.roast_optout import (
+    format_roast_message,
+    is_roast_exempt,
+    set_roast_exempt,
+    toggle_roast_exempt,
+)
 from utils.state import load_json_state, save_json_state, state_path
 
 logger = logging.getLogger(__name__)
@@ -350,8 +357,11 @@ class ArchBanter(commands.Cog):
         banter = section_config(bot, "banter")
         self.llm_enabled = banter.arch_llm
         # Track recent responses to avoid spam ((user_id, distro): timestamp)
+        # and per-channel distro-roast cooldowns (channel_id: monotonic_ts).
         self.recent_responses: dict[tuple[int, str], float] = {}
         self.cooldown_seconds = banter.arch_cooldown_seconds
+        self.channel_cooldown_seconds = banter.arch_channel_cooldown_seconds
+        self._channel_roast_cooldowns: dict[int, float] = {}
         self.static_chance = banter.arch_static_chance
 
         # Track recently used jokes to avoid repetition (keep last 20)
@@ -855,9 +865,12 @@ class ArchBanter(commands.Cog):
                 logger.warning(f"All static {distro} fallback jokes blocked by deny-list; skipping comeback")
                 return True
 
+        if is_roast_exempt(message.guild.id, user_id):
+            return True
+
         self._record_roast(user_id, message.author.name)
 
-        response = f"{message.author.mention} {comeback}"
+        response = format_roast_message(f"{message.author.mention} {comeback}")
         allowed_mentions = discord.AllowedMentions(everyone=False, roles=False, users=[message.author])
         try:
             sent_msg = await message.channel.send(response, allowed_mentions=allowed_mentions)
@@ -888,6 +901,11 @@ class ArchBanter(commands.Cog):
             self._record_context_message(message, now=now_mono)
             return
 
+        # Skip opted-out members before comebacks, distro detection, or
+        # context capture so they are never roasted and never burn cooldowns.
+        if is_roast_exempt(message.guild.id, message.author.id):
+            return
+
         # Snapshot fresh channel context BEFORE appending this message so the
         # triggering message never appears in its own BACKGROUND block.
         msg_id = getattr(message, "id", None)
@@ -905,30 +923,45 @@ class ArchBanter(commands.Cog):
         if distro is None:
             return
 
+        # Check channel-wide cooldown across Arch, NixOS, and Omarchy roasts
+        # combined regardless of poster. Direct reply-to-bot comebacks run
+        # above and stay outside this window.
+        channel_id = message.channel.id
+        if self.channel_cooldown_seconds > 0:
+            last_chan = self._channel_roast_cooldowns.get(channel_id)
+            if last_chan is not None and (now_mono - last_chan) < self.channel_cooldown_seconds:
+                return
+
         # Check per-(user_id, distro) cooldown so triggering one distro does
         # not mute another while still preventing spam on the same topic.
         current_time = time.time()
         user_id = message.author.id
         cooldown_key = (user_id, distro)
 
-        if cooldown_key in self.recent_responses:
+        if self.cooldown_seconds > 0 and cooldown_key in self.recent_responses:
             last_response_time = self.recent_responses[cooldown_key]
             if current_time - last_response_time < self.cooldown_seconds:
                 # Still in cooldown, don't respond
                 return
 
-        # Update cooldown tracker
-        self.recent_responses[cooldown_key] = current_time
-        if len(self.recent_responses) > _COOLDOWN_DICT_MAX:
-            self._prune_cooldowns(self.recent_responses, current_time, self.cooldown_seconds)
-
-        # Fail closed before any rare/house/LLM/static roast path if the
-        # operator blocklist is configured but unreadable.
+        # Fail closed before any cooldown update, rare/house/LLM/static roast
+        # path if the operator blocklist is configured but unreadable.
         try:
             extra_terms = _load_operator_blocklist()
         except OperatorListError as err:
             logger.error(f"Operator blocklist error in banter cog: {err}")
             return
+
+        # Update both cooldown trackers atomically BEFORE any await so
+        # concurrent distro mentions in the same channel cannot slip past.
+        if self.channel_cooldown_seconds > 0:
+            self._channel_roast_cooldowns[channel_id] = now_mono
+            if len(self._channel_roast_cooldowns) > _COOLDOWN_DICT_MAX:
+                self._prune_cooldowns(self._channel_roast_cooldowns, now_mono, self.channel_cooldown_seconds)
+        if self.cooldown_seconds > 0:
+            self.recent_responses[cooldown_key] = current_time
+            if len(self.recent_responses) > _COOLDOWN_DICT_MAX:
+                self._prune_cooldowns(self.recent_responses, current_time, self.cooldown_seconds)
 
         # The house joke surfaces on its own rotation - "once in a while",
         # even when the AI path is on and would otherwise always answer.
@@ -994,12 +1027,16 @@ class ArchBanter(commands.Cog):
                 logger.warning(f"All static {distro} fallback jokes blocked by deny-list; skipping reply")
                 return
 
+        # Re-check opt-out after any awaited LLM call so a mid-flight opt-out is honored
+        if is_roast_exempt(message.guild.id, user_id):
+            return
+
         # Record the roast
         self._record_roast(user_id, message.author.name)
 
         # Create response with user mention and restrict pings to only the
         # triggering author so optional AI output can never ping @everyone or roles.
-        response = f"{message.author.mention} {joke}"
+        response = format_roast_message(f"{message.author.mention} {joke}")
         allowed_mentions = discord.AllowedMentions(everyone=False, roles=False, users=[message.author])
 
         try:
@@ -1031,6 +1068,13 @@ class ArchBanter(commands.Cog):
             }
         )
 
+    @staticmethod
+    def _format_cooldown(seconds: int, scope: str) -> str:
+        if seconds % 60 == 0:
+            mins = seconds // 60
+            return f"{mins} minute{'s' if mins != 1 else ''} {scope}"
+        return f"{seconds} second{'s' if seconds != 1 else ''} {scope}"
+
     @commands.hybrid_command(name="arch_banter_stats", description="Show Arch banter statistics")
     async def arch_banter_stats(self, ctx: commands.Context):
         """Show statistics about the Arch banter feature."""
@@ -1046,15 +1090,15 @@ class ArchBanter(commands.Cog):
             inline=True,
         )
 
-        if self.cooldown_seconds == 0:
+        if self.channel_cooldown_seconds <= 0 and self.cooldown_seconds <= 0:
             cooldown_value = "None"
-        elif self.cooldown_seconds % 60 == 0:
-            mins = self.cooldown_seconds // 60
-            cooldown_value = f"{mins} minute{'s' if mins != 1 else ''} per user per distro"
         else:
-            cooldown_value = (
-                f"{self.cooldown_seconds} second{'s' if self.cooldown_seconds != 1 else ''} per user per distro"
-            )
+            parts = []
+            if self.channel_cooldown_seconds > 0:
+                parts.append(self._format_cooldown(self.channel_cooldown_seconds, "per channel (all distros)"))
+            if self.cooldown_seconds > 0:
+                parts.append(self._format_cooldown(self.cooldown_seconds, "per user per distro"))
+            cooldown_value = "\n".join(parts)
         embed.add_field(name="⏱️ Cooldown", value=cooldown_value, inline=True)
 
         embed.add_field(name="🔥 Total Roasts Delivered", value=f"{self.stats['total_roasts']} times", inline=True)
@@ -1130,6 +1174,143 @@ class ArchBanter(commands.Cog):
         embed.set_footer(text="BTW, they all use Arch • Wear your roasts with pride! 🌱")
 
         await ctx.send(embed=embed)
+
+    @app_commands.command(
+        name="roast_exemption",
+        description="Opt out of (or back into) Penguin Overlord roasts",
+    )
+    @app_commands.guild_only()
+    @app_commands.describe(
+        action="What to do (defaults to toggling your current setting)",
+        member="Moderator only: manage another server member's roast exemption",
+    )
+    @app_commands.choices(
+        action=[
+            app_commands.Choice(name="Toggle", value="toggle"),
+            app_commands.Choice(name="Opt out (block roasts)", value="opt_out"),
+            app_commands.Choice(name="Opt in (allow roasts)", value="opt_in"),
+            app_commands.Choice(name="Status", value="status"),
+        ]
+    )
+    async def roast_exemption(
+        self,
+        interaction: discord.Interaction,
+        action: Optional[app_commands.Choice[str]] = None,
+        member: Optional[discord.Member] = None,
+    ):
+        """Self-service per-server opt-out for all roasters."""
+        no_mentions = discord.AllowedMentions.none()
+        guild = getattr(interaction, "guild", None)
+        if guild is None:
+            await interaction.response.send_message(
+                "This command can only be used inside a server.",
+                ephemeral=True,
+                allowed_mentions=no_mentions,
+            )
+            return
+
+        if action is None:
+            action_val = "toggle"
+        elif isinstance(action, str):
+            action_val = action
+        else:
+            action_val = getattr(action, "value", "")
+        if action_val not in {"toggle", "opt_out", "opt_in", "status"}:
+            await interaction.response.send_message(
+                "Unknown action. Choose toggle, opt_out, opt_in, or status.",
+                ephemeral=True,
+                allowed_mentions=no_mentions,
+            )
+            return
+
+        caller = interaction.user
+        managing_other = member is not None and member.id != caller.id
+        if managing_other:
+            perms = getattr(caller, "guild_permissions", None)
+            is_mod = bool(
+                perms
+                and (
+                    getattr(perms, "moderate_members", False)
+                    or getattr(perms, "manage_guild", False)
+                    or getattr(perms, "administrator", False)
+                )
+            )
+            if not is_mod:
+                await interaction.response.send_message(
+                    "Only moderators (Moderate Members, Manage Server, or Administrator) "
+                    "can manage roast exemptions for another member.",
+                    ephemeral=True,
+                    allowed_mentions=no_mentions,
+                )
+                return
+            member_guild = getattr(member, "guild", None)
+            if getattr(member_guild, "id", None) != guild.id:
+                await interaction.response.send_message(
+                    "That member does not belong to this server.",
+                    ephemeral=True,
+                    allowed_mentions=no_mentions,
+                )
+                return
+
+        target = member if member is not None else caller
+        if getattr(target, "bot", False):
+            await interaction.response.send_message(
+                "Bot accounts are already ignored by all roasters and cannot be toggled.",
+                ephemeral=True,
+                allowed_mentions=no_mentions,
+            )
+            return
+
+        coverage = "Arch, NixOS, and Omarchy roasts, direct reply comebacks, and Skid Detector"
+        subject = f"{target.mention} is" if managing_other else "You are"
+
+        if action_val == "status":
+            exempt = is_roast_exempt(guild.id, target.id)
+            if exempt:
+                hint = (
+                    "Run `/roast_exemption action:Opt in` with that member to re-enable them."
+                    if managing_other
+                    else "Run `/roast_exemption action:Opt in` to re-enable them."
+                )
+                msg = f"{subject} currently opted out of roasts in this server ({coverage}). {hint}"
+            else:
+                hint = (
+                    "Run `/roast_exemption action:Opt out` with that member to disable them."
+                    if managing_other
+                    else "Run `/roast_exemption action:Opt out` to disable them."
+                )
+                msg = f"{subject} currently opted in to roasts in this server ({coverage}). {hint}"
+            await interaction.response.send_message(msg, ephemeral=True, allowed_mentions=no_mentions)
+            return
+
+        if action_val == "opt_out":
+            saved = set_roast_exempt(guild.id, target.id, True)
+            new_state = True
+        elif action_val == "opt_in":
+            saved = set_roast_exempt(guild.id, target.id, False)
+            new_state = False
+        else:
+            new_state, saved = toggle_roast_exempt(guild.id, target.id)
+
+        if not saved:
+            await interaction.response.send_message(
+                "Could not save roast exemption right now. Please try again later or let a moderator know.",
+                ephemeral=True,
+                allowed_mentions=no_mentions,
+            )
+            return
+
+        if new_state:
+            hint = (
+                "Run `/roast_exemption action:Opt in` with that member to opt them back in."
+                if managing_other
+                else "Run `/roast_exemption` anytime to opt back in."
+            )
+            msg = f"{subject} now opted out of roasts in this server ({coverage}). {hint}"
+        else:
+            msg = f"{subject} now opted back in to roasts in this server ({coverage})."
+
+        await interaction.response.send_message(msg, ephemeral=True, allowed_mentions=no_mentions)
 
 
 async def setup(bot):

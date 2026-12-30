@@ -338,6 +338,7 @@ class SkidDetectorConfig:
 class BanterConfig:
     arch_llm: bool = False
     arch_cooldown_seconds: int = 180         # per-(user, distro) quiet period
+    arch_channel_cooldown_seconds: int = 300 # per-channel quiet period across all distros
     arch_static_chance: float = 0.35         # curated static mix-in chance when LLM is on
     # Roast variety knobs (see docs/features/ROAST_DATA.md)
     roast_data_dir: Optional[str] = None     # operator override directory
@@ -885,6 +886,7 @@ def _load_banter(r: _Reader) -> BanterConfig:
     return BanterConfig(
         arch_llm=r.bool('ARCH_BANTER_LLM', False),
         arch_cooldown_seconds=r.int('ARCH_BANTER_COOLDOWN_SECONDS', 180, minimum=0, maximum=86400),
+        arch_channel_cooldown_seconds=r.int('ARCH_BANTER_CHANNEL_COOLDOWN_SECONDS', 300, minimum=0, maximum=86400),
         arch_static_chance=_ranged_float(r, 'ARCH_BANTER_STATIC_CHANCE', 0.35, 0.0, 1.0),
         roast_data_dir=r.str('ARCH_BANTER_DATA_DIR'),
         roast_angles_per_call=r.int('ARCH_BANTER_ANGLES_PER_CALL', 2, minimum=1, maximum=6),

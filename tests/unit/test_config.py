@@ -614,6 +614,7 @@ def test_banter_roast_knob_defaults():
     b = load_section('banter', {})
     assert b.arch_llm is False and b.roast_data_dir is None
     assert b.arch_cooldown_seconds == 180
+    assert b.arch_channel_cooldown_seconds == 300
     assert b.arch_static_chance == 0.35
     assert (b.roast_angles_per_call, b.roast_angle_window, b.roast_recent) == (2, 6, 12)
     assert b.roast_dup_threshold == 0.6
@@ -627,6 +628,7 @@ def test_banter_roast_knobs_parse():
     from utils.config import load_section
     b = load_section('banter', {
         'ARCH_BANTER_COOLDOWN_SECONDS': '0',
+        'ARCH_BANTER_CHANNEL_COOLDOWN_SECONDS': '0',
         'ARCH_BANTER_STATIC_CHANCE': '0.5',
         'ARCH_BANTER_DATA_DIR': '/srv/roasts', 'ARCH_BANTER_ANGLES_PER_CALL': '3',
         'ARCH_BANTER_ANGLE_WINDOW': '4', 'ARCH_BANTER_RECENT_ROASTS': '8',
@@ -635,6 +637,7 @@ def test_banter_roast_knobs_parse():
         'ARCH_BANTER_COMEBACK_USER_COOLDOWN_SECONDS': '120',
         'ARCH_BANTER_COMEBACK_CHANNEL_COOLDOWN_SECONDS': '30'})
     assert b.arch_cooldown_seconds == 0
+    assert b.arch_channel_cooldown_seconds == 0
     assert b.arch_static_chance == 0.5
     assert b.roast_data_dir == '/srv/roasts' and b.roast_angles_per_call == 3
     assert (b.roast_angle_window, b.roast_recent) == (4, 8)
@@ -642,6 +645,7 @@ def test_banter_roast_knobs_parse():
     assert b.comeback_chance == 0.0
     assert b.comeback_user_cooldown_seconds == 120.0
     assert b.comeback_channel_cooldown_seconds == 30.0
+    assert load_section('banter', {'ARCH_BANTER_CHANNEL_COOLDOWN_SECONDS': '86400'}).arch_channel_cooldown_seconds == 86400
     assert load_section('banter', {'ARCH_BANTER_COMEBACK_CHANCE': '1.0'}).comeback_chance == 1.0
     assert load_section('banter', {'ARCH_BANTER_STATIC_CHANCE': '0.0'}).arch_static_chance == 0.0
     assert load_section('banter', {'ARCH_BANTER_STATIC_CHANCE': '1.0'}).arch_static_chance == 1.0
@@ -650,6 +654,8 @@ def test_banter_roast_knobs_parse():
 @pytest.mark.parametrize('name,value', [
     ('ARCH_BANTER_COOLDOWN_SECONDS', '-1'), ('ARCH_BANTER_COOLDOWN_SECONDS', '999999'),
     ('ARCH_BANTER_COOLDOWN_SECONDS', 'fast'),
+    ('ARCH_BANTER_CHANNEL_COOLDOWN_SECONDS', '-1'), ('ARCH_BANTER_CHANNEL_COOLDOWN_SECONDS', '86401'),
+    ('ARCH_BANTER_CHANNEL_COOLDOWN_SECONDS', 'fast'),
     ('ARCH_BANTER_STATIC_CHANCE', '-0.1'), ('ARCH_BANTER_STATIC_CHANCE', '1.1'),
     ('ARCH_BANTER_STATIC_CHANCE', 'nan'), ('ARCH_BANTER_STATIC_CHANCE', 'half'),
     ('ARCH_BANTER_ANGLES_PER_CALL', '0'), ('ARCH_BANTER_ANGLES_PER_CALL', '99'),
@@ -674,11 +680,17 @@ def test_banter_roast_knobs_fall_back_to_defaults_in_lenient_load():
         'banter',
         {
             'ARCH_BANTER_COOLDOWN_SECONDS': 'fast',
+            'ARCH_BANTER_CHANNEL_COOLDOWN_SECONDS': '999999',
             'ARCH_BANTER_DUP_THRESHOLD': '9',
             'ARCH_BANTER_MAX_TOKENS': 'lots',
         },
     )
-    assert b.arch_cooldown_seconds == 180 and b.roast_dup_threshold == 0.6 and b.roast_max_tokens == 110
+    assert (
+        b.arch_cooldown_seconds == 180
+        and b.arch_channel_cooldown_seconds == 300
+        and b.roast_dup_threshold == 0.6
+        and b.roast_max_tokens == 110
+    )
 
 
 def test_mod_ignore_moderators_parses_and_validates():

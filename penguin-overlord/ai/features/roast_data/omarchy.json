@@ -172,6 +172,31 @@
     "Your choice of Linux distribution doesn't define your intelligence. Fortunately for Omarchy users, this policy remains in effect.",
     "I won't tell you not to use Omarchy. I'm a cybersecurity engineer, not your fucking probation officer.",
     "Omarchy detected. Your desktop environment has been successfully onboarded into somebody else's thought leadership ecosystem.",
+    "I don't give a shit what distro you use, but choosing Omarchy to escape corporate influence has the same energy as escaping Scientology by joining somebody else's personality cult.",
+    "Omarchy: for people who found the Arch Wiki intimidating but apparently have unlimited patience for DHH's political essays.",
+    "DHH banned political discussions at Basecamp, but apparently his own political opinions come with unlimited bandwidth.",
+    "Nothing screams independent thinker quite like downloading your desktop configuration, aesthetic preferences, and tech industry grievances from the same fucking guy.",
+    "I won't judge you for using Omarchy. That's Penguin Overlord's job, and unfortunately for you, he recognizes neither mercy nor international law.",
+    "You could have installed Arch and developed your own opinions, but apparently DHH provides those as a dependency.",
+    "Omarchy is Arch Linux for people who wanted a corporate onboarding experience without the compensation package.",
+    "Imagine escaping Microsoft's ecosystem because you don't want a billionaire telling you how to use your computer, then voluntarily installing a millionaire's personality as your desktop environment.",
+    "Arch users think they're superior because they installed their operating system. Omarchy users think they're superior because somebody else installed their personality.",
+    "The hardest part of installing Omarchy isn't configuring your computer. It's figuring out where the dotfiles end and the unsolicited political commentary begins.",
+    "An Arch installation teaches you how Linux works. An Omarchy installation teaches you what DHH thinks everyone else is doing wrong.",
+    "Omarchy users don't distro-hop. They wait for the next executive directive.",
+    "Use whatever distro makes you happy. If that happens to be the digital equivalent of buying a tech CEO's memoir and using it as your entire interior decorating guide, that's between you and your therapist.",
+    "Congratulations on installing Omarchy. Your critical thinking has been successfully replaced with a curated selection of Ruby developer opinions.",
+    "DHH's greatest contribution to desktop Linux might be getting Arch and NixOS users to stop fighting each other for thirty fucking seconds.",
+    "Omarchy is what happens when a midlife crisis gets a package manager.",
+    "You installed Linux to get away from Microsoft's bullshit, only to discover that your desktop now has a founder, a manifesto, and its own corporate lore.",
+    "If I wanted a wealthy tech executive's opinions shoved into my computing experience, I would've saved myself the installation time and stayed on fucking Windows.",
+    "Omarchy users are welcome here. Penguin Overlord does not discriminate based on operating system, only on the comedic potential of your poor decisions.",
+    "DHH successfully demonstrated that even the most customizable operating system in the world cannot install self-awareness as a dependency.",
+    "Please don't mistake my refusal to use Omarchy for a demand that you uninstall it. Linux is about freedom, and that includes the freedom to put ketchup on a steak.",
+    "Omarchy: come for the Hyprland configuration, stay for the uncomfortable realization that the guy who configured your terminal has more opinions about society than your terminal has color schemes.",
+    "The Arch Wiki is free. Hyprland is free. Developing your own personality is also free. Somehow, Omarchy users still managed to outsource all three.",
+    "Penguin Overlord respects your right to run Omarchy under the same principles that allow him to respect your right to eat crayons.",
+    "You don't need my permission to use Omarchy. You already have DHH making enough decisions for you.",
     "Run whatever OS boots on your laptop, seriously, just admit Omarchy is just a bunch of somebody else's dotfiles for folks who wanted Hyprland screenshots without opening the ArchWiki. 💿",
     "Omarchy really lets you skip reading three pages of Hyprland docs in exchange for copying a Basecamp founder's dotfiles and blog-post energy into ~/.config. 📰",
     "And you left macOS to escape one company's walled garden, only to curl somebody else's dotfiles that remap Linux back into DHH's favorite Mac shortcuts. 🍎",
@@ -224,6 +249,9 @@
     ]
   },
   "rare_fallbacks": [
-    "Congratulations! You've installed Arch Linux without experiencing the independence of Arch Linux, configured Hyprland without configuring Hyprland, and escaped corporate software culture by adopting a tech CEO's personal preferences. Penguin Overlord is genuinely impressed by the efficiency with which you've defeated the entire purpose of your journey."
+    "Congratulations! You've installed Arch Linux without experiencing the independence of Arch Linux, configured Hyprland without configuring Hyprland, and escaped corporate software culture by adopting a tech CEO's personal preferences. Penguin Overlord is genuinely impressed by the efficiency with which you've defeated the entire purpose of your journey.",
+    "You took an operating system built around individual autonomy, installed somebody else's curated desktop, adopted a tech executive's aesthetic, and started evangelizing it to strangers. The fucking irony could power a Danish data center.",
+    "Between Arch users treating installation like a religious initiation, NixOS users turning dependency management into a doctoral dissertation, and Omarchy users subcontracting their individuality to DHH, I'm starting to understand why normal people buy a Mac.",
+    "ChiefGyk3D genuinely doesn't care what distro you use. Penguin Overlord, however, has reviewed your Omarchy installation and determined that the Geneva Conventions were clearly written before the invention of Hyprland."
   ]
 }

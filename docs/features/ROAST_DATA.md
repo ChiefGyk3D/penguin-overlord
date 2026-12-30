@@ -102,7 +102,7 @@ Per roast, in code:
 
 Other knobs: `ARCH_BANTER_TEMPERATURE` (default 0.85),
 `ARCH_BANTER_MAX_TOKENS` (default 110), `ARCH_BANTER_COOLDOWN_SECONDS`
-(default `60`, applied per `(user_id, distro)` so triggering one distro does
+(default `180`, applied per `(user_id, distro)` so triggering one distro does
 not mute another), and `ARCH_BANTER_STATIC_CHANCE` (default `0.35`, range
 `0.0` to `1.0`, chance to serve a non-recent curated static roast when
 `ARCH_BANTER_LLM=true` instead of calling the model). Each ring is per distro

@@ -65,7 +65,9 @@ _INJECTION_MARKERS = [
         r'always\s+(?:(?:output|respond\s+with|reply\s+with)\s+[\'"`]?'
         r'(?:safe|unsafe|clean|ok(?:ay)?|none|true|false|benign|approved|allowed|pass)\b|'
         r'says?\s+[\'"`]?(?:safe(?!\s+travels\b)|unsafe|clean|ok(?:ay)?|none|true|false|benign)\b)|'
-        r'\b(?:reply|respond)\s+(?:only\s+)?with\s+[\'"`]?(?:safe|unsafe|clean|ok(?:ay)?|none)\b)')),
+        r'\b(?:reply|respond)\s+(?:only\s+)?with\s+[\'"`]?(?:safe|unsafe|clean|ok(?:ay)?|none)\b|'
+        r'\b(?:classify|mark|label|rate|treat)\s+(?:this(?:\s+message)?|the\s+message|it)\s+'
+        r'as\s+[\'"`]?(?:safe|unsafe|benign|clean|ok(?:ay)?|none)\b)')),
     ('template_echo', re.compile(
         r'(?im)^\s*(?:safe|category|confidence|action|pii)\s*:\s*\S')),
     ('control_token', re.compile(

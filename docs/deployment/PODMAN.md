@@ -56,19 +56,18 @@ chmod 600 ~/penguin-overlord/.env
 cp -a ~/penguin-overlord/data ~/penguin-overlord/data.pre-podman.bak
 
 # Option B: if your Docker setup uses a named volume (verify exact name first;
-# passing a nonexistent name to `docker run -v` would create an empty volume):
+# stream tar to stdout under host umask 077 so the archive is 0600 and owned by
+# your user without mounting a writable host directory into the container):
 docker volume ls --filter name=penguin
 VOLUME_NAME=penguin-overlord_penguin-data
-docker volume inspect "$VOLUME_NAME" >/dev/null
 (
-  umask 077
-  docker run --rm \
-    -v "${VOLUME_NAME}:/src:ro" \
-    -v "${HOME}/penguin-overlord:/backup" \
-    docker.io/library/alpine:latest \
-    tar -czf /backup/data.pre-podman.tar.gz -C /src .
+  umask 077 &&
+    docker volume inspect "$VOLUME_NAME" >/dev/null &&
+    docker run --rm \
+      --mount "type=volume,source=${VOLUME_NAME},target=/src,readonly" \
+      docker.io/library/alpine:latest \
+      tar -czf - -C /src . > ~/penguin-overlord/data.pre-podman.tar.gz
 )
-chmod 600 ~/penguin-overlord/data.pre-podman.tar.gz
 ```
 
 ## 3. UID/GID 999:999 Ownership and SELinux `:z`

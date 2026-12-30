@@ -677,8 +677,40 @@ def test_moderation_system_prompt_calibration_guidelines():
     assert 'Counter-speech' in MODERATION_SYSTEM_PROMPT
     assert 'Hebrew or Yiddish names' in MODERATION_SYSTEM_PROMPT
     assert 'spicy-food hyperbole' in MODERATION_SYSTEM_PROMPT
+    assert 'Good-natured Millennial/Gen Z roasting (safe)' in MODERATION_SYSTEM_PROMPT
+    assert 'True hate, bullying, and harassment (unsafe)' in MODERATION_SYSTEM_PROMPT
+    assert 'conversational' in MODERATION_SYSTEM_PROMPT and 'reciprocity' in MODERATION_SYSTEM_PROMPT
     assert 'klipy' in MODERATION_SYSTEM_PROMPT and 'tenor' in MODERATION_SYSTEM_PROMPT
     assert 'giphy' in MODERATION_SYSTEM_PROMPT and 'loli' in MODERATION_SYSTEM_PROMPT
+
+
+async def test_fp_second_look_forwards_channel_context(monkeypatch):
+    # _fp_second_look must forward recent channel context to the second-stage
+    # model so it can distinguish mutual roasting from genuine hostility.
+    monkeypatch.setenv('AI_MODERATION_MODEL', 'llama-guard3:8b')
+    monkeypatch.setenv('AI_MODERATION_SECOND_MODEL', 'gemma4:12b')
+    manager = TwoStageManager('unsafe\nS5', SECOND_SAFE)
+    analyzer = ModerationAnalyzer(manager)
+    ctx = [
+        'alice: your homelab cable management looks like spaghetti lmao',
+        'bob: bold words from someone running Arch without backups xD',
+    ]
+    r = await analyzer.analyze(
+        'fight me in the parking lot over this config lol',
+        'alice',
+        channel_name='general',
+        context_messages=ctx,
+    )
+    assert r.is_safe
+    assert len(manager.calls) == 2
+    # Guard primary gets bare content only (no context contamination)
+    assert 'BACKGROUND' not in manager.calls[0]['prompt']
+    # Second-look model receives full channel context and calibration prompt
+    second_prompt = manager.calls[1]['prompt']
+    assert 'BACKGROUND' in second_prompt
+    assert 'cable management looks like spaghetti lmao' in second_prompt
+    assert 'running Arch without backups xD' in second_prompt
+    assert 'Good-natured Millennial/Gen Z roasting (safe)' in manager.calls[1]['system_prompt']
 
 
 # -- database ---------------------------------------------------------------

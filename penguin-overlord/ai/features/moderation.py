@@ -112,6 +112,20 @@ IMPORTANT GUIDELINES:
 - Tech-frustration, gaming, wildlife, or spicy-food hyperbole and obvious
   non-credible teasing between regulars are safe unless there is genuine
   hostility, real distress, or credible violent or self-harm intent.
+- Good-natured roasting vs true hate or bullying (weigh conversational
+  reciprocity, target reaction, tone markers, and channel context):
+  * Good-natured Millennial/Gen Z roasting (safe): reciprocal teasing,
+    exaggerated hyperbole ("lol", "lmao", "xD", emojis, playful trash talk),
+    absurd or impossible threats between consenting regulars, self-deprecation,
+    dark tech humor, and affectionate profanity when the surrounding
+    conversation is friendly and mutual. Never flag isolated edgy words when
+    channel context clearly shows mutual roasting between regulars.
+  * True hate, bullying, and harassment (unsafe): one-sided hostility or
+    piling on, punching down at someone's protected identity (race, religion,
+    gender, sexual orientation, disability) with demeaning or exclusionary
+    intent, telling someone to leave, die, or harm themselves in earnest,
+    continuing after someone pushes back or looks uncomfortable, doxxing, or
+    credible violent threats.
 - Judge bare media or GIF URLs (such as klipy, tenor, or giphy links) by
   their URL slug and context: benign or ordinary reaction slugs are safe,
   while explicitly harmful, slur-bearing, or CSAM-adjacent slugs (such as

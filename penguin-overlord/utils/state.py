@@ -21,12 +21,15 @@ schemes across cogs and runners):
     3. ./data relative to the current working directory
 """
 
+import errno
 import json
 import logging
 import os
+import secrets
 import tempfile
 from datetime import datetime, timezone
 from pathlib import Path
+from typing import Optional
 
 logger = logging.getLogger(__name__)
 
@@ -47,6 +50,44 @@ def state_path(filename: str) -> Path:
     return resolve_data_dir() / name
 
 
+def quarantine_corrupt_file(path) -> Optional[Path]:
+    """Move a corrupt state file to a collision-resistant .corrupt-* sibling.
+
+    Uses atomic hard-link + unlink so an existing quarantine file is never
+    overwritten even if multiple corruptions happen within the same second.
+    Returns the quarantine path on success, or None if quarantine failed.
+    """
+    src = Path(path)
+    for _ in range(8):
+        stamp = datetime.now(timezone.utc).strftime('%Y%m%dT%H%M%S.%fZ')
+        token = secrets.token_hex(4)
+        dest = src.with_name(f"{src.name}.corrupt-{stamp}-{token}")
+        try:
+            os.link(src, dest)
+        except FileExistsError:
+            continue
+        except OSError as e:
+            if e.errno in (errno.EPERM, errno.EXDEV, getattr(errno, 'EOPNOTSUPP', -1), getattr(errno, 'ENOSYS', -1)):
+                if dest.exists() or dest.is_symlink():
+                    continue
+                try:
+                    os.replace(src, dest)
+                    return dest
+                except OSError:
+                    return None
+            return None
+        try:
+            os.unlink(src)
+        except OSError:
+            try:
+                os.unlink(dest)
+            except OSError:
+                pass
+            return None
+        return dest
+    return None
+
+
 def load_json_state(path, default=None):
     """Load JSON state from *path*.
 
@@ -62,15 +103,13 @@ def load_json_state(path, default=None):
         with open(path, 'r', encoding='utf-8') as f:
             return json.load(f)
     except (json.JSONDecodeError, OSError, UnicodeDecodeError) as e:
-        stamp = datetime.now(timezone.utc).strftime('%Y%m%dT%H%M%SZ')
-        quarantine = path.with_name(f"{path.name}.corrupt-{stamp}")
-        try:
-            os.replace(path, quarantine)
+        quarantine = quarantine_corrupt_file(path)
+        if quarantine is not None:
             logger.error(
                 f"State file {path} is corrupt ({e}); preserved as {quarantine} "
                 f"and falling back to defaults"
             )
-        except OSError:
+        else:
             logger.error(f"State file {path} is corrupt ({e}) and could not be quarantined")
         return default
 

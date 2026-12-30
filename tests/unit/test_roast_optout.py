@@ -21,6 +21,7 @@ from utils.roast_optout import (
     ROAST_OPTOUT_FILENAME,
     RoastOptOutStore,
     format_roast_message,
+    get_roast_optout_status,
     is_roast_exempt,
     reset_roast_optout_cache,
     set_roast_exempt,
@@ -190,53 +191,79 @@ def test_save_failure_returns_false_and_keeps_in_memory_state_unchanged(monkeypa
     assert store.is_exempt(10, 20, path=path) is False
 
 
-def test_corrupt_json_and_wrong_schema_are_quarantined(tmp_path, caplog):
+def test_dir_fsync_failure_returns_false(monkeypatch, tmp_path):
+    path = tmp_path / ROAST_OPTOUT_FILENAME
+    store = RoastOptOutStore()
+
+    monkeypatch.setattr(mod, "_fsync_directory", lambda _d: False)
+    assert store.set_exempt(10, 20, True, path=path) is False
+
+
+def test_corrupt_json_wrong_schema_and_malformed_entries_fail_closed_and_recover_on_restore(tmp_path, caplog):
     path = tmp_path / ROAST_OPTOUT_FILENAME
     path.write_text("{not valid json", encoding="utf-8")
 
-    assert is_roast_exempt(10, 20, path=path) is False
+    # Corrupt JSON -> quarantined AND fails closed (is_exempt=True, writes refused)
+    with caplog.at_level("ERROR"):
+        assert get_roast_optout_status(10, 42, path=path) == (True, False)
+    assert is_roast_exempt(10, 42, path=path) is True
+    assert set_roast_exempt(10, 42, False, path=path) is False
+    assert toggle_roast_exempt(10, 42, path=path) == (True, False)
     quarantined = list(tmp_path.glob(f"{ROAST_OPTOUT_FILENAME}.corrupt-*"))
     assert len(quarantined) == 1
+    assert not path.exists()
 
-    # Valid JSON but wrong top-level schema is also quarantined
+    # Subsequent call BEFORE restore stays fail-closed (never silently opts user 42 back in!)
+    assert get_roast_optout_status(10, 42, path=path) == (True, False)
+
+    # Operator restores a valid file at the same path -> immediately recovers without restart!
+    path.write_text('{"guilds": {"10": [42]}}', encoding="utf-8")
+    assert get_roast_optout_status(10, 42, path=path) == (True, True)
+    assert get_roast_optout_status(10, 99, path=path) == (False, True)
+
+    # Valid JSON but wrong top-level schema -> quarantined + fail-closed
     reset_roast_optout_cache()
     path.write_text('{"guilds": "wrong-type"}', encoding="utf-8")
-    with caplog.at_level("ERROR"):
-        assert is_roast_exempt(10, 20, path=path) is False
-    assert any("corrupt" in rec.message.lower() for rec in caplog.records)
+    assert get_roast_optout_status(10, 42, path=path) == (True, False)
     assert not path.exists()
 
-    # Literal JSON null is also quarantined
+    # Literal JSON null -> quarantined + fail-closed
     reset_roast_optout_cache()
     path.write_text("null", encoding="utf-8")
-    assert is_roast_exempt(10, 20, path=path) is False
+    assert get_roast_optout_status(10, 42, path=path) == (True, False)
     assert not path.exists()
-    assert len(list(tmp_path.glob(f"{ROAST_OPTOUT_FILENAME}.corrupt-*"))) == 3
+
+    # Malformed user entry (string "42" instead of int) -> fail-closed (never silently drop user 42!)
+    reset_roast_optout_cache()
+    path.write_text('{"guilds": {"10": ["42"]}}', encoding="utf-8")
+    assert get_roast_optout_status(10, 42, path=path) == (True, False)
+    assert not path.exists()
+
+    # Non-ASCII superscript digit guild key -> fail-closed without raising ValueError
+    reset_roast_optout_cache()
+    path.write_text('{"guilds": {"\u00b2": [1]}}', encoding="utf-8")
+    assert get_roast_optout_status(2, 1, path=path) == (True, False)
+    assert not path.exists()
+    assert len(list(tmp_path.glob(f"{ROAST_OPTOUT_FILENAME}.corrupt-*"))) == 5
 
 
-def test_non_ascii_digit_guild_key_is_ignored_without_crashing(tmp_path):
-    path = tmp_path / ROAST_OPTOUT_FILENAME
-    path.write_text('{"guilds": {"\u00b2": [1], "10": [20], "010": [21]}}', encoding="utf-8")
-
-    assert is_roast_exempt(10, 20, path=path) is True
-    assert is_roast_exempt(10, 21, path=path) is True
-    assert is_roast_exempt(2, 1, path=path) is False
-
-
-def test_symlink_target_is_refused_and_never_cached_over_restored_file(tmp_path):
+def test_symlink_target_fails_closed_and_recovers_after_operator_restores_real_file(tmp_path):
     real = tmp_path / "real.json"
     real.write_text('{"guilds": {"10": [20]}}', encoding="utf-8")
     link = tmp_path / ROAST_OPTOUT_FILENAME
     os.symlink(real, link)
 
-    assert is_roast_exempt(10, 20, path=link) is False
-    assert set_roast_exempt(10, 20, True, path=link) is False
-    assert toggle_roast_exempt(10, 20, path=link) == (False, False)
+    # Symlink -> fails closed (is_exempt=True, writes refused)
+    assert get_roast_optout_status(10, 20, path=link) == (True, False)
+    assert get_roast_optout_status(10, 99, path=link) == (True, False)
+    assert set_roast_exempt(10, 20, False, path=link) is False
+    assert toggle_roast_exempt(10, 20, path=link) == (True, False)
 
     # Once an operator replaces the symlink with a real file, reads reload it cleanly
     link.unlink()
     link.write_text('{"guilds": {"10": [20]}}', encoding="utf-8")
-    assert is_roast_exempt(10, 20, path=link) is True
+    assert get_roast_optout_status(10, 20, path=link) == (True, True)
+    assert get_roast_optout_status(10, 99, path=link) == (False, True)
 
 
 @pytest.mark.parametrize("bad_id", [0, -5, True, False, "123", None])
@@ -493,7 +520,7 @@ async def test_slash_roast_exemption_rejects_cross_guild_and_guildless_member():
     assert is_roast_exempt(9004, 712) is False
 
 
-async def test_mid_flight_opt_out_suppresses_in_flight_llm_roast(monkeypatch, tmp_path):
+async def test_mid_flight_opt_out_suppresses_roast_and_rolls_back_cooldowns(monkeypatch, tmp_path):
     import asyncio
 
     monkeypatch.setenv("DATA_DIR", str(tmp_path))
@@ -502,8 +529,8 @@ async def test_mid_flight_opt_out_suppresses_in_flight_llm_roast(monkeypatch, tm
         bot=bot_with_config(
             ARCH_BANTER_LLM="true",
             ARCH_BANTER_STATIC_CHANCE="0.0",
-            ARCH_BANTER_COOLDOWN_SECONDS="0",
-            ARCH_BANTER_CHANNEL_COOLDOWN_SECONDS="0",
+            ARCH_BANTER_COOLDOWN_SECONDS="180",
+            ARCH_BANTER_CHANNEL_COOLDOWN_SECONDS="300",
         )
     )
     monkeypatch.setattr("cogs.arch_banter.random.random", lambda: 0.99)
@@ -525,3 +552,41 @@ async def test_mid_flight_opt_out_suppresses_in_flight_llm_roast(monkeypatch, tm
     gate.set()
     await task
     assert msg.sent == []
+    # Both channel cooldown and per-user cooldown were rolled back!
+    assert 60 not in cog._channel_roast_cooldowns
+    assert (720, "arch") not in cog.recent_responses
+
+    # Mid-flight opt-out in SkidDetector also suppresses reply and rolls back self._last
+    skid = SkidDetector(
+        bot=bot_with_config(
+            SKID_DETECTOR_ENABLED="true",
+            SKID_FIRE_CHANCE="1.0",
+            SKID_COOLDOWN_SECONDS="180",
+        )
+    )
+    skid_gate = asyncio.Event()
+
+    async def slow_verdict(_msg):
+        await skid_gate.wait()
+        return "🚨 **SKID DETECTOR** 🚨\nslow verdict"
+
+    monkeypatch.setattr(skid, "_verdict", slow_verdict)
+    m_skid = _make_skid_message("teach me to hack", user_id=721, guild_id=9005)
+    t_skid = asyncio.create_task(skid.on_message(m_skid))
+    await asyncio.sleep(0)
+    assert set_roast_exempt(9005, 721, True) is True
+    skid_gate.set()
+    await t_skid
+    assert m_skid.replies == []
+    assert 721 not in skid._last
+
+
+async def test_slash_roast_exemption_status_reports_fail_closed_when_store_corrupt(tmp_path):
+    path = tmp_path / ROAST_OPTOUT_FILENAME
+    path.write_text("{broken", encoding="utf-8")
+    cog = ArchBanter(bot=types.SimpleNamespace())
+    ix = _make_interaction(user_id=730, guild_id=9006)
+    await cog.roast_exemption.callback(cog, ix, action=app_commands.Choice(name="Status", value="status"))
+    text, kw = ix.sent[0]
+    assert kw["ephemeral"] is True
+    assert "fail-closed" in text.lower()

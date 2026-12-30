@@ -27,6 +27,7 @@ from ai.guardrails import OperatorListError, _load_operator_blocklist, find_bloc
 from utils.config import section_config
 from utils.roast_optout import (
     format_roast_message,
+    get_roast_optout_status,
     is_roast_exempt,
     set_roast_exempt,
     toggle_roast_exempt,
@@ -825,6 +826,8 @@ class ArchBanter(commands.Cog):
         # never track the comeback message ID itself (zero loops).
         self._tracked_roasts.pop(ref_msg_id, None)
         self._mark_roast_consumed(ref_msg_id, channel_id, now_mono)
+        prev_cb_user_ts = self._comeback_user_cooldowns.get(user_id)
+        prev_cb_chan_ts = self._comeback_channel_cooldowns.get(channel_id)
         self._comeback_user_cooldowns[user_id] = now_mono
         self._comeback_channel_cooldowns[channel_id] = now_mono
         if len(self._comeback_user_cooldowns) > _COOLDOWN_DICT_MAX:
@@ -866,6 +869,16 @@ class ArchBanter(commands.Cog):
                 return True
 
         if is_roast_exempt(message.guild.id, user_id):
+            if self._comeback_user_cooldowns.get(user_id) == now_mono:
+                if prev_cb_user_ts is None:
+                    self._comeback_user_cooldowns.pop(user_id, None)
+                else:
+                    self._comeback_user_cooldowns[user_id] = prev_cb_user_ts
+            if self._comeback_channel_cooldowns.get(channel_id) == now_mono:
+                if prev_cb_chan_ts is None:
+                    self._comeback_channel_cooldowns.pop(channel_id, None)
+                else:
+                    self._comeback_channel_cooldowns[channel_id] = prev_cb_chan_ts
             return True
 
         self._record_roast(user_id, message.author.name)
@@ -954,6 +967,8 @@ class ArchBanter(commands.Cog):
 
         # Update both cooldown trackers atomically BEFORE any await so
         # concurrent distro mentions in the same channel cannot slip past.
+        prev_chan_ts = self._channel_roast_cooldowns.get(channel_id)
+        prev_user_ts = self.recent_responses.get(cooldown_key)
         if self.channel_cooldown_seconds > 0:
             self._channel_roast_cooldowns[channel_id] = now_mono
             if len(self._channel_roast_cooldowns) > _COOLDOWN_DICT_MAX:
@@ -1027,8 +1042,19 @@ class ArchBanter(commands.Cog):
                 logger.warning(f"All static {distro} fallback jokes blocked by deny-list; skipping reply")
                 return
 
-        # Re-check opt-out after any awaited LLM call so a mid-flight opt-out is honored
+        # Re-check opt-out after any awaited LLM call so a mid-flight opt-out
+        # suppresses the roast and rolls back the reserved cooldown slots.
         if is_roast_exempt(message.guild.id, user_id):
+            if self.channel_cooldown_seconds > 0 and self._channel_roast_cooldowns.get(channel_id) == now_mono:
+                if prev_chan_ts is None:
+                    self._channel_roast_cooldowns.pop(channel_id, None)
+                else:
+                    self._channel_roast_cooldowns[channel_id] = prev_chan_ts
+            if self.cooldown_seconds > 0 and self.recent_responses.get(cooldown_key) == current_time:
+                if prev_user_ts is None:
+                    self.recent_responses.pop(cooldown_key, None)
+                else:
+                    self.recent_responses[cooldown_key] = prev_user_ts
             return
 
         # Record the roast
@@ -1265,8 +1291,13 @@ class ArchBanter(commands.Cog):
         subject = f"{target.mention} is" if managing_other else "You are"
 
         if action_val == "status":
-            exempt = is_roast_exempt(guild.id, target.id)
-            if exempt:
+            exempt, healthy = get_roast_optout_status(guild.id, target.id)
+            if not healthy:
+                msg = (
+                    "The roast opt-out registry is currently unavailable, so roasts are paused "
+                    "(fail-closed) until a moderator restores it."
+                )
+            elif exempt:
                 hint = (
                     "Run `/roast_exemption action:Opt in` with that member to re-enable them."
                     if managing_other

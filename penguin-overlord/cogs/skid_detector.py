@@ -172,8 +172,8 @@ class SkidDetector(commands.Cog):
             return
 
         now = time.monotonic()
-        last = self._last.get(message.author.id)
-        if last is not None and now - last < self.cooldown:
+        prev_last = self._last.get(message.author.id)
+        if prev_last is not None and now - prev_last < self.cooldown:
             return
         self._last[message.author.id] = now
         if len(self._last) > 5000:
@@ -181,6 +181,11 @@ class SkidDetector(commands.Cog):
 
         verdict = format_roast_message(await self._verdict(message))
         if is_roast_exempt(message.guild.id, message.author.id):
+            if self._last.get(message.author.id) == now:
+                if prev_last is None:
+                    self._last.pop(message.author.id, None)
+                else:
+                    self._last[message.author.id] = prev_last
             return
         try:
             await message.reply(

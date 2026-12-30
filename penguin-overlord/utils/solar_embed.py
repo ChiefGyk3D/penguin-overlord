@@ -13,14 +13,10 @@ import discord
 import aiohttp
 
 from utils.http import client_session
+from utils.xray_chart import render_xray_chart
 import math
 import asyncio
 import io
-import threading
-import matplotlib
-matplotlib.use('Agg')  # Non-interactive backend
-import matplotlib.pyplot as plt
-import matplotlib.dates as mdates
 from datetime import datetime, timezone
 
 logger = logging.getLogger(__name__)
@@ -226,76 +222,14 @@ async def plot_xray_flux(period: str = '6h') -> io.BytesIO:
             logger.error("No valid GOES data points")
             return None
 
-        # Render off the event loop — a 150-DPI matplotlib render takes
-        # hundreds of ms and used to block the whole bot.
+        # Render off the event loop to keep the Discord bot responsive.
         return await asyncio.to_thread(
-            _render_xray_chart, timestamps, flux_short, flux_long, period_file
+            render_xray_chart, timestamps, flux_short, flux_long, period_file
         )
 
     except Exception as e:
         logger.error(f"Error generating X-ray flux chart: {e}")
         return None
-
-
-# pyplot keeps global state, so concurrent renders from different threads
-# must be serialized.
-_plot_lock = threading.Lock()
-
-
-def _render_xray_chart(timestamps, flux_short, flux_long, period_file: str) -> io.BytesIO:
-    with _plot_lock:
-        # Create dark-themed plot
-        plt.style.use('dark_background')
-        fig, ax = plt.subplots(figsize=(12, 6), facecolor='#2C2F33')
-        ax.set_facecolor('#23272A')
-        
-        # Plot data
-        ax.plot(timestamps, flux_long, color='#FF6B6B', linewidth=2, label='0.1-0.8 nm', alpha=0.9)
-        ax.plot(timestamps, flux_short, color='#4ECDC4', linewidth=2, label='0.05-0.4 nm', alpha=0.9)
-        
-        # Set logarithmic scale
-        ax.set_yscale('log')
-        ax.set_ylim(1e-9, 1e-2)
-        
-        # Add flare classification lines
-        ax.axhline(y=1e-3, color='#FF3838', linestyle='--', linewidth=1, alpha=0.5)
-        ax.text(timestamps[len(timestamps)//20], 1e-3, 'X', color='#FF3838', fontsize=10, va='bottom')
-        
-        ax.axhline(y=1e-4, color='#FF8C42', linestyle='--', linewidth=1, alpha=0.5)
-        ax.text(timestamps[len(timestamps)//20], 1e-4, 'M', color='#FF8C42', fontsize=10, va='bottom')
-        
-        ax.axhline(y=1e-5, color='#FFD93D', linestyle='--', linewidth=1, alpha=0.5)
-        ax.text(timestamps[len(timestamps)//20], 1e-5, 'C', color='#FFD93D', fontsize=10, va='bottom')
-        
-        ax.axhline(y=1e-6, color='#6BCF7F', linestyle='--', linewidth=1, alpha=0.5)
-        ax.text(timestamps[len(timestamps)//20], 1e-6, 'B', color='#6BCF7F', fontsize=10, va='bottom')
-        
-        # Format x-axis
-        ax.xaxis.set_major_formatter(mdates.DateFormatter('%m/%d %H:%M', tz=timezone.utc))
-        ax.xaxis.set_major_locator(mdates.AutoDateLocator())
-        plt.xticks(rotation=45, ha='right')
-        
-        # Labels and title
-        ax.set_xlabel('Time (UTC)', fontsize=12, color='#FFFFFF')
-        ax.set_ylabel('Watts per square meter', fontsize=12, color='#FFFFFF')
-        ax.set_title(f'GOES Solar X-Ray Flux ({period_file})', fontsize=14, color='#FFFFFF', pad=20)
-        
-        # Legend
-        ax.legend(loc='upper left', framealpha=0.8, facecolor='#23272A', edgecolor='#7289DA')
-        
-        # Grid
-        ax.grid(True, alpha=0.2, linestyle=':', color='#7289DA')
-        
-        # Tight layout
-        plt.tight_layout()
-        
-        # Save to BytesIO
-        buf = io.BytesIO()
-        plt.savefig(buf, format='png', dpi=150, facecolor='#2C2F33', edgecolor='none')
-        buf.seek(0)
-        plt.close(fig)
-
-        return buf
 
 
 async def create_xray_flux_embed(period: str = '6h') -> tuple[discord.Embed, discord.File]:

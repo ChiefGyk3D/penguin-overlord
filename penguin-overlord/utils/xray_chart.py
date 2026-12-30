@@ -498,13 +498,18 @@ def _sanitize_period(period_file: object) -> str:
     return text[:32]
 
 
+# Safe UTC epoch bounds supported by datetime.fromtimestamp
+_MIN_EPOCH = datetime(1, 1, 1, tzinfo=timezone.utc).timestamp()
+_MAX_EPOCH = datetime(9999, 12, 31, 23, 59, 59, tzinfo=timezone.utc).timestamp()
+
+
 def _flux_to_y(flux: object) -> float | None:
     """Map a positive finite flux value to plot Y coordinate, or None on invalid."""
     if flux is None or isinstance(flux, bool):
         return None
     try:
         val = float(flux)
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         return None
     if not math.isfinite(val) or val <= 0.0:
         return None
@@ -524,33 +529,29 @@ def _log_decade_to_y(exponent: int) -> int:
 
 
 def _compute_x_ticks(t_min: float, t_max: float) -> list[float]:
-    """Choose 5 to 6 clean UTC tick positions across [t_min, t_max]."""
+    """Choose 5 to 6 clean UTC tick positions across [t_min, t_max] in O(1) time."""
     span = t_max - t_min
     if span <= 0.0:
         return [t_min]
 
     for step in _NICE_TICK_STEPS:
         first = math.ceil(t_min / step) * step
-        ticks: list[float] = []
-        curr = first
-        while curr <= t_max + 1e-6:
-            ticks.append(curr)
-            curr += step
-        if 5 <= len(ticks) <= 6:
-            return ticks
+        if first > t_max + 1e-6:
+            continue
+        count = int((t_max + 1e-6 - first) // step) + 1
+        if 5 <= count <= 6:
+            return [first + i * step for i in range(count)]
 
     # Second pass: accept 4 or 7 nice ticks if spacing stays wide (>= 110 px)
     for step in _NICE_TICK_STEPS:
         first = math.ceil(t_min / step) * step
-        ticks = []
-        curr = first
-        while curr <= t_max + 1e-6:
-            ticks.append(curr)
-            curr += step
-        if 4 <= len(ticks) <= 7:
+        if first > t_max + 1e-6:
+            continue
+        count = int((t_max + 1e-6 - first) // step) + 1
+        if 4 <= count <= 7:
             min_px = (step / span) * PLOT_WIDTH
             if min_px >= 110.0:
-                return ticks
+                return [first + i * step for i in range(count)]
 
     # Fallback: 5 evenly spaced ticks
     return [t_min + span * (i / 4.0) for i in range(5)]
@@ -644,8 +645,14 @@ def render_xray_chart(
         t_max = records[-1][0]
         if t_max <= t_min:
             # Single timestamp or identical timestamps: center in a 1-hour window
-            t_min -= 1800.0
-            t_max += 1800.0
+            # clamped to valid UTC datetime bounds.
+            t_min = max(_MIN_EPOCH, t_min - 1800.0)
+            t_max = min(_MAX_EPOCH, t_max + 1800.0)
+            if t_max <= t_min:
+                if t_min <= _MIN_EPOCH:
+                    t_max = min(_MAX_EPOCH, t_min + 3600.0)
+                else:
+                    t_min = max(_MIN_EPOCH, t_max - 3600.0)
     else:
         now_utc = datetime.now(timezone.utc)
         t_max = now_utc.timestamp()
@@ -764,8 +771,11 @@ def render_xray_chart(
 
     # X-axis ticks and two-line UTC labels (%m/%d above %H:%M)
     for tx, tick_ts in tick_xs:
+        try:
+            dt_utc = datetime.fromtimestamp(tick_ts, tz=timezone.utc)
+        except (OverflowError, OSError, ValueError):
+            continue
         canvas.fill_rect(tx, PLOT_BOTTOM + 1, tx, PLOT_BOTTOM + 6, COLOR_WHITE)
-        dt_utc = datetime.fromtimestamp(tick_ts, tz=timezone.utc)
         line1 = dt_utc.strftime("%m/%d")
         line2 = dt_utc.strftime("%H:%M")
         w1, h1 = canvas.measure_text(line1, scale=2)

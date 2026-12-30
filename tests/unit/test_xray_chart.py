@@ -11,8 +11,10 @@ import math
 import struct
 import subprocess
 import sys
+import time
 import zlib
 from pathlib import Path
+from unittest.mock import patch
 
 import pytest
 
@@ -28,6 +30,9 @@ from utils.xray_chart import (
     PLOT_RIGHT,
     PLOT_TOP,
     WIDTH,
+    _compute_x_ticks,
+    _flux_to_y,
+    _log_decade_to_y,
     render_xray_chart,
 )
 
@@ -323,3 +328,165 @@ def test_solar_embed_imports_without_matplotlib():
         check=False,
     )
     assert proc.returncode == 0, f"Import failed without matplotlib:\n{proc.stderr}"
+
+
+def test_compute_x_ticks_wide_span_outlier_is_o1_fast():
+    """Regression test for Daybreak F1: distant timestamp outliers must not hang or OOM."""
+    t_min = datetime(1970, 1, 1, 0, 0, tzinfo=timezone.utc).timestamp()
+    t_max = datetime(2026, 12, 29, 18, 0, tzinfo=timezone.utc).timestamp()
+
+    t0 = time.perf_counter()
+    ticks = _compute_x_ticks(t_min, t_max)
+    elapsed = time.perf_counter() - t0
+
+    assert 4 <= len(ticks) <= 7
+    assert elapsed < 0.05, f"_compute_x_ticks took {elapsed:.3f}s on 56-year span"
+
+    # Full render with 1970 outlier must also complete quickly
+    r0 = time.perf_counter()
+    raw = render_xray_chart(
+        [datetime(1970, 1, 1, tzinfo=timezone.utc), datetime(2026, 12, 29, tzinfo=timezone.utc)],
+        [1e-7, 2e-7],
+        [2e-6, 4e-6],
+        "6-hour",
+    ).getvalue()
+    render_elapsed = time.perf_counter() - r0
+    assert render_elapsed < 1.0, f"render_xray_chart took {render_elapsed:.3f}s on wide span"
+    width, height, *_ = _parse_png(raw)
+    assert (width, height) == (1200, 600)
+
+
+def test_huge_integer_flux_and_extreme_boundary_timestamps():
+    assert _flux_to_y(10**400) is None
+    assert _flux_to_y(-(10**400)) is None
+
+    extreme_ts = [
+        datetime(9999, 12, 31, 23, 59, tzinfo=timezone.utc),
+        datetime(1, 1, 1, 0, 1, tzinfo=timezone.utc),
+    ]
+    for dt in extreme_ts:
+        raw = render_xray_chart([dt], [10**400], [1e-5], "6-hour").getvalue()
+        width, height, *_ = _parse_png(raw)
+        assert (width, height) == (1200, 600)
+
+
+def test_unsorted_timestamps_and_mixed_timezones_match_sorted_utc():
+    ts_sorted = [
+        datetime(2026, 12, 29, 12, 0, tzinfo=timezone.utc),
+        datetime(2026, 12, 29, 14, 0, tzinfo=timezone.utc),
+        datetime(2026, 12, 29, 16, 0, tzinfo=timezone.utc),
+        datetime(2026, 12, 29, 18, 0, tzinfo=timezone.utc),
+    ]
+    short_sorted = [1e-7, 4e-7, 2e-6, 3e-7]
+    long_sorted = [2e-6, 8e-6, 4e-5, 5e-6]
+
+    # Same instants, out of order and mixing naive UTC + offset-aware timezones
+    tz_minus5 = timezone(timedelta(hours=-5))
+    tz_plus3 = timezone(timedelta(hours=3))
+    ts_mixed = [
+        datetime(2026, 12, 29, 19, 0, tzinfo=tz_plus3),  # 16:00 UTC
+        datetime(2026, 12, 29, 12, 0),  # 12:00 UTC (naive)
+        datetime(2026, 12, 29, 13, 0, tzinfo=tz_minus5),  # 18:00 UTC
+        datetime(2026, 12, 29, 9, 0, tzinfo=tz_minus5),  # 14:00 UTC
+    ]
+    short_mixed = [2e-6, 1e-7, 3e-7, 4e-7]
+    long_mixed = [4e-5, 2e-6, 5e-6, 8e-6]
+
+    expected = render_xray_chart(ts_sorted, short_sorted, long_sorted, "6-hour").getvalue()
+    actual = render_xray_chart(ts_mixed, short_mixed, long_mixed, "6-hour").getvalue()
+    assert actual == expected
+
+
+def test_exact_log10_y_axis_coordinate_mapping():
+    for exp in range(-9, -1):
+        expected_y = PLOT_BOTTOM - (exp - (-9)) * 63
+        assert _log_decade_to_y(exp) == expected_y
+        assert _flux_to_y(10.0**exp) == pytest.approx(float(expected_y))
+    assert _log_decade_to_y(-9) == PLOT_BOTTOM == 505
+    assert _log_decade_to_y(-2) == PLOT_TOP == 64
+
+
+def test_decimation_preserves_trough_and_gap():
+    """Over >2080 samples, decimation must keep both narrow troughs and None gaps."""
+    start = datetime(2026, 12, 22, 0, 0, tzinfo=timezone.utc)
+    count = 6000
+    ts = [start + timedelta(minutes=i) for i in range(count)]
+    flux_long = [1e-4] * count
+    flux_short = [1e-5] * count
+
+    # Narrow trough at 25% across plot (1e-4 drops to 1e-8)
+    flux_long[1500] = 1e-8
+    # Wide None gap around 75% across plot (indices 4350..4650)
+    for idx in range(4350, 4651):
+        flux_long[idx] = None
+        flux_short[idx] = None
+
+    raw = render_xray_chart(ts, flux_short, flux_long, "7-day").getvalue()
+    width, height, *_rest, pixels = _parse_png(raw)
+    assert (width, height) == (1200, 600)
+
+    # Trough at x = 25% must reach down to 1e-8 (y=442)
+    q1_x = PLOT_LEFT + (PLOT_RIGHT - PLOT_LEFT) // 4
+    trough_region = _region_colors(pixels, width, q1_x - 8, 425, q1_x + 8, 455)
+    assert _has_close_color(trough_region, COLOR_LONG), "Decimation lost narrow trough"
+
+    # Gap center at x = 75% must have no bridged long/short series pixels
+    q3_x = PLOT_LEFT + (3 * (PLOT_RIGHT - PLOT_LEFT)) // 4
+    gap_region = _region_colors(pixels, width, q3_x - 8, PLOT_TOP + 60, q3_x + 8, PLOT_BOTTOM - 10)
+    assert not _has_close_color(gap_region, COLOR_LONG, tolerance=30), "Decimation bridged gap"
+    assert not _has_close_color(gap_region, COLOR_SHORT, tolerance=30), "Decimation bridged gap"
+
+
+async def test_plot_xray_flux_filters_corrupt_timestamp_outliers():
+    """Verify solar_embed.plot_xray_flux drops distant 1970/2099 NOAA timestamp outliers."""
+    import utils.solar_embed as se
+
+    now = datetime.now(timezone.utc).replace(microsecond=0)
+    payload = [
+        {"time_tag": "1970-01-01T00:00:00Z", "flux": 1e-5, "energy": "0.1-0.8nm"},
+        {"time_tag": "2099-01-01T00:00:00Z", "flux": 1e-5, "energy": "0.1-0.8nm"},
+        {"time_tag": (now - timedelta(hours=2)).strftime("%Y-%m-%dT%H:%M:%SZ"), "flux": 2e-6, "energy": "0.1-0.8nm"},
+        {"time_tag": (now - timedelta(hours=1)).strftime("%Y-%m-%dT%H:%M:%SZ"), "flux": 3e-6, "energy": "0.1-0.8nm"},
+        {"time_tag": (now - timedelta(hours=1)).strftime("%Y-%m-%dT%H:%M:%SZ"), "flux": 4e-7, "energy": "0.05-0.4nm"},
+    ]
+
+    class _FakeResp:
+        status = 200
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *args):
+            return False
+
+        async def json(self):
+            return payload
+
+    class _FakeSession:
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *args):
+            return False
+
+        def get(self, _url):
+            return _FakeResp()
+
+    captured_timestamps = []
+    real_render = se.render_xray_chart
+
+    def _spy_render(timestamps, flux_short, flux_long, period_file):
+        captured_timestamps.extend(timestamps)
+        return real_render(timestamps, flux_short, flux_long, period_file)
+
+    with (
+        patch.object(se, "client_session", return_value=_FakeSession()),
+        patch.object(se, "render_xray_chart", side_effect=_spy_render),
+    ):
+        buf = await se.plot_xray_flux("6h")
+
+    assert buf is not None
+    assert len(captured_timestamps) == 2
+    assert all(ts.year >= now.year - 1 for ts in captured_timestamps)
+    width, height, *_ = _parse_png(buf.getvalue())
+    assert (width, height) == (1200, 600)

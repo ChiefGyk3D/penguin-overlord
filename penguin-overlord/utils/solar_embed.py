@@ -17,7 +17,7 @@ from utils.xray_chart import render_xray_chart
 import math
 import asyncio
 import io
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 
 logger = logging.getLogger(__name__)
 
@@ -164,13 +164,13 @@ async def plot_xray_flux(period: str = '6h') -> io.BytesIO:
         BytesIO object containing PNG image
     """
     period_map = {
-        '6h': '6-hour',
-        '1d': '1-day',
-        '3d': '3-day',
-        '7d': '7-day'
+        '6h': ('6-hour', 6),
+        '1d': ('1-day', 24),
+        '3d': ('3-day', 72),
+        '7d': ('7-day', 168),
     }
-    
-    period_file = period_map.get(period.lower(), '6-hour')
+
+    period_file, period_hours = period_map.get(period.lower(), ('6-hour', 6))
     json_url = f"https://services.swpc.noaa.gov/json/goes/primary/xrays-{period_file}.json"
     
     try:
@@ -186,17 +186,28 @@ async def plot_xray_flux(period: str = '6h') -> io.BytesIO:
             logger.error("No GOES X-ray data received")
             return None
         
-        # Parse data - data has two entries per timestamp (one for each wavelength)
+        # Parse data - data has two entries per timestamp (one for each wavelength).
+        # Bound timestamps around the requested period so corrupt upstream outliers
+        # (for example, epoch-zero entries) cannot distort the time axis.
+        now_utc = datetime.now(timezone.utc)
+        min_valid_dt = now_utc - timedelta(hours=period_hours + 48)
+        max_valid_dt = now_utc + timedelta(hours=24)
         data_dict = {}  # {timestamp: {'short': flux, 'long': flux}}
         
         for entry in data:
             try:
                 time_tag = entry.get('time_tag', '')
                 dt = datetime.fromisoformat(time_tag.replace('Z', '+00:00'))
+                if dt.tzinfo is None:
+                    dt = dt.replace(tzinfo=timezone.utc)
+                else:
+                    dt = dt.astimezone(timezone.utc)
+                if dt < min_valid_dt or dt > max_valid_dt:
+                    continue
                 flux = float(entry.get('flux', 0))
                 energy = entry.get('energy', '')  # String like "0.05-0.4nm" or "0.1-0.8nm"
                 
-                if flux <= 0:
+                if not math.isfinite(flux) or flux <= 0:
                     continue
                 
                 # Initialize timestamp entry if not exists
@@ -209,7 +220,7 @@ async def plot_xray_flux(period: str = '6h') -> io.BytesIO:
                 elif '0.1-0.8' in energy:
                     data_dict[dt]['long'] = flux
                     
-            except (ValueError, KeyError) as e:
+            except (ValueError, KeyError, TypeError, OverflowError) as e:
                 logger.warning(f"Skipping invalid entry: {e}")
                 continue
         

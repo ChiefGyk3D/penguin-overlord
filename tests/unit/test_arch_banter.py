@@ -30,9 +30,11 @@ def test_llm_switch_comes_from_the_bots_typed_config(monkeypatch, tmp_path):
 
 def make_message(content, user_id=1):
     sent = []
+    sent_kwargs = []
 
     async def send(text, **kw):
         sent.append(text)
+        sent_kwargs.append(kw)
 
     author = types.SimpleNamespace(id=user_id, bot=False, name=f'u{user_id}',
                                    display_name=f'u{user_id}',
@@ -43,6 +45,7 @@ def make_message(content, user_id=1):
         channel=types.SimpleNamespace(id=2, name='general', send=send),
     )
     message.sent = sent
+    message.sent_kwargs = sent_kwargs
     return message
 
 
@@ -216,3 +219,26 @@ async def test_ai_none_falls_back_to_the_static_bank(monkeypatch, tmp_path):
     msg = make_message('finally installed NixOS', user_id=60)
     await cog.on_message(msg)
     assert msg.sent[0].replace('<@60> ', '') in cog.NIX_JOKES
+
+
+async def test_override_fallback_blocks_deny_list_terms(monkeypatch, tmp_path):
+    import json
+    from tests.unit.test_roast_data import good
+
+    (tmp_path / 'ov').mkdir()
+    (tmp_path / 'ov' / 'nix.json').write_text(json.dumps(good(fallback_jokes=['1488 📦'])))
+    monkeypatch.setenv('DATA_DIR', str(tmp_path))
+    cog = ArchBanter(bot=bot_with_config(ARCH_BANTER_DATA_DIR=str(tmp_path / 'ov')))
+    cog.cooldown_seconds = 0
+    msg = make_message('finally installed NixOS', user_id=70)
+    await cog.on_message(msg)
+    assert msg.sent == []
+
+
+async def test_banter_restricts_allowed_mentions(banter):
+    msg = make_message('finally installed NixOS', user_id=71)
+    await banter.on_message(msg)
+    assert len(msg.sent) == 1
+    am = msg.sent_kwargs[0]['allowed_mentions']
+    assert am.everyone is False and am.roles is False
+    assert am.users == [msg.author]

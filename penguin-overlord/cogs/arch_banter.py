@@ -15,6 +15,7 @@ import re
 from datetime import datetime
 
 from ai.features.roast_loader import load_roast_data
+from ai.guardrails import find_blocked_terms
 from utils.config import section_config
 from utils.state import load_json_state, save_json_state, state_path
 
@@ -220,7 +221,9 @@ class ArchBanter(commands.Cog):
         joke = None
         used_ai = False
         if distro == 'arch' and self.HOUSE_JOKES and random.random() < self.HOUSE_JOKE_CHANCE:
-            joke = random.choice(self.HOUSE_JOKES)
+            safe_house = [j for j in self.HOUSE_JOKES if not find_blocked_terms(j)]
+            if safe_house:
+                joke = random.choice(safe_house)
 
         # Try an AI-generated roast (opt-in); the static list is the fallback
         roaster = None if joke else await self._get_roaster(distro)
@@ -237,7 +240,11 @@ class ArchBanter(commands.Cog):
                 joke = None
 
         if not joke:
-            jokes = self.ARCH_JOKES if distro == 'arch' else self.NIX_JOKES
+            raw_jokes = self.ARCH_JOKES if distro == 'arch' else self.NIX_JOKES
+            jokes = [j for j in raw_jokes if not find_blocked_terms(j)]
+            if not jokes:
+                logger.warning(f"All static {distro} fallback jokes blocked by deny-list; skipping reply")
+                return
             # Pick a random joke that hasn't been used recently
             available_jokes = [j for j in jokes if j not in self.recent_jokes]
 
@@ -259,8 +266,11 @@ class ArchBanter(commands.Cog):
         # Create response with user mention
         response = f"{message.author.mention} {joke}"
 
+        allowed_mentions = discord.AllowedMentions(
+            everyone=False, roles=False, users=[message.author],
+        )
         try:
-            await message.channel.send(response)
+            await message.channel.send(response, allowed_mentions=allowed_mentions)
             mode = 'AI' if used_ai else 'classic'
             logger.info(f"Responded to {distro} mention by {message.author.name} in {message.guild.name} [{mode}] (Total roasts: {self.stats['total_roasts']})")
         except discord.Forbidden:

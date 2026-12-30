@@ -245,3 +245,19 @@ def test_homoglyph_detection_respects_multilingual_chat():
     # Real Russian, real Greek — members of a diverse server, not attackers.
     assert find_evasion_markers('Привет, как дела? Все хорошо') == []
     assert find_evasion_markers('καλημέρα σε όλους') == []
+
+
+def test_operator_blocklist_refuses_fifo_and_symlink(monkeypatch, tmp_path):
+    import os
+    from ai.guardrails import find_blocked_terms
+
+    monkeypatch.setenv('DATA_DIR', str(tmp_path))
+    fifo = tmp_path / 'blocklist.txt'
+    os.mkfifo(fifo)
+    assert find_blocked_terms('harmless text') == []
+
+    fifo.unlink()
+    real = tmp_path / 'real.txt'
+    real.write_text('customterm\n', encoding='utf-8')
+    os.symlink(real, tmp_path / 'blocklist.txt')
+    assert find_blocked_terms('customterm') == []

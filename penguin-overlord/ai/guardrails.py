@@ -19,7 +19,9 @@ to every feature, roasting included.
 """
 
 import logging
+import os
 import re
+import stat
 import unicodedata
 from functools import lru_cache
 from pathlib import Path
@@ -204,22 +206,55 @@ _BOUNDARY_START = r'(?<![0-9a-z])'
 _BOUNDARY_END = r'(?![0-9a-z])'
 
 
+_MAX_OPERATOR_LIST_BYTES = 256 * 1024
+
+
+def _read_regular_text(path: Path, max_bytes: int = _MAX_OPERATOR_LIST_BYTES):
+    """Read a small regular UTF-8 file without following symlinks or blocking on a FIFO."""
+    flags = os.O_RDONLY | getattr(os, 'O_NOFOLLOW', 0) | getattr(os, 'O_NONBLOCK', 0)
+    try:
+        fd = os.open(os.fspath(path), flags)
+    except FileNotFoundError:
+        return None
+    except OSError as e:
+        logger.error(f"Could not open operator list {path}: {type(e).__name__}")
+        return None
+    try:
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            logger.warning(f"Ignoring non-regular operator list {path}")
+            return None
+        chunks, total = [], 0
+        while total <= max_bytes:
+            chunk = os.read(fd, min(65536, max_bytes + 1 - total))
+            if not chunk:
+                break
+            chunks.append(chunk)
+            total += len(chunk)
+        if total > max_bytes:
+            logger.warning(f"Ignoring oversize operator list {path} (limit {max_bytes} bytes)")
+            return None
+        return b''.join(chunks).decode('utf-8')
+    except (OSError, UnicodeDecodeError) as e:
+        logger.error(f"Could not read operator list {path}: {type(e).__name__}")
+        return None
+    finally:
+        os.close(fd)
+
+
 def _load_operator_blocklist() -> tuple:
     """Optional operator-extended blocklist: one term per line, # comments."""
     path = Path(resolve_data_dir()) / 'blocklist.txt'
-    try:
-        if path.exists():
-            terms = []
-            for line in path.read_text(encoding='utf-8').splitlines():
-                line = line.strip().lower()
-                if line and not line.startswith('#'):
-                    terms.append(line)
-            if terms:
-                logger.info(f"Loaded {len(terms)} operator blocklist terms from {path}")
-            return tuple(terms)
-    except OSError as e:
-        logger.error(f"Could not read operator blocklist {path}: {e}")
-    return ()
+    content = _read_regular_text(path)
+    if content is None:
+        return ()
+    terms = []
+    for line in content.splitlines():
+        line = line.strip().lower()
+        if line and not line.startswith('#'):
+            terms.append(line)
+    if terms:
+        logger.info(f"Loaded {len(terms)} operator blocklist terms from {path}")
+    return tuple(terms)
 
 
 # ---------------------------------------------------------------------------
@@ -305,20 +340,22 @@ def _load_operator_dogwhistles() -> tuple:
     """Optional operator extension: one term per line in data/dogwhistles.txt,
     matched with word boundaries; # comments."""
     path = Path(resolve_data_dir()) / 'dogwhistles.txt'
+    content = _read_regular_text(path)
+    if content is None:
+        return ()
     try:
-        if path.exists():
-            terms = []
-            for line in path.read_text(encoding='utf-8').splitlines():
-                line = line.strip().lower()
-                if line and not line.startswith('#'):
-                    terms.append((line, re.compile(
-                        r'\b' + re.escape(line).replace(r'\ ', r'\s+') + r'\b',
-                        re.IGNORECASE)))
-            if terms:
-                logger.info(f"Loaded {len(terms)} operator dog-whistle terms from {path}")
-            return tuple(terms)
-    except (OSError, re.error) as e:
-        logger.error(f"Could not read operator dog-whistle list {path}: {e}")
+        terms = []
+        for line in content.splitlines():
+            line = line.strip().lower()
+            if line and not line.startswith('#'):
+                terms.append((line, re.compile(
+                    r'\b' + re.escape(line).replace(r'\ ', r'\s+') + r'\b',
+                    re.IGNORECASE)))
+        if terms:
+            logger.info(f"Loaded {len(terms)} operator dog-whistle terms from {path}")
+        return tuple(terms)
+    except re.error as e:
+        logger.error(f"Could not compile operator dog-whistle list {path}: {e}")
     return ()
 
 

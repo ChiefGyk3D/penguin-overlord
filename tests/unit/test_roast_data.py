@@ -308,7 +308,11 @@ def test_render_does_not_reexpand_placeholders_inside_inserted_text():
 def test_shipped_files_validate(distro):
     data = load_roast_data(distro)
     assert len(data.angles) >= 5 and len(data.fallback_jokes) >= 5
-    assert len(data.formats) == 6 and any(f.name == 'one-liner' for f in data.formats)
+    assert {f.name: f.max_length for f in data.formats} == {
+        'one-liner': 145, 'dry-diagnosis': 175, 'patch-notes': 170,
+        'mock-sympathy': 165, 'support-ticket': 175, 'overheard': 170,
+    }
+    assert all(f.instruction.strip() for f in data.formats)
     assert '{angles}' in data.system_prompt
 
 

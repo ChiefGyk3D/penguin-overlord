@@ -146,6 +146,18 @@ def reminder_embed(event: dict, regions, days: int, *, changed: bool = False) ->
     if event.get('notes'):
         lines.append('')
         lines.append(event['notes'])
+    cfp_close = event.get('cfp_close_date')
+    cfp_url = clean_http_url(event.get('cfp_url'))
+    if cfp_close or cfp_url:
+        cfp_parts = []
+        if cfp_close:
+            cfp_parts.append(f'CFP closes {cfp_close}')
+        if cfp_url:
+            cfp_parts.append(f'[Submit CFP]({cfp_url})')
+        lines.append(' - '.join(cfp_parts))
+    ticket_url = clean_http_url(event.get('ticket_url'))
+    if ticket_url:
+        lines.append(f'[Tickets]({ticket_url})')
     ht_url = clean_http_url(event.get('source_url'))
     if event.get('provenance') == 'hackertracker' and ht_url:
         lines.append(f"[On Hacker Tracker]({ht_url})")
@@ -155,6 +167,119 @@ def reminder_embed(event: dict, regions, days: int, *, changed: bool = False) ->
         gcal = google_calendar_url(event, regions)
         embed.add_field(name='Calendar', value=f'[Add to Google Calendar]({gcal})', inline=False)
     embed.set_footer(text=f"Event #{event['id']}")
+    embed.set_author(name='Con Recon')
+    return embed
+
+
+def cfp_reminder_embed(event: dict, regions, days_left: int) -> discord.Embed:
+    """Reminder embed for an upcoming Call for Papers (CFP) closing deadline."""
+    title = f"CFP Closing: {clean_single_line(event.get('title'))} {countdown(days_left)}"
+    cfp_url = clean_http_url(event.get('cfp_url'))
+    site_url = clean_http_url(event.get('url'))
+    ticket_url = clean_http_url(event.get('ticket_url'))
+    lines = [
+        f"CFP closes: **{event.get('cfp_close_date')}** ({countdown(days_left)})",
+        f'Event dates: {format_dates(event)}',
+        location(event, regions),
+        TOPIC_LABELS.get(event.get('topic'), 'Other'),
+    ]
+    if cfp_url:
+        lines.append(f'[Submit CFP]({cfp_url})')
+    if ticket_url:
+        lines.append(f'[Tickets]({ticket_url})')
+    if site_url and site_url != cfp_url:
+        lines.append(f'Website: {site_url}')
+    embed = discord.Embed(
+        title=title,
+        url=cfp_url or site_url,
+        description='\n'.join(lines),
+        colour=COLOUR['pending'],
+    )
+    embed.set_footer(text=f"Event #{event['id']}")
+    embed.set_author(name='Con Recon')
+    return embed
+
+
+def proposal_card(event: dict, proposal: dict, regions=None, *, decided: str | None = None) -> discord.Embed:
+    """Moderator proposal card showing side-by-side Old -> Proposed diff."""
+    proposed = proposal.get('proposed') or {}
+    status = proposal.get('status') or 'open'
+    colour = COLOUR['pending'] if status == 'open' else (
+        COLOUR['approved'] if status == 'applied' else COLOUR['rejected']
+    )
+    source = proposed.get('_source')
+    source_url = clean_http_url(proposed.get('_source_url')) or clean_http_url(event.get('url'))
+    if source == 'hackertracker':
+        desc = 'Hacker Tracker reports updated dates for this event.'
+    elif source == 'jsonld':
+        desc = 'Verify job found structured event updates on the event site.'
+    elif source == 'remote_ai':
+        desc = 'Verify job extracted suggested updates from the event site.'
+    else:
+        desc = 'Suggested update for this event.'
+    if source_url:
+        desc = f'{desc}\nSource: {source_url}'
+
+    embed = discord.Embed(
+        title=f"Proposal #{proposal['id']} for Event #{event['id']}: {clean_single_line(event.get('title'))}",
+        description=desc,
+        colour=colour,
+    )
+
+    if 'title' in proposed and proposed['title'] != event.get('title'):
+        old_t = clean_single_line(event.get('title')) or 'none'
+        new_t = clean_single_line(proposed['title']) or 'none'
+        embed.add_field(name='Title', value=f'{old_t} -> {new_t}'[:1024], inline=False)
+
+    if 'start_date' in proposed or 'end_date' in proposed or 'date_status' in proposed:
+        old_dates = format_dates(event)
+        merged_dates = {
+            **event,
+            'start_date': proposed.get('start_date') or event['start_date'],
+            'end_date': proposed.get('end_date') or event['end_date'],
+            'date_status': proposed.get('date_status') or 'confirmed',
+        }
+        new_dates = format_dates(merged_dates)
+        embed.add_field(name='Dates', value=f'{old_dates} -> {new_dates}'[:1024], inline=False)
+
+    if any(k in proposed for k in ('city', 'region_code', 'country_code', 'scope')):
+        if regions is not None:
+            old_loc = location(event, regions) or 'none'
+            merged_loc = {
+                **event,
+                'city': proposed.get('city', event.get('city')),
+                'region_code': proposed.get('region_code', event.get('region_code')),
+                'country_code': proposed.get('country_code', event.get('country_code')),
+                'scope': proposed.get('scope', event.get('scope')),
+            }
+            new_loc = location(merged_loc, regions) or 'none'
+        else:
+            old_loc = clean_single_line(event.get('city')) or 'none'
+            new_loc = clean_single_line(proposed.get('city')) or 'none'
+        embed.add_field(name='Location', value=f'{old_loc} -> {new_loc}'[:1024], inline=False)
+
+    if 'topic' in proposed and proposed['topic'] != event.get('topic'):
+        old_topic = TOPIC_LABELS.get(event.get('topic'), str(event.get('topic') or 'none'))
+        new_topic = TOPIC_LABELS.get(proposed['topic'], str(proposed['topic'] or 'none'))
+        embed.add_field(name='Topic', value=f'{old_topic} -> {new_topic}'[:1024], inline=True)
+
+    url_fields = (
+        ('url', 'Website'),
+        ('cfp_url', 'CFP URL'),
+        ('ticket_url', 'Tickets URL'),
+    )
+    for key, label in url_fields:
+        if key in proposed and proposed[key] != event.get(key):
+            old_u = clean_http_url(event.get(key)) or 'none'
+            new_u = clean_http_url(proposed[key]) or 'none'
+            embed.add_field(name=label, value=f'{old_u} -> {new_u}'[:1024], inline=False)
+
+    if 'cfp_close_date' in proposed and proposed['cfp_close_date'] != event.get('cfp_close_date'):
+        old_cfp = event.get('cfp_close_date') or 'none'
+        new_cfp = clean_single_line(str(proposed['cfp_close_date'] or '')) or 'none'
+        embed.add_field(name='CFP Closes', value=f'{old_cfp} -> {new_cfp}'[:1024], inline=True)
+
+    embed.set_footer(text=decided or f"Proposal #{proposal['id']} | Pending review")
     embed.set_author(name='Con Recon')
     return embed
 
@@ -204,10 +329,22 @@ def list_embed(events: list, regions, *, today: str, page: int, pages: int, head
     return embed
 
 
-def digest_embed(events: list, regions, *, today: str) -> discord.Embed:
-    """Monday 30-day digest, grouped cleanly by topic with bounded length."""
+def _cfp_line(event: dict, today: date) -> str:
+    title = clean_single_line(event.get('title'))
+    close_date = event['cfp_close_date']
+    days = days_until(close_date, today)
+    cfp_url = clean_http_url(event.get('cfp_url')) or clean_http_url(event.get('url'))
+    link = f' <{cfp_url}>' if cfp_url else ''
+    return f'**{title}**: closes {close_date} ({countdown(days)}){link}'
+
+
+def digest_embed(events: list, regions, *, today: str,
+                 cfp_events: Optional[list] = None) -> discord.Embed:
+    """Monday 30-day digest, grouped cleanly by topic with optional CFPs
+    Closing Soon section and bounded length."""
     day = date.fromisoformat(today)
-    if not events:
+    cfps = list(cfp_events or [])
+    if not events and not cfps:
         embed = discord.Embed(title='Con Recon: this month',
                               description='Nothing scheduled in the next 30 days.',
                               colour=COLOUR['approved'])
@@ -246,6 +383,22 @@ def digest_embed(events: list, regions, *, today: str) -> discord.Embed:
                 break
             parts.append(line)
             used += 1 + len(line)
+    if cfps:
+        cfp_header = '\n**CFPs Closing Soon**' if parts else '**CFPs Closing Soon**'
+        cfp_header_cost = len(cfp_header) + (1 if parts else 0)
+        first_cfp = _cfp_line(cfps[0], day)
+        if used + cfp_header_cost + 1 + len(first_cfp) <= budget:
+            parts.append(cfp_header)
+            used += cfp_header_cost
+            for idx, row in enumerate(cfps):
+                line = _cfp_line(row, day)
+                if used + 1 + len(line) > budget:
+                    truncated += len(cfps) - idx
+                    break
+                parts.append(line)
+                used += 1 + len(line)
+        else:
+            truncated += len(cfps)
     if truncated:
         parts.append(f'\n...and {truncated} more event(s). Use /events list to browse all.')
     embed = discord.Embed(title='Con Recon: this month', description='\n'.join(parts), colour=COLOUR['approved'])
@@ -301,6 +454,17 @@ def info_embed(event: dict, regions, *, is_mod: bool = False,
     link_lines: list[str] = []
     if safe_url:
         link_lines.append(f'Website: {safe_url}')
+    cfp_url = clean_http_url(event.get('cfp_url'))
+    cfp_close = event.get('cfp_close_date')
+    if cfp_url and cfp_close:
+        link_lines.append(f'CFP (closes {cfp_close}): {cfp_url}')
+    elif cfp_url:
+        link_lines.append(f'CFP: {cfp_url}')
+    elif cfp_close:
+        link_lines.append(f'CFP closes: {cfp_close}')
+    ticket_url = clean_http_url(event.get('ticket_url'))
+    if ticket_url:
+        link_lines.append(f'Tickets: {ticket_url}')
     extra = source_link(event)
     if extra:
         link_lines.append(extra)

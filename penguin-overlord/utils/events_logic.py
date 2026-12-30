@@ -31,6 +31,7 @@ DATE_STATUSES = ('confirmed', 'estimated')
 RECURRENCES = ('none', 'annual')
 PROVENANCES = ('member', 'calendar', 'ai', 'hackertracker', 'rollover')
 LOCATION_UNSET = 'Location TBD'    # city placeholder for discovered rows; approval refuses it
+AUTO_INFERRED_LOCATION_NOTE = 'auto-inferred location - verify'
 
 MAX_NOTES = 500
 MAX_TITLE = 120
@@ -436,3 +437,318 @@ def csv_row_to_event(row: Mapping[str, str], guild_id: int, *,
         'decided_by': 0, 'decided_at': datetime.now(timezone.utc).isoformat(),
         'reject_reason': None,
     }
+
+
+# -- auto-location enrichment --------------------------------------------------
+
+# Compact BSides / well-known abbreviation hints (normalized title token -> city, region, country).
+_TITLE_ABBREV_LOCATIONS: Mapping[str, tuple[str, Optional[str], str]] = {
+    'bsidessf': ('San Francisco', 'US-CA', 'US'),
+    'bsideslv': ('Las Vegas', 'US-NV', 'US'),
+    'bsidesdc': ('Washington, D.C.', 'US-DC', 'US'),
+    'bsidesnyc': ('New York', 'US-NY', 'US'),
+    'bsidesdfw': ('Dallas', 'US-TX', 'US'),
+    'bsidesnova': ('Arlington', 'US-VA', 'US'),
+    'bsidesla': ('Los Angeles', 'US-CA', 'US'),
+    'bsidesstl': ('St. Louis', 'US-MO', 'US'),
+    'bsideskc': ('Kansas City', 'US-MO', 'US'),
+    'bsidespdx': ('Portland', 'US-OR', 'US'),
+    'bsidesphx': ('Phoenix', 'US-AZ', 'US'),
+    'bsidesslc': ('Salt Lake City', 'US-UT', 'US'),
+    'bsidesatl': ('Atlanta', 'US-GA', 'US'),
+    'bsidesbos': ('Boston', 'US-MA', 'US'),
+    'bsidescbus': ('Columbus', 'US-OH', 'US'),
+    'bsidescle': ('Cleveland', 'US-OH', 'US'),
+    'bsidescincy': ('Cincinnati', 'US-OH', 'US'),
+    'bsidesdet': ('Detroit', 'US-MI', 'US'),
+    'bsideschi': ('Chicago', 'US-IL', 'US'),
+    'bsides312': ('Chicago', 'US-IL', 'US'),
+    'bsidesldn': ('London', None, 'GB'),
+    'bsideszh': ('Zurich', None, 'CH'),
+}
+
+# Known conference hub cities matched on whole-word boundaries in titles.
+_CITY_HINTS: Mapping[str, tuple[str, Optional[str], str]] = {
+    # US hubs
+    'salt lake city': ('Salt Lake City', 'US-UT', 'US'),
+    'new york city': ('New York', 'US-NY', 'US'),
+    'san francisco': ('San Francisco', 'US-CA', 'US'),
+    'oklahoma city': ('Oklahoma City', 'US-OK', 'US'),
+    'grand rapids': ('Grand Rapids', 'US-MI', 'US'),
+    'kansas city': ('Kansas City', 'US-MO', 'US'),
+    'new orleans': ('New Orleans', 'US-LA', 'US'),
+    'san antonio': ('San Antonio', 'US-TX', 'US'),
+    'los angeles': ('Los Angeles', 'US-CA', 'US'),
+    'des moines': ('Des Moines', 'US-IA', 'US'),
+    'las vegas': ('Las Vegas', 'US-NV', 'US'),
+    'san diego': ('San Diego', 'US-CA', 'US'),
+    'st louis': ('St. Louis', 'US-MO', 'US'),
+    'san jose': ('San Jose', 'US-CA', 'US'),
+    'new york': ('New York', 'US-NY', 'US'),
+    'washington dc': ('Washington, D.C.', 'US-DC', 'US'),
+    'albuquerque': ('Albuquerque', 'US-NM', 'US'),
+    'indianapolis': ('Indianapolis', 'US-IN', 'US'),
+    'jacksonville': ('Jacksonville', 'US-FL', 'US'),
+    'minneapolis': ('Minneapolis', 'US-MN', 'US'),
+    'philadelphia': ('Philadelphia', 'US-PA', 'US'),
+    'pittsburgh': ('Pittsburgh', 'US-PA', 'US'),
+    'sacramento': ('Sacramento', 'US-CA', 'US'),
+    'cincinnati': ('Cincinnati', 'US-OH', 'US'),
+    'charleston': ('Charleston', 'US-SC', 'US'),
+    'providence': ('Providence', 'US-RI', 'US'),
+    'louisville': ('Louisville', 'US-KY', 'US'),
+    'huntsville': ('Huntsville', 'US-AL', 'US'),
+    'birmingham': ('Birmingham', 'US-AL', 'US'),
+    'wilmington': ('Wilmington', 'US-DE', 'US'),
+    'anchorage': ('Anchorage', 'US-AK', 'US'),
+    'baltimore': ('Baltimore', 'US-MD', 'US'),
+    'charlotte': ('Charlotte', 'US-NC', 'US'),
+    'cleveland': ('Cleveland', 'US-OH', 'US'),
+    'knoxville': ('Knoxville', 'US-TN', 'US'),
+    'milwaukee': ('Milwaukee', 'US-WI', 'US'),
+    'nashville': ('Nashville', 'US-TN', 'US'),
+    'rochester': ('Rochester', 'US-NY', 'US'),
+    'columbus': ('Columbus', 'US-OH', 'US'),
+    'hartford': ('Hartford', 'US-CT', 'US'),
+    'honolulu': ('Honolulu', 'US-HI', 'US'),
+    'portland': ('Portland', 'US-OR', 'US'),
+    'richmond': ('Richmond', 'US-VA', 'US'),
+    'atlanta': ('Atlanta', 'US-GA', 'US'),
+    'augusta': ('Augusta', 'US-GA', 'US'),
+    'buffalo': ('Buffalo', 'US-NY', 'US'),
+    'chicago': ('Chicago', 'US-IL', 'US'),
+    'detroit': ('Detroit', 'US-MI', 'US'),
+    'houston': ('Houston', 'US-TX', 'US'),
+    'madison': ('Madison', 'US-WI', 'US'),
+    'oakland': ('Oakland', 'US-CA', 'US'),
+    'orlando': ('Orlando', 'US-FL', 'US'),
+    'phoenix': ('Phoenix', 'US-AZ', 'US'),
+    'raleigh': ('Raleigh', 'US-NC', 'US'),
+    'seattle': ('Seattle', 'US-WA', 'US'),
+    'austin': ('Austin', 'US-TX', 'US'),
+    'boston': ('Boston', 'US-MA', 'US'),
+    'dallas': ('Dallas', 'US-TX', 'US'),
+    'dayton': ('Dayton', 'US-OH', 'US'),
+    'denver': ('Denver', 'US-CO', 'US'),
+    'newark': ('Newark', 'US-NJ', 'US'),
+    'tucson': ('Tucson', 'US-AZ', 'US'),
+    'boise': ('Boise', 'US-ID', 'US'),
+    'miami': ('Miami', 'US-FL', 'US'),
+    'omaha': ('Omaha', 'US-NE', 'US'),
+    'tampa': ('Tampa', 'US-FL', 'US'),
+    'tulsa': ('Tulsa', 'US-OK', 'US'),
+    'nyc': ('New York', 'US-NY', 'US'),
+    # Canadian hubs
+    'quebec city': ('Quebec City', 'CA-QC', 'CA'),
+    'vancouver': ('Vancouver', 'CA-BC', 'CA'),
+    'burlington': ('Burlington', 'CA-ON', 'CA'),
+    'kitchener': ('Kitchener', 'CA-ON', 'CA'),
+    'edmonton': ('Edmonton', 'CA-AB', 'CA'),
+    'montreal': ('Montreal', 'CA-QC', 'CA'),
+    'victoria': ('Victoria', 'CA-BC', 'CA'),
+    'waterloo': ('Waterloo', 'CA-ON', 'CA'),
+    'winnipeg': ('Winnipeg', 'CA-MB', 'CA'),
+    'calgary': ('Calgary', 'CA-AB', 'CA'),
+    'halifax': ('Halifax', 'CA-NS', 'CA'),
+    'toronto': ('Toronto', 'CA-ON', 'CA'),
+    'ottawa': ('Ottawa', 'CA-ON', 'CA'),
+    # International hubs
+    'buenos aires': ('Buenos Aires', None, 'AR'),
+    'kuala lumpur': ('Kuala Lumpur', None, 'MY'),
+    'johannesburg': ('Johannesburg', None, 'ZA'),
+    'mexico city': ('Mexico City', None, 'MX'),
+    'abu dhabi': ('Abu Dhabi', None, 'AE'),
+    'cape town': ('Cape Town', None, 'ZA'),
+    'hong kong': ('Hong Kong', None, 'HK'),
+    'sao paulo': ('Sao Paulo', None, 'BR'),
+    'amsterdam': ('Amsterdam', None, 'NL'),
+    'barcelona': ('Barcelona', None, 'ES'),
+    'bengaluru': ('Bengaluru', None, 'IN'),
+    'bangalore': ('Bengaluru', None, 'IN'),
+    'copenhagen': ('Copenhagen', None, 'DK'),
+    'edinburgh': ('Edinburgh', None, 'GB'),
+    'frankfurt': ('Frankfurt', None, 'DE'),
+    'hyderabad': ('Hyderabad', None, 'IN'),
+    'jerusalem': ('Jerusalem', None, 'IL'),
+    'manchester': ('Manchester', None, 'GB'),
+    'melbourne': ('Melbourne', None, 'AU'),
+    'rotterdam': ('Rotterdam', None, 'NL'),
+    'singapore': ('Singapore', None, 'SG'),
+    'stockholm': ('Stockholm', None, 'SE'),
+    'wellington': ('Wellington', None, 'NZ'),
+    'auckland': ('Auckland', None, 'NZ'),
+    'brisbane': ('Brisbane', None, 'AU'),
+    'brussels': ('Brussels', None, 'BE'),
+    'bucharest': ('Bucharest', None, 'RO'),
+    'budapest': ('Budapest', None, 'HU'),
+    'canberra': ('Canberra', None, 'AU'),
+    'helsinki': ('Helsinki', None, 'FI'),
+    'lausanne': ('Lausanne', None, 'CH'),
+    'santiago': ('Santiago', None, 'CL'),
+    'tel aviv': ('Tel Aviv', None, 'IL'),
+    'bangkok': ('Bangkok', None, 'TH'),
+    'belfast': ('Belfast', None, 'GB'),
+    'bristol': ('Bristol', None, 'GB'),
+    'cologne': ('Cologne', None, 'DE'),
+    'hamburg': ('Hamburg', None, 'DE'),
+    'jakarta': ('Jakarta', None, 'ID'),
+    'tallinn': ('Tallinn', None, 'EE'),
+    'utrecht': ('Utrecht', None, 'NL'),
+    'athens': ('Athens', None, 'GR'),
+    'berlin': ('Berlin', None, 'DE'),
+    'bogota': ('Bogota', None, 'CO'),
+    'dublin': ('Dublin', None, 'IE'),
+    'geneva': ('Geneva', None, 'CH'),
+    'krakow': ('Krakow', None, 'PL'),
+    'lisbon': ('Lisbon', None, 'PT'),
+    'london': ('London', None, 'GB'),
+    'madrid': ('Madrid', None, 'ES'),
+    'manila': ('Manila', None, 'PH'),
+    'mumbai': ('Mumbai', None, 'IN'),
+    'munich': ('Munich', None, 'DE'),
+    'prague': ('Prague', None, 'CZ'),
+    'riyadh': ('Riyadh', None, 'SA'),
+    'sydney': ('Sydney', None, 'AU'),
+    'taipei': ('Taipei', None, 'TW'),
+    'vienna': ('Vienna', None, 'AT'),
+    'warsaw': ('Warsaw', None, 'PL'),
+    'zurich': ('Zurich', None, 'CH'),
+    'delhi': ('Delhi', None, 'IN'),
+    'dubai': ('Dubai', None, 'AE'),
+    'lagos': ('Lagos', None, 'NG'),
+    'milan': ('Milan', None, 'IT'),
+    'osaka': ('Osaka', None, 'JP'),
+    'paris': ('Paris', None, 'FR'),
+    'perth': ('Perth', None, 'AU'),
+    'seoul': ('Seoul', None, 'KR'),
+    'tokyo': ('Tokyo', None, 'JP'),
+    'doha': ('Doha', None, 'QA'),
+    'lyon': ('Lyon', None, 'FR'),
+    'oslo': ('Oslo', None, 'NO'),
+    'rome': ('Rome', None, 'IT'),
+}
+
+# Unambiguous single-city/country IANA timezones only. Multi-city US/CA zones
+# (e.g. America/New_York, America/Los_Angeles, America/Detroit) are excluded
+# on purpose so regional cons are never mis-assigned to the zone's anchor city.
+_UNAMBIGUOUS_TIMEZONE_LOCATIONS: Mapping[str, tuple[str, Optional[str], str, str]] = {
+    'Asia/Singapore': ('Singapore', None, 'SG', 'national'),
+    'Asia/Dubai': ('Dubai', None, 'AE', 'national'),
+    'Europe/Zurich': ('Zurich', None, 'CH', 'national'),
+    'Europe/Brussels': ('Brussels', None, 'BE', 'national'),
+    'Europe/Amsterdam': ('Amsterdam', None, 'NL', 'national'),
+    'Europe/Vienna': ('Vienna', None, 'AT', 'national'),
+    'Europe/Dublin': ('Dublin', None, 'IE', 'national'),
+    'Europe/London': ('London', None, 'GB', 'national'),
+    'Europe/Paris': ('Paris', None, 'FR', 'national'),
+    'Europe/Berlin': ('Berlin', None, 'DE', 'national'),
+    'Europe/Madrid': ('Madrid', None, 'ES', 'national'),
+    'Europe/Rome': ('Rome', None, 'IT', 'national'),
+    'Europe/Warsaw': ('Warsaw', None, 'PL', 'national'),
+    'Europe/Stockholm': ('Stockholm', None, 'SE', 'national'),
+    'Europe/Oslo': ('Oslo', None, 'NO', 'national'),
+    'Europe/Copenhagen': ('Copenhagen', None, 'DK', 'national'),
+    'Europe/Helsinki': ('Helsinki', None, 'FI', 'national'),
+    'Europe/Prague': ('Prague', None, 'CZ', 'national'),
+    'Europe/Tallinn': ('Tallinn', None, 'EE', 'national'),
+    'Europe/Lisbon': ('Lisbon', None, 'PT', 'national'),
+    'Europe/Luxembourg': ('Luxembourg', None, 'LU', 'national'),
+    'Asia/Tokyo': ('Tokyo', None, 'JP', 'national'),
+    'Asia/Seoul': ('Seoul', None, 'KR', 'national'),
+    'Asia/Taipei': ('Taipei', None, 'TW', 'national'),
+    'Asia/Riyadh': ('Riyadh', None, 'SA', 'national'),
+    'Asia/Qatar': ('Doha', None, 'QA', 'national'),
+    'Asia/Jerusalem': ('Tel Aviv', None, 'IL', 'national'),
+    'Asia/Tel_Aviv': ('Tel Aviv', None, 'IL', 'national'),
+    'Asia/Hong_Kong': ('Hong Kong', None, 'HK', 'national'),
+    'Asia/Bangkok': ('Bangkok', None, 'TH', 'national'),
+    'Asia/Kuala_Lumpur': ('Kuala Lumpur', None, 'MY', 'national'),
+    'Pacific/Auckland': ('Auckland', None, 'NZ', 'national'),
+    'Australia/Sydney': ('Sydney', None, 'AU', 'national'),
+    'Australia/Melbourne': ('Melbourne', None, 'AU', 'national'),
+    'Australia/Brisbane': ('Brisbane', None, 'AU', 'national'),
+    'Australia/Perth': ('Perth', None, 'AU', 'national'),
+    'Africa/Johannesburg': ('Johannesburg', None, 'ZA', 'national'),
+    'Africa/Lagos': ('Lagos', None, 'NG', 'national'),
+    'America/Argentina/Buenos_Aires': ('Buenos Aires', None, 'AR', 'national'),
+    'America/Sao_Paulo': ('Sao Paulo', None, 'BR', 'national'),
+    'America/Santiago': ('Santiago', None, 'CL', 'national'),
+    'America/Bogota': ('Bogota', None, 'CO', 'national'),
+    'America/Mexico_City': ('Mexico City', None, 'MX', 'national'),
+}
+
+_SORTED_CITY_KEYS: tuple[str, ...] = tuple(sorted(_CITY_HINTS, key=len, reverse=True))
+
+
+def _fold_ascii(text: str) -> str:
+    decomposed = unicodedata.normalize('NFKD', text or '')
+    stripped = ''.join(ch for ch in decomposed if not unicodedata.combining(ch))
+    return _SPACES.sub(' ', _PUNCT.sub(' ', stripped.casefold())).strip()
+
+
+def infer_location(
+    title: Optional[str],
+    timezone_name: Optional[str] = None,
+    *,
+    regions: Optional[Regions] = None,
+) -> Optional[tuple[str, Optional[str], Optional[str], str]]:
+    """Deterministically infer (city, region_code, country_code, scope) from
+    a conference title or unambiguous IANA timezone before falling back to
+    Location TBD. Returns None when no reliable match exists."""
+    loaded = regions or load_regions()
+    folded = _fold_ascii(title or '')
+    if folded:
+        tokens = folded.split()
+        padded = f' {folded} '
+        for tok in tokens:
+            if tok in _TITLE_ABBREV_LOCATIONS:
+                city, region_code, country_code = _TITLE_ABBREV_LOCATIONS[tok]
+                if region_code and region_code in loaded.regions:
+                    return city, region_code, country_code, 'regional'
+                if loaded.has_country(country_code):
+                    return city, None, country_code, 'national'
+        for key in _SORTED_CITY_KEYS:
+            if f' {key} ' in padded:
+                city, region_code, country_code = _CITY_HINTS[key]
+                if region_code and region_code in loaded.regions:
+                    return city, region_code, country_code, 'regional'
+                if loaded.has_country(country_code):
+                    return city, None, country_code, 'national'
+        # Match full US state / Canadian province names (longest first).
+        for code, name in sorted(loaded.regions.items(), key=lambda kv: len(kv[1]), reverse=True):
+            name_folded = _fold_ascii(name)
+            if name_folded and len(name_folded) >= 4 and f' {name_folded} ' in padded:
+                return name, code, Regions.country_of(code), 'regional'
+        # Match full country names (dedicated countries first, then ISO-2 fallback).
+        all_countries = list(loaded.countries.items()) + [
+            (c, n) for c, n in loaded.iso_countries.items() if c not in loaded.countries
+        ]
+        for code, name in sorted(all_countries, key=lambda kv: len(kv[1]), reverse=True):
+            name_folded = _fold_ascii(name)
+            if name_folded and len(name_folded) >= 4 and f' {name_folded} ' in padded:
+                return name, None, code, 'national'
+
+    tz_key = (timezone_name or '').strip()
+    if tz_key in _UNAMBIGUOUS_TIMEZONE_LOCATIONS:
+        city, region_code, country_code, scope = _UNAMBIGUOUS_TIMEZONE_LOCATIONS[tz_key]
+        if region_code and region_code in loaded.regions:
+            return city, region_code, country_code, scope
+        if loaded.has_country(country_code):
+            return city, None, country_code, scope
+    return None
+
+
+def has_inferred_location(event: Mapping) -> bool:
+    note = (event.get('source_note') or '').lower()
+    return 'auto-inferred location' in note
+
+
+def format_source_note(base_note: Optional[str], *, inferred_location: bool) -> Optional[str]:
+    base = (base_note or '').strip()
+    if not inferred_location:
+        return base or None
+    if not base:
+        return AUTO_INFERRED_LOCATION_NOTE
+    if AUTO_INFERRED_LOCATION_NOTE in base:
+        return base
+    return f'{base} | {AUTO_INFERRED_LOCATION_NOTE}'

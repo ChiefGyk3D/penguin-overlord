@@ -329,3 +329,63 @@ def test_calendar_fields_stay_under_discord_1024_limit_and_strip_unsafe_urls(reg
     forged = event(id=5, title='Real Con\n#999 **Forged Con** (2026-10-01)', status='pending')
     pend = cards.pending_embed([forged], page=1, pages=1, total=1, guild_id=1, review_channel_id=6000)
     assert len(pend.description.splitlines()) == 1
+
+
+# -- Phase 2b: proposal cards, CFP reminders, CFP digest & ticket links -------
+
+def test_proposal_card_shows_old_to_proposed_diff_without_em_dash(regions):
+    ev = event(id=12, start_date='2026-09-24', end_date='2026-09-25', date_status='estimated')
+    proposal = {
+        'id': 4,
+        'event_id': 12,
+        'status': 'open',
+        'proposed': {
+            'start_date': '2026-09-25',
+            'end_date': '2026-09-26',
+            'date_status': 'confirmed',
+            'cfp_url': 'https://grrcon.com/cfp',
+            'cfp_close_date': '2026-07-01',
+            'ticket_url': 'https://grrcon.com/tickets',
+            '_source': 'jsonld',
+            '_source_url': 'https://grrcon.com',
+        },
+    }
+    embed = cards.proposal_card(ev, proposal, regions)
+    assert embed.title == 'Proposal #4 for Event #12: GrrCON'
+    assert embed.author.name == 'Con Recon'
+    fields = {f.name: f.value for f in embed.fields}
+    assert 'Sep 24 to 25, 2026 (estimated) -> Sep 25 to 26, 2026' in fields['Dates']
+    assert 'none -> https://grrcon.com/cfp' == fields['CFP URL']
+    assert 'none -> 2026-07-01' == fields['CFP Closes']
+    assert 'none -> https://grrcon.com/tickets' == fields['Tickets URL']
+    blob = (embed.title or '') + (embed.description or '') + ''.join(f.value for f in embed.fields)
+    assert '\u2014' not in blob and '\u2013' not in blob
+
+
+def test_cfp_and_ticket_rendering_in_info_reminder_and_digest(regions):
+    ev = event(
+        id=12,
+        start_date='2026-10-20',
+        end_date='2026-10-21',
+        cfp_url='https://grrcon.com/cfp',
+        cfp_close_date='2026-09-14',
+        ticket_url='https://grrcon.com/tickets',
+    )
+    info = cards.info_embed(ev, regions, is_mod=False)
+    links = next(f.value for f in info.fields if f.name == 'Links & Calendar')
+    assert 'CFP (closes 2026-09-14): https://grrcon.com/cfp' in links
+    assert 'Tickets: https://grrcon.com/tickets' in links
+
+    rem = cards.reminder_embed(ev, regions, 7)
+    assert 'CFP closes 2026-09-14' in rem.description
+    assert '[Submit CFP](https://grrcon.com/cfp)' in rem.description
+    assert '[Tickets](https://grrcon.com/tickets)' in rem.description
+
+    cfp_rem = cards.cfp_reminder_embed(ev, regions, 7)
+    assert cfp_rem.title == 'CFP Closing: GrrCON in 7 days'
+    assert cfp_rem.url == 'https://grrcon.com/cfp'
+    assert '2026-09-14' in cfp_rem.description
+
+    digest = cards.digest_embed([], regions, today='2026-09-07', cfp_events=[ev])
+    assert '**CFPs Closing Soon**' in digest.description
+    assert '**GrrCON**: closes 2026-09-14 (in 7 days) <https://grrcon.com/cfp>' in digest.description

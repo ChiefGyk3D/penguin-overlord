@@ -32,8 +32,18 @@ reminds the roles that opted in.
   `penguin_events_role_missing_total`. A reminder that failed to send is
   retried the next day; one that was sent is never sent again.
 - **Digest.** Mondays at the same time, a topic-grouped list (`Cybersecurity`,
-  `Ham Radio`, `FOSS`, `Other`) of the next 30 days with no mentions at all
-  (`EVENTS_DIGEST_ENABLED`).
+  `Ham Radio`, `FOSS`, `Other`) of the next 30 days plus a **CFPs Closing Soon**
+  section (CFPs closing within 14 days) with no mentions at all
+  (`EVENTS_DIGEST_ENABLED`). Events with a `cfp_close_date` also fire a 7-day
+  CFP closing reminder (`window='cfp:7'`).
+- **Verify & 1-click proposals.** Sundays at 03:00 (`EVENTS_VERIFY_ENABLED`,
+  default off), the bot safely fetches upcoming approved event URLs (SSRF-guarded
+  with a streaming byte cap), extracts schema.org JSON-LD first without spending
+  remote quota, and falls back to the remote extraction key pool when needed.
+  Matching pages stamp `last_verified_at`; detected changes (including CFP or
+  ticket links, or Hacker Tracker date mismatches) open an `event_proposals`
+  card with persistent **Apply** / **Ignore** buttons so a moderator confirms
+  changes in one click.
 - **Browse & Export.** `/events list`, `/events next [topic]`, `/events search`,
   and `/events pending` paginate with interactive Previous/Next buttons.
   `/events info <id>` shows full event details, a Google Calendar link, and
@@ -61,7 +71,9 @@ reminds the roles that opted in.
 | `EVENTS_DIGEST_ENABLED` | `true` | Monday digest on or off. |
 | `EVENTS_MAX_PENDING_PER_MEMBER` | `3` | Open submissions per member. |
 | `EVENTS_PENDING_EXPIRE_DAYS` | `30` | Untouched pending rows expire after this. |
-| `EVENTS_DISCOVERY_ENABLED` | `false` | Monday Hacker Tracker read; new cons land in the review queue with a "Location TBD" city for a moderator to fill in. |
+| `EVENTS_DISCOVERY_ENABLED` | `false` | Monday Hacker Tracker read; new cons auto-infer recognizable locations (marked in `source_note` for mod verification) or land with `Location TBD` when ambiguous. |
+| `EVENTS_VERIFY_ENABLED` | `false` | Sunday verify job; rechecks approved event URLs and posts 1-click Apply/Ignore proposal cards when updates are found. |
+| `EVENTS_FETCH_MAX_BYTES` | `524288` | Maximum streaming response bytes downloaded when verifying an event URL (bounded 16384 to 5242880). |
 
 The bot needs **Mention @everyone, @here and All Roles** in the events
 channel or the role tags render as plain text.
@@ -186,9 +198,10 @@ mentioning it; the existing row stays until a moderator rejects or
 cancels it. Phase 2b's verify job will flag those.
 
 If an approved row's organizer changes the dates on Hacker Tracker, the
-review channel gets a "Hacker Tracker disagrees on #<id>: <title>" notice.
-It repeats only when the organizer's dates change again, not on every
-sweep that finds the same mismatch.
+review channel gets a 1-click proposal card (`Apply` / `Ignore`) backed by
+`event_proposals` so a moderator can update and confirm the dates without
+manual editing. It repeats only when the organizer's dates change again,
+not on every sweep that finds the same mismatch.
 
 The Hacker Tracker read caches to `hackertracker_conferences.json` in
 `DATA_DIR`. If a fetch fails, the bot falls back to the last good copy and

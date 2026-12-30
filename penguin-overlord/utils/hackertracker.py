@@ -26,7 +26,8 @@ from pathlib import Path
 from typing import Optional
 from zoneinfo import ZoneInfo
 
-from utils.events_logic import LOCATION_UNSET, MAX_TITLE, fingerprint
+from utils.events_logic import (LOCATION_UNSET, MAX_TITLE, Regions, fingerprint,
+                                format_source_note, infer_location)
 
 logger = logging.getLogger(__name__)
 
@@ -214,11 +215,21 @@ def _valid_timezone(name: Optional[str]) -> Optional[str]:
     return name
 
 
-def conference_to_event(conf: Conference, *, guild_id: int) -> dict:
+def conference_to_event(conf: Conference, *, guild_id: int, regions: Optional[Regions] = None) -> dict:
     """One Conference as an EventsStore.insert() row: pending, cyber,
-    dates confirmed by the organizer, location left for a moderator, the
+    dates confirmed by the organizer, deterministic auto-inferred location
+    when title or unambiguous timezone identifies a place (marked in
+    source_note for moderator confirmation) or Location TBD otherwise, the
     con's own site as the link and the Hacker Tracker listing as the
     source. Section 7 of the spec."""
+    tz = _valid_timezone(conf.timezone)
+    inferred = infer_location(conf.name, tz, regions=regions)
+    if inferred is not None:
+        city, region_code, country_code, scope = inferred
+        source_note = format_source_note(f'ht:{conf.code}', inferred_location=True)
+    else:
+        city, region_code, country_code, scope = LOCATION_UNSET, None, None, 'regional'
+        source_note = f'ht:{conf.code}'
     return {
         'guild_id': guild_id,
         'title': conf.name,
@@ -227,12 +238,12 @@ def conference_to_event(conf: Conference, *, guild_id: int) -> dict:
         'start_date': conf.start_date.isoformat(),
         'end_date': conf.end_date.isoformat(),
         'start_time': None,
-        'timezone': _valid_timezone(conf.timezone),
+        'timezone': tz,
         'date_status': 'confirmed',
-        'city': LOCATION_UNSET,
-        'region_code': None,
-        'country_code': None,
-        'scope': 'regional',
+        'city': city,
+        'region_code': region_code,
+        'country_code': country_code,
+        'scope': scope,
         'url': conf.link or app_url(conf.code),
         'notes': None,
         'recurrence': 'annual',
@@ -241,5 +252,5 @@ def conference_to_event(conf: Conference, *, guild_id: int) -> dict:
         'provenance': 'hackertracker',
         'submitted_by': None,
         'source_url': app_url(conf.code),
-        'source_note': f'ht:{conf.code}',
+        'source_note': source_note,
     }

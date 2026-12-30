@@ -437,3 +437,29 @@ def test_clean_http_url_rejects_malformed_and_markdown_breakout():
     clean2, problem2 = _submit(title='Good Con\n#999 **Forged**', city='Detroit\r\nMI')
     assert problem2 is None
     assert '\n' not in clean2['title'] and '\r' not in clean2['city']
+
+
+# -- auto-location enrichment (#290) ------------------------------------------
+
+@pytest.mark.parametrize('title, tz, expected', [
+    ('BSides Detroit 2027', 'America/Detroit', ('Detroit', 'US-MI', 'US', 'regional')),
+    ('DEF CON Training Singapore', 'Asia/Singapore', ('Singapore', None, 'SG', 'national')),
+    ('BSides Zurich 2027', 'Europe/Zurich', ('Zurich', None, 'CH', 'national')),
+    ('BSidesSF 2027', 'America/Los_Angeles', ('San Francisco', 'US-CA', 'US', 'regional')),
+    ('Ohio LinuxFest 2027', 'America/New_York', ('Ohio', 'US-OH', 'US', 'regional')),
+    ('Unnamed Dubai Event', 'Asia/Dubai', ('Dubai', None, 'AE', 'national')),
+    ('Unnamed Swiss Summit', 'Europe/Zurich', ('Zurich', None, 'CH', 'national')),
+    ('Unnamed SG Con', 'Asia/Singapore', ('Singapore', None, 'SG', 'national')),
+])
+def test_infer_location_matches_title_and_unambiguous_timezone(title, tz, expected):
+    assert el.infer_location(title, tz, regions=el.load_regions()) == expected
+
+
+@pytest.mark.parametrize('title, tz', [
+    ('DEF CON 34', 'America/Los_Angeles'),
+    ('GrrCON', 'America/Detroit'),
+    ('Mystery Con 2027', 'America/New_York'),
+    ('Unknown Con', 'UTC'),
+])
+def test_infer_location_leaves_ambiguous_titles_and_zones_unset(title, tz):
+    assert el.infer_location(title, tz, regions=el.load_regions()) is None

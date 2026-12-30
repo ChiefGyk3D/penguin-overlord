@@ -15,7 +15,7 @@ import re
 from datetime import datetime
 
 from ai.features.roast_loader import load_roast_data
-from ai.guardrails import _load_operator_blocklist, find_blocked_terms
+from ai.guardrails import OperatorListError, _load_operator_blocklist, find_blocked_terms
 from utils.config import section_config
 from utils.state import load_json_state, save_json_state, state_path
 
@@ -222,15 +222,26 @@ class ArchBanter(commands.Cog):
         used_ai = False
         unloaded = object()
         extra_terms = unloaded
+
+        def _get_extra_terms():
+            nonlocal extra_terms
+            if extra_terms is unloaded:
+                try:
+                    extra_terms = _load_operator_blocklist()
+                except OperatorListError as err:
+                    logger.error(f"Operator blocklist error in banter cog: {err}")
+                    extra_terms = None
+            return extra_terms
+
         if distro == 'arch' and self.HOUSE_JOKES and random.random() < self.HOUSE_JOKE_CHANCE:
-            extra_terms = _load_operator_blocklist()
-            if extra_terms is None:
+            loaded_terms = _get_extra_terms()
+            if loaded_terms is None:
                 logger.warning("Operator blocklist unreadable; skipping house joke")
             else:
                 candidates = list(self.HOUSE_JOKES)
                 random.shuffle(candidates)
                 for candidate in candidates:
-                    if not find_blocked_terms(candidate, extra_terms=extra_terms):
+                    if not find_blocked_terms(candidate, extra_terms=loaded_terms):
                         joke = candidate
                         break
 
@@ -249,11 +260,11 @@ class ArchBanter(commands.Cog):
                 joke = None
 
         if not joke:
-            if extra_terms is unloaded:
-                extra_terms = _load_operator_blocklist()
-            if extra_terms is None:
+            loaded_terms = _get_extra_terms()
+            if loaded_terms is None:
                 logger.warning("Operator blocklist unreadable; skipping static banter reply")
                 return
+            extra_terms = loaded_terms
             jokes = self.ARCH_JOKES if distro == 'arch' else self.NIX_JOKES
             # Pick a random joke that hasn't been used recently
             available_jokes = [j for j in jokes if j not in self.recent_jokes]

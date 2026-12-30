@@ -54,7 +54,11 @@ import discord
 from discord import app_commands
 from discord.ext import commands
 
-from ai.guardrails import _DENY_TERMS, _load_operator_blocklist, find_blocked_terms, strip_invisible
+from ai.guardrails import (
+    _DENY_TERMS, _LIST_ERROR, _LIST_MISSING, _MAX_OPERATOR_LIST_TERMS,
+    OperatorListError, _load_operator_blocklist, _read_regular_text,
+    find_blocked_terms, strip_invisible,
+)
 from utils.config import section_config
 from utils.state import resolve_data_dir
 
@@ -109,19 +113,43 @@ class ProfileVerdict:
 
 def _load_profile_blocklist() -> tuple:
     path = Path(resolve_data_dir()) / 'profile_blocklist.txt'
-    try:
-        if path.exists():
-            return tuple(
-                line.strip().lower()
-                for line in path.read_text(encoding='utf-8').splitlines()
-                if line.strip() and not line.strip().startswith('#'))
-    except OSError:
-        pass
-    return ()
+    content = _read_regular_text(path)
+    if content is _LIST_MISSING:
+        return ()
+    if content is _LIST_ERROR:
+        raise OperatorListError(f'Profile blocklist unreadable: {path}')
+    terms = []
+    for line in content.splitlines():
+        line = line.strip().lower()
+        if line and not line.startswith('#'):
+            terms.append(line)
+            if len(terms) > _MAX_OPERATOR_LIST_TERMS:
+                logger.warning('Refusing profile blocklist %s: exceeds %d terms', path, _MAX_OPERATOR_LIST_TERMS)
+                raise OperatorListError(
+                    f'Profile blocklist exceeds {_MAX_OPERATOR_LIST_TERMS} terms: {path}'
+                )
+    return tuple(terms)
+
+
+def _safe_operator_lists() -> tuple[tuple, bool]:
+    """Return (combined_operator_terms, all_ok); logs and degrades cleanly on error."""
+    terms = []
+    ok = True
+    for label, loader in (
+        ('operator blocklist', _load_operator_blocklist),
+        ('profile blocklist', _load_profile_blocklist),
+    ):
+        try:
+            terms.extend(loader())
+        except OperatorListError as e:
+            logger.error('Profile screen could not load %s: %s', label, e)
+            ok = False
+    return tuple(terms), ok
 
 
 def _name_terms() -> tuple:
-    return NAME_TERMS + _load_operator_blocklist() + _load_profile_blocklist()
+    extra, _ = _safe_operator_lists()
+    return NAME_TERMS + extra
 
 
 def _plain(name: str) -> str:
@@ -465,12 +493,15 @@ class ProfileScreen(commands.Cog):
 
     @profile.command(name='status', description='Profile screen status')
     async def profile_status(self, interaction: discord.Interaction):
+        _, blocklist_ok = _safe_operator_lists()
+        bl_note = '' if blocklist_ok else ', operator blocklist: ERROR (unreadable)'
         await interaction.response.send_message(
             f'Profile screen: {"on" if self.enabled else "off"}, '
             f'model stage: {"on" if self.analyzer else "off"}, '
             f'open flags: {len(self._open)}, '
             f'name terms: {len(_name_terms())}, '
-            f'AutoMod keywords: {len(automod_keywords())}',
+            f'AutoMod keywords: {len(automod_keywords())}'
+            f'{bl_note}',
             ephemeral=True)
 
     @profile.command(name='sync-automod',
@@ -478,6 +509,13 @@ class ProfileScreen(commands.Cog):
                                  'member-profile rule (covers bios)')
     async def profile_sync_automod(self, interaction: discord.Interaction):
         await interaction.response.defer(ephemeral=True)
+        _, blocklist_ok = _safe_operator_lists()
+        if not blocklist_ok:
+            await interaction.followup.send(
+                'Operator blocklist could not be loaded; refusing to overwrite '
+                'Discord AutoMod with an incomplete keyword list.',
+                ephemeral=True)
+            return
         guild = interaction.guild
         trigger = automod_trigger()
         actions = automod_actions()

@@ -2,6 +2,8 @@
 # License, v. 2.0. If a copy of the MPL was not distributed with this
 # file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
+import pytest
+
 from ai.guardrails import find_dogwhistles
 
 
@@ -247,56 +249,76 @@ def test_homoglyph_detection_respects_multilingual_chat():
     assert find_evasion_markers('καλημέρα σε όλους') == []
 
 
-def test_operator_blocklist_fails_closed_on_fifo_symlink_oversize_and_bad_utf8(monkeypatch, tmp_path):
+def test_operator_blocklist_raises_on_fifo_symlink_oversize_and_bad_utf8(monkeypatch, tmp_path):
     import os
-    from ai.guardrails import _MAX_OPERATOR_LIST_BYTES, find_blocked_terms
+    from ai.guardrails import Guardrails, OperatorListError, _MAX_OPERATOR_LIST_BYTES, find_blocked_terms
 
     monkeypatch.setenv('DATA_DIR', str(tmp_path))
     assert find_blocked_terms('harmless text') == []
 
     bl = tmp_path / 'blocklist.txt'
     os.mkfifo(bl)
-    assert find_blocked_terms('harmless text') == ['operator-blocklist-unreadable']
+    with pytest.raises(OperatorListError):
+        find_blocked_terms('harmless text')
+    ok, cleaned, issues = Guardrails().check_output('harmless reply')
+    assert ok is False and cleaned == '' and 'operator-blocklist-error' in issues
 
     bl.unlink()
     real = tmp_path / 'real.txt'
     real.write_text('customterm\n', encoding='utf-8')
     os.symlink(real, bl)
-    assert find_blocked_terms('customterm') == ['operator-blocklist-unreadable']
+    with pytest.raises(OperatorListError):
+        find_blocked_terms('customterm')
 
     bl.unlink()
     bl.write_bytes(b'x' * (_MAX_OPERATOR_LIST_BYTES + 1))
-    assert find_blocked_terms('harmless text') == ['operator-blocklist-unreadable']
+    with pytest.raises(OperatorListError):
+        find_blocked_terms('harmless text')
 
     bl.write_bytes(b'\xff\xfe')
-    assert find_blocked_terms('harmless text') == ['operator-blocklist-unreadable']
+    with pytest.raises(OperatorListError):
+        find_blocked_terms('harmless text')
 
 
-def test_operator_blocklist_repeated_chars_has_no_regex_backtracking(monkeypatch, tmp_path):
+def test_operator_blocklist_repeated_chars_and_multiword_separators(monkeypatch, tmp_path):
     import time
     from ai.guardrails import find_blocked_terms
 
     monkeypatch.setenv('DATA_DIR', str(tmp_path))
-    (tmp_path / 'blocklist.txt').write_text('a' * 16 + '\n', encoding='utf-8')
+    (tmp_path / 'blocklist.txt').write_text(
+        'a' * 16 + '\n'
+        + 'z' * 16 + ' ' + 'z' * 16 + '\n'
+        + 'bad phrase\n'
+        + 'bad-phrase\n',
+        encoding='utf-8',
+    )
     started = time.monotonic()
     assert find_blocked_terms('a' * 28 + 'b') == []
+    assert find_blocked_terms('z' * 28 + ' ' + 'z' * 28 + 'c') == []
     elapsed = time.monotonic() - started
     assert elapsed < 0.25, f'regex matching took too long: {elapsed:.3f}s'
-    assert find_blocked_terms('a' * 16) == ['a' * 16]
+    assert 'a' * 16 in find_blocked_terms('a' * 16)
+    # Multi-word phrases preserve separator tolerance and leet folding
+    assert 'bad phrase' in find_blocked_terms('bad p-h-r-a-s-e')
+    assert 'bad phrase' in find_blocked_terms('b4d p-h-r-4-s-3')
+    # Punctuated phrases keep letter runs separator-tolerant without unsafe leet folding
+    assert 'bad-phrase' in find_blocked_terms('bad-p-h-r-a-s-e')
+    assert 'bad-phrase' not in find_blocked_terms('b4d-phr4s3')
 
 
-def test_operator_blocklist_fails_closed_when_term_cap_exceeded(monkeypatch, tmp_path):
-    from ai.guardrails import _MAX_OPERATOR_LIST_TERMS, find_blocked_terms
+def test_operator_blocklist_raises_when_term_cap_exceeded(monkeypatch, tmp_path):
+    from ai.guardrails import OperatorListError, _MAX_OPERATOR_LIST_TERMS, find_blocked_terms
 
     monkeypatch.setenv('DATA_DIR', str(tmp_path))
     lines = '\n'.join(f'term{i}' for i in range(_MAX_OPERATOR_LIST_TERMS + 1)) + '\n'
     (tmp_path / 'blocklist.txt').write_text(lines, encoding='utf-8')
-    assert find_blocked_terms('harmless text') == ['operator-blocklist-unreadable']
+    with pytest.raises(OperatorListError):
+        find_blocked_terms('harmless text')
 
 
-def test_operator_dogwhistles_fails_closed_on_error_and_overflow(monkeypatch, tmp_path):
+def test_operator_dogwhistles_raises_on_error_and_overflow(monkeypatch, tmp_path):
     import os
-    from ai.guardrails import _MAX_OPERATOR_LIST_TERMS, find_dogwhistles
+    from ai.guardrails import OperatorListError, _MAX_OPERATOR_LIST_TERMS, find_dogwhistles
 
     monkeypatch.setenv('DATA_DIR', str(tmp_path))
     assert find_dogwhistles('harmless text') == []
@@ -304,8 +326,11 @@ def test_operator_dogwhistles_fails_closed_on_error_and_overflow(monkeypatch, tm
     dw = tmp_path / 'dogwhistles.txt'
     lines = '\n'.join(f'code{i}' for i in range(_MAX_OPERATOR_LIST_TERMS + 1)) + '\n'
     dw.write_text(lines, encoding='utf-8')
-    assert 'operator-dogwhistles-unreadable' in find_dogwhistles('harmless text')
+    with pytest.raises(OperatorListError):
+        find_dogwhistles('harmless text')
+    assert find_dogwhistles('harmless text', include_operator=False) == []
 
     dw.unlink()
     os.mkfifo(dw)
-    assert 'operator-dogwhistles-unreadable' in find_dogwhistles('harmless text')
+    with pytest.raises(OperatorListError):
+        find_dogwhistles('harmless text')

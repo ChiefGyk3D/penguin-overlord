@@ -66,6 +66,95 @@ async def test_nix_mention_gets_a_nix_joke(banter):
     assert joke in banter.NIX_JOKES
 
 
+async def test_omarchy_mention_gets_an_omarchy_joke(banter):
+    msg = make_message("just installed omarchy on my thinkpad", user_id=12)
+    await banter.on_message(msg)
+    assert len(msg.sent) == 1
+    joke = msg.sent[0].replace("<@12> ", "")
+    assert joke in banter.OMARCHY_JOKES or joke in banter.OMARCHY_HOUSE_JOKES or joke in banter.OMARCHY_RARE_FALLBACKS
+
+
+async def test_omarchy_wins_over_arch_and_nix(banter):
+    for i, text in enumerate(
+        (
+            "I switched to Omarchy on Arch",
+            "Omarchy Arch Linux is my daily driver",
+            "ran pacman -Syu on omarchy today",
+            "migrating from NixOS to Omarchy",
+        )
+    ):
+        msg = make_message(text, user_id=14 + i)
+        await banter.on_message(msg)
+        assert len(msg.sent) == 1, text
+        joke = msg.sent[0].replace(f"<@{14 + i}> ", "")
+        assert (
+            joke in banter.OMARCHY_JOKES or joke in banter.OMARCHY_HOUSE_JOKES or joke in banter.OMARCHY_RARE_FALLBACKS
+        ), text
+
+
+async def test_omarchy_rare_fallback_fires_verbatim_even_with_llm_on(monkeypatch, tmp_path):
+    import cogs.arch_banter as module
+
+    monkeypatch.setenv("DATA_DIR", str(tmp_path))
+    cog = ArchBanter(bot=bot_with_config(ARCH_BANTER_LLM="true"))
+    cog.cooldown_seconds = 0
+    called = False
+
+    async def fail_if_called(_distro="arch"):
+        nonlocal called
+        called = True
+        raise AssertionError("LLM roaster should not be called on rare fallback spawn")
+
+    monkeypatch.setattr(cog, "_get_roaster", fail_if_called)
+    monkeypatch.setattr(module.random, "random", lambda: 0.0)
+    msg = make_message("omarchy btw", user_id=50)
+    await cog.on_message(msg)
+    assert not called
+    joke = msg.sent[0].replace("<@50> ", "")
+    assert joke in cog.OMARCHY_RARE_FALLBACKS
+    assert "defeated the entire purpose of your journey." in joke
+
+
+async def test_omarchy_house_joke_surfaces_on_its_rotation(banter, monkeypatch):
+    import cogs.arch_banter as module
+
+    rolls = iter([0.99, 0.0])  # skip rare_fallbacks (5%), hit house_jokes (12%)
+    monkeypatch.setattr(module.random, "random", lambda: next(rolls))
+    msg = make_message("omarchy btw", user_id=51)
+    await banter.on_message(msg)
+    joke = msg.sent[0].replace("<@51> ", "")
+    assert joke in banter.OMARCHY_HOUSE_JOKES
+
+
+async def test_omarchy_roaster_persona_exists():
+    from ai.features.arch_roaster import (
+        ArchRoaster,
+        OMARCHY_ROAST_SYSTEM_PROMPT,
+    )
+    from ai.features.roast_loader import load_roast_data
+
+    assert "{angles}" in OMARCHY_ROAST_SYSTEM_PROMPT
+    assert any("Hyprland" in a for a in load_roast_data("omarchy").angles)
+    assert "no-shower" not in OMARCHY_ROAST_SYSTEM_PROMPT
+
+    class FakeManager:
+        def __init__(self):
+            self.calls = []
+
+        async def generate(self, **kw):
+            self.calls.append(kw)
+            return "curled someone else's Hyprland rice straight into pacman 🍚"
+
+    manager = FakeManager()
+    roaster = ArchRoaster(manager, distro="omarchy")
+    result = await roaster.roast("i switched to omarchy", "someone")
+    assert result
+    assert "Omarchy" in manager.calls[0]["prompt"]
+    system = manager.calls[0]["system_prompt"]
+    assert "Omarchy" in system and "{angles}" not in system
+    assert any(a in system for a in load_roast_data("omarchy").angles)
+
+
 async def test_nixos_and_home_manager_trigger(banter):
     for i, text in enumerate(
         (
@@ -156,14 +245,24 @@ def test_joke_banks_come_from_the_shipped_data(banter):
 
     assert list(banter.ARCH_JOKES) == list(load_roast_data("arch").fallback_jokes)
     assert list(banter.NIX_JOKES) == list(load_roast_data("nix").fallback_jokes)
+    assert list(banter.OMARCHY_JOKES) == list(load_roast_data("omarchy").fallback_jokes)
+    assert list(banter.OMARCHY_RARE_FALLBACKS) == list(load_roast_data("omarchy").rare_fallbacks)
     assert len(banter.HOUSE_JOKES) == 3
-    assert (len(banter.ARCH_JOKES), len(banter.NIX_JOKES)) == (150, 60)
+    assert len(banter.OMARCHY_HOUSE_JOKES) == 5
+    assert len(banter.OMARCHY_RARE_FALLBACKS) == 1
+    assert (len(banter.ARCH_JOKES), len(banter.NIX_JOKES), len(banter.OMARCHY_JOKES)) == (150, 60, 60)
     assert banter.HOUSE_JOKE_CHANCE == 0.12
+    assert banter.OMARCHY_HOUSE_JOKE_CHANCE == 0.12
+    assert banter.RARE_FALLBACK_CHANCE == 0.05
 
 
 def test_class_attributes_still_work_without_an_instance():
     assert len(ArchBanter.ARCH_JOKES) == 150 and len(ArchBanter.HOUSE_JOKES) == 3
+    assert len(ArchBanter.OMARCHY_JOKES) == 60 and len(ArchBanter.OMARCHY_HOUSE_JOKES) == 5
+    assert len(ArchBanter.OMARCHY_RARE_FALLBACKS) == 1
     assert ArchBanter.HOUSE_JOKE_CHANCE == 0.12
+    assert ArchBanter.OMARCHY_HOUSE_JOKE_CHANCE == 0.12
+    assert ArchBanter.RARE_FALLBACK_CHANCE == 0.05
 
 
 def test_operator_override_dir_replaces_the_joke_bank(monkeypatch, tmp_path):
@@ -176,6 +275,22 @@ def test_operator_override_dir_replaces_the_joke_bank(monkeypatch, tmp_path):
     cog = ArchBanter(bot=bot_with_config(ARCH_BANTER_DATA_DIR=str(tmp_path / "ov")))
     assert list(cog.NIX_JOKES) == ["override nix joke"]
     assert len(cog.ARCH_JOKES) == 150  # no arch override: shipped
+    assert len(cog.OMARCHY_JOKES) == 60  # no omarchy override: shipped
+
+
+def test_operator_override_dir_replaces_omarchy_bank_and_house_jokes(monkeypatch, tmp_path):
+    import json
+    from tests.unit.test_roast_data import good
+
+    (tmp_path / "ov").mkdir()
+    (tmp_path / "ov" / "omarchy.json").write_text(
+        json.dumps(good(fallback_jokes=["override omarchy joke"], house_jokes=KeyError))
+    )
+    monkeypatch.setenv("DATA_DIR", str(tmp_path))
+    cog = ArchBanter(bot=bot_with_config(ARCH_BANTER_DATA_DIR=str(tmp_path / "ov")))
+    assert list(cog.OMARCHY_JOKES) == ["override omarchy joke"]
+    assert cog.OMARCHY_HOUSE_JOKES == []
+    assert cog.OMARCHY_HOUSE_JOKE_CHANCE == 0.0
 
 
 def test_invalid_override_keeps_the_shipped_bank(monkeypatch, tmp_path):
@@ -343,6 +458,20 @@ async def test_ai_none_falls_back_to_the_static_bank(monkeypatch, tmp_path):
         "lets nix that idea entirely",
         "unix philosophy is underrated",
         "the phoenix rises again",
+        # Omarchy URLs, bare domains, Discord markup, and substring false positives
+        "https://omarchy.org",
+        "https://omarchy.org/docs",
+        "check <https://omarchy.org/install>",
+        "read [the guide](https://omarchy.org/manual)",
+        "omarchy.org",
+        "www.omarchy.org/docs",
+        "learn.omarchy.org/guide",
+        "https://github.com/basecamp/omarchy",
+        "github.com/basecamp/omarchy",
+        "<:omarchy:123456789012345678>",
+        "</omarchy:123456789012345678>",
+        "foomarchy",
+        "omarchyism",
         # Empty / whitespace
         "",
         "   ",
@@ -477,6 +606,27 @@ def test_detect_distro_arch_wins_tie():
     assert detect_distro("migrating from arch linux to nixos") == "arch"
 
 
+@pytest.mark.parametrize(
+    "text",
+    [
+        "I run Omarchy",
+        "installed omarchy",
+        "omarchy btw",
+        "OMARCHY",
+        "I switched to Omarchy on Arch",
+        "Omarchy Arch Linux",
+        "pacman -Syu on Omarchy",
+        "yay -S btop on omarchy",
+        "migrating from nixos to omarchy",
+        "ran omarchy-update and Hyprland restarted",
+        "<@123456789> i use omarchy https://omarchy.org",
+        "tried `omarchy` on my thinkpad",
+    ],
+)
+def test_detect_distro_real_omarchy_triggers(text):
+    assert detect_distro(text) == "omarchy", f"Expected 'omarchy' for: {text!r}"
+
+
 async def test_on_message_ignores_false_positives(banter):
     for i, text in enumerate(
         (
@@ -561,3 +711,39 @@ async def test_override_fallback_blocks_deny_list_terms(monkeypatch, tmp_path):
     msg = make_message("finally installed NixOS", user_id=70)
     await cog.on_message(msg)
     assert msg.sent == []
+
+
+async def test_omarchy_override_blocks_deny_list_terms(monkeypatch, tmp_path):
+    import json
+    from tests.unit.test_roast_data import good
+
+    (tmp_path / "ov").mkdir()
+    (tmp_path / "ov" / "omarchy.json").write_text(
+        json.dumps(
+            good(
+                fallback_jokes=["1488 📦"],
+                house_jokes={"chance": 1.0, "jokes": ["1488 🏠"]},
+                rare_fallbacks=["1488 🏆"],
+            )
+        )
+    )
+    monkeypatch.setenv("DATA_DIR", str(tmp_path))
+    cog = ArchBanter(bot=bot_with_config(ARCH_BANTER_DATA_DIR=str(tmp_path / "ov")))
+    cog.cooldown_seconds = 0
+    msg = make_message("just installed omarchy", user_id=71)
+    await cog.on_message(msg)
+    assert msg.sent == []
+
+
+async def test_omarchy_still_roasts_moderators(monkeypatch, tmp_path):
+    monkeypatch.setenv("DATA_DIR", str(tmp_path))
+    monkeypatch.setenv("ARCH_BANTER_LLM", "false")
+    cog = ArchBanter(bot=bot_with_config(MOD_IGNORE_MODERATORS="true", ARCH_BANTER_LLM="false"))
+    cog.cooldown_seconds = 0
+
+    msg = make_message("I switched to Omarchy on Arch", user_id=222)
+    msg.author.guild_permissions = types.SimpleNamespace(moderate_members=True, administrator=True)
+    await cog.on_message(msg)
+    assert len(msg.sent) == 1
+    joke = msg.sent[0].replace("<@222> ", "")
+    assert joke in cog.OMARCHY_JOKES or joke in cog.OMARCHY_HOUSE_JOKES or joke in cog.OMARCHY_RARE_FALLBACKS

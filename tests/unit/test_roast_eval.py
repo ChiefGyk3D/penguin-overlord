@@ -133,8 +133,9 @@ async def test_make_generator_drives_the_real_roaster_with_a_fake_manager(ev):
             return f'distinct reply {self.n} token{self.n} 🔥'
 
     gen = ev.make_generator(Manager(), settings=RoastSettings(), rng=random.Random(3), data_dir=None)
-    records = await ev.run_eval(gen, distros=['arch', 'nix'], n=4, messages=['i use arch btw'])
-    assert len(records) == 8
+    records = await ev.run_eval(gen, distros=['arch', 'nix', 'omarchy'], n=4, messages=['i use arch btw'])
+    assert len(records) == 12
     assert all(r.text and r.angles for r in records)
     metrics = ev.compute_metrics(records)
     assert metrics['arch']['generated'] == 4 and metrics['nix']['generated'] == 4
+    assert metrics['omarchy']['generated'] == 4

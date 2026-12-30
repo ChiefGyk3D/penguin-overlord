@@ -2,7 +2,7 @@
 # License, v. 2.0. If a copy of the MPL was not distributed with this
 # file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
-"""Measure how repetitive the Arch and NixOS roasts are.
+"""Measure how repetitive the Arch, NixOS, and Omarchy roasts are.
 
 Generates N roasts per distro through the bot's REAL ArchRoaster and AI
 manager (rotation, ring buffer, duplicate guard and all), then reports per
@@ -42,15 +42,19 @@ sys.path.insert(0, str(REPO_ROOT / 'penguin-overlord'))
 
 from ai.features import roast_text
 from ai.features.arch_roaster import ArchRoaster, RoastSettings
-from ai.features.roast_loader import load_roast_data
+from ai.features.roast_loader import DISTROS, load_roast_data
 
-DISTROS = ('arch', 'nix')
 TOP_NGRAMS = 10
 
 # Neutral trigger messages (inputs, not jokes). Override with --messages.
 DEFAULT_MESSAGES = {
     'arch': ['i use arch btw', 'just installed arch and the wifi works', 'pacman -Syu again today'],
     'nix': ['rewrote my flake.nix again', 'finally installed NixOS on the laptop', 'home-manager switch worked'],
+    'omarchy': [
+        'just installed omarchy on my thinkpad',
+        'i switched to omarchy btw',
+        'running omarchy on arch for the hyprland setup',
+    ],
 }
 
 

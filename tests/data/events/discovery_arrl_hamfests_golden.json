@@ -1,0 +1,39 @@
+{
+  "source_key": "arrl_hamfests",
+  "today": "2027-01-15",
+  "content_type": "text/html; charset=utf-8",
+  "html": "<!doctype html><html><body><table><tr><th>Hamfest</th><th>Date</th><th>Location</th></tr><tr><td><a href=\"/hamfests/dayton-hamvention-2027\">Dayton Hamvention 2027</a></td><td>05/21/2027 - 05/23/2027</td><td>Xenia, OH</td></tr><tr><td><a href=\"https://www.huntsvillehamfest.org\">Huntsville Hamfest 2027</a></td><td>August 21-22, 2027</td><td>Huntsville, AL</td></tr><tr><td><a href=\"https://www.ham-ex.ca\">HAM-EX 2027</a></td><td>04/10/2027</td><td>Brampton, ON, CA</td></tr><tr><td><a href=\"https://broken.example.org\">Missing Date Hamfest</a></td><td>TBD</td><td>Orlando, FL</td></tr></table></body></html>",
+  "expected": [
+    {
+      "title": "Dayton Hamvention 2027",
+      "start_date": "2027-05-21",
+      "end_date": "2027-05-23",
+      "city": "Xenia",
+      "region_code": "US-OH",
+      "country_code": "US",
+      "url": "https://www.arrl.org/hamfests/dayton-hamvention-2027",
+      "topic": "ham"
+    },
+    {
+      "title": "Huntsville Hamfest 2027",
+      "start_date": "2027-08-21",
+      "end_date": "2027-08-22",
+      "city": "Huntsville",
+      "region_code": "US-AL",
+      "country_code": "US",
+      "url": "https://www.huntsvillehamfest.org",
+      "topic": "ham"
+    },
+    {
+      "title": "HAM-EX 2027",
+      "start_date": "2027-04-10",
+      "end_date": "2027-04-10",
+      "city": "Brampton",
+      "region_code": "CA-ON",
+      "country_code": "CA",
+      "url": "https://www.ham-ex.ca",
+      "topic": "ham"
+    }
+  ],
+  "expected_invalid": 1
+}

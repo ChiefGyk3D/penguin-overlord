@@ -114,7 +114,34 @@ def _join_bounded(lines: list[str], *, empty: str, overflow_suffix: str = '') ->
     return '\n'.join(kept)
 
 
-def review_card(event: dict, regions, *, provenance_line: str, decided: str | None = None) -> discord.Embed:
+_AI_RELEVANCE_LABELS = {
+    'relevant': 'Relevant',
+    'unclear': 'Unclear',
+    'off_topic': 'Off-topic',
+    'unavailable': 'AI unavailable',
+}
+
+
+def _format_near_dup_dates(start_str: str, end_str: str) -> str:
+    try:
+        return format_dates({
+            'start_date': start_str,
+            'end_date': end_str or start_str,
+            'date_status': 'confirmed',
+        })
+    except ValueError:
+        return start_str
+
+
+def review_card(
+    event: dict,
+    regions,
+    *,
+    provenance_line: str,
+    decided: str | None = None,
+    ai_relevance: str | None = None,
+    near_duplicates: Optional[list] = None,
+) -> discord.Embed:
     embed = discord.Embed(title=f"Event #{event['id']}: {event['title']}",
                           description=provenance_line,
                           colour=COLOUR.get(event['status'], 0x95A5A6))
@@ -128,6 +155,22 @@ def review_card(event: dict, regions, *, provenance_line: str, decided: str | No
     embed.add_field(name='Link', value=link_value[:1024], inline=False)
     if event.get('notes'):
         embed.add_field(name='Notes', value=event['notes'][:1024], inline=False)
+    effective_ai = ai_relevance if ai_relevance is not None else event.get('ai_relevance')
+    if effective_ai:
+        label = _AI_RELEVANCE_LABELS.get(str(effective_ai), clean_single_line(str(effective_ai)))
+        embed.add_field(name='AI triage', value=label[:1024], inline=True)
+    if near_duplicates:
+        dup_lines = []
+        for match in near_duplicates[:3]:
+            eid = match.event_id if hasattr(match, 'event_id') else match['event_id']
+            m_title = clean_single_line(match.title if hasattr(match, 'title') else match['title'])
+            m_start = match.start_date if hasattr(match, 'start_date') else match['start_date']
+            m_end = match.end_date if hasattr(match, 'end_date') else match.get('end_date', m_start)
+            m_dates = _format_near_dup_dates(m_start, m_end)
+            verdict = match.ai_verdict if hasattr(match, 'ai_verdict') else match.get('ai_verdict')
+            suffix = f' [AI: {verdict}]' if verdict else ''
+            dup_lines.append(f'Possible duplicate of #{eid} ({m_title}, {m_dates}){suffix}')
+        embed.add_field(name='Possible duplicate', value='\n'.join(dup_lines)[:1024], inline=False)
     # Plain names, not mentions: the review channel must never ping.
     embed.add_field(name='Reminder tags', value=', '.join(role_names_for(event, regions)) or 'none',
                     inline=False)

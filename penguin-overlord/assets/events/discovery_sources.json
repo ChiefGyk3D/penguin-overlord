@@ -1,0 +1,45 @@
+{
+  "_comment": "Con Recon Monday discovery aggregator sources. Every fetch goes through ai/extract.py SSRF-safe bounded fetch_page(). Deterministic HTML/JSON-LD parsers run when extract is 'parser'; remote AI extraction runs only when extract is 'llm'.",
+  "sources": [
+    {
+      "key": "infosecmap",
+      "name": "InfoSec Map",
+      "url": "https://infosecmap.com/",
+      "topic": "cyber",
+      "countries": ["US", "CA"],
+      "parser": "infosecmap",
+      "extract": "parser",
+      "enabled": true
+    },
+    {
+      "key": "bsides",
+      "name": "Security BSides",
+      "url": "https://bsides.org/",
+      "topic": "cyber",
+      "countries": ["US", "CA"],
+      "parser": "bsides",
+      "extract": "parser",
+      "enabled": true
+    },
+    {
+      "key": "arrl_hamfests",
+      "name": "ARRL Hamfests and Conventions",
+      "url": "https://www.arrl.org/hamfests",
+      "topic": "ham",
+      "countries": ["US", "CA"],
+      "parser": "arrl_hamfests",
+      "extract": "parser",
+      "enabled": true
+    },
+    {
+      "key": "foss_events",
+      "name": "FOSS Events",
+      "url": "https://foss.events/",
+      "topic": "foss",
+      "countries": ["US", "CA", "BE", "DE", "GB", "NL", "CH"],
+      "parser": "foss_events",
+      "extract": "parser",
+      "enabled": true
+    }
+  ]
+}

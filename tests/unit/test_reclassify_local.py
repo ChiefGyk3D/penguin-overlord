@@ -467,7 +467,7 @@ def test_symlink_input_refused_for_json_and_db(rc, tmp_path):
         rc.load_rows_from_db(link)
 
 
-def test_wal_sqlite_read_only_via_proc_self_fd(rc, tmp_path):
+def test_wal_sqlite_read_only_snapshot_and_non_sqlite_rejected(rc, tmp_path):
     db_path = tmp_path / "wal_mod.db"
     conn = sqlite3.connect(db_path)
     conn.execute("PRAGMA journal_mode=WAL")
@@ -495,6 +495,12 @@ def test_wal_sqlite_read_only_via_proc_self_fd(rc, tmp_path):
 
     rows = rc.load_rows_from_db(db_path)
     assert [r["id"] for r in rows] == [101, 102, 103]
+
+    # Non-SQLite file rejected before creating snapshot
+    not_db = tmp_path / "not_a_db.bin"
+    not_db.write_bytes(b"definitely not sqlite")
+    with pytest.raises(rc.InputValidationError, match="not a valid SQLite 3"):
+        rc.load_rows_from_db(not_db)
 
 
 def test_non_finite_confidence_and_duplicate_ids_refused(rc, tmp_path):
@@ -528,12 +534,14 @@ def test_non_finite_confidence_and_duplicate_ids_refused(rc, tmp_path):
         rc.load_rows_from_json(bad)
 
 
-def test_atomic_write_pair_leaves_first_target_unchanged_if_second_is_symlink_or_dir(rc, tmp_path):
-    res_path = tmp_path / "results.json"
+def test_atomic_write_pair_leaves_first_target_unchanged_if_second_is_symlink_or_dir(rc, tmp_path, monkeypatch):
+    out_dir = tmp_path / "priv_out"
+    out_dir.mkdir(mode=0o700)
+    res_path = out_dir / "results.json"
     res_path.write_text('{"old": true}\n', encoding="utf-8")
     real_other = tmp_path / "other.json"
     real_other.write_text("{}\n", encoding="utf-8")
-    dis_link = tmp_path / "disagreements.json"
+    dis_link = out_dir / "disagreements.json"
     dis_link.symlink_to(real_other)
 
     with pytest.raises(OSError, match="non-regular"):
@@ -541,16 +549,43 @@ def test_atomic_write_pair_leaves_first_target_unchanged_if_second_is_symlink_or
 
     # Existing results.json was NOT overwritten when disagreements.json was a symlink (Daybreak F7)
     assert json.loads(res_path.read_text(encoding="utf-8")) == {"old": True}
-    assert [p.name for p in tmp_path.glob(".*.tmp")] == []
+    assert [p.name for p in out_dir.glob(".*.tmp")] == []
 
     # Existing results.json is ALSO not overwritten when disagreements.json is an existing directory (Daybreak R2-3)
     dis_link.unlink()
-    dis_dir = tmp_path / "disagreements.json"
+    dis_dir = out_dir / "disagreements.json"
     dis_dir.mkdir()
     with pytest.raises(OSError, match="non-regular"):
         rc.atomic_write_json_pair(res_path, {"new": True}, dis_dir, {"new": True})
     assert json.loads(res_path.read_text(encoding="utf-8")) == {"old": True}
-    assert [p.name for p in tmp_path.glob(".*.tmp")] == []
+    assert [p.name for p in out_dir.glob(".*.tmp")] == []
+
+    # Simulate mid-commit race: disagreements.json replaced by a directory AFTER first os.replace (Daybreak R3-2)
+    dis_dir.rmdir()
+    real_replace = os.replace
+    calls = {"n": 0}
+
+    def racing_replace(src, dst):
+        calls["n"] += 1
+        if calls["n"] == 2 and Path(dst) == dis_dir:
+            dis_dir.mkdir()
+            raise IsADirectoryError("simulated race")
+        return real_replace(src, dst)
+
+    monkeypatch.setattr(os, "replace", racing_replace)
+    with pytest.raises(IsADirectoryError):
+        rc.atomic_write_json_pair(res_path, {"new": True}, dis_dir, {"new": True})
+    # Rollback restored results.json to {"old": true} and cleaned up temp/backup files
+    assert json.loads(res_path.read_text(encoding="utf-8")) == {"old": True}
+    assert [p.name for p in out_dir.glob(".*.tmp")] == []
+    assert [p.name for p in out_dir.glob(".*.bak")] == []
+
+    # Group/world-writable output directory is refused
+    wide_dir = tmp_path / "wide_out"
+    wide_dir.mkdir()
+    os.chmod(wide_dir, 0o777)
+    with pytest.raises(OSError, match="group/world-writable"):
+        rc.atomic_write_json_pair(wide_dir / "results.json", {"a": 1}, wide_dir / "disagreements.json", {"b": 2})
 
 
 def test_atomic_write_refuses_symlink_parent_dir(rc, tmp_path):

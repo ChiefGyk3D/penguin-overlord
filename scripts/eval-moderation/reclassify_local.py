@@ -32,6 +32,7 @@ Contract and safety properties:
 import argparse
 from collections import Counter
 from dataclasses import dataclass
+import fcntl
 import json
 import math
 import os
@@ -44,6 +45,7 @@ import sqlite3
 import stat
 import subprocess  # noqa: S404  # invokes resolved local llm-local binary with argv list
 import sys
+import tempfile
 import time
 
 REPO_ROOT = Path(__file__).resolve().parent.parent.parent
@@ -282,24 +284,44 @@ def load_rows_from_json(path: Path, max_bytes: int = MAX_INPUT_BYTES) -> list[di
     return _validate_rows(parsed)
 
 
+def _sqlite_immutable_uri(path: Path) -> str:
+    """Encode a private snapshot path as a read-only immutable SQLite URI."""
+    raw = str(path)
+    encoded = raw.replace("%", "%25").replace("?", "%3F").replace("#", "%23")
+    return f"file:{encoded}?mode=ro&immutable=1"
+
+
 def load_rows_from_db(path: Path, max_bytes: int = MAX_INPUT_BYTES) -> list[dict[str, object]]:
     """Load and validate mod_infractions rows from a local read-only SQLite DB.
 
-    Keeps the O_NOFOLLOW descriptor open and opens via `/proc/self/fd/<fd>` so
-    the validated regular-file inode and the queried SQLite file are identical.
-    Fails closed if `/proc/self/fd` is unavailable (use `--json` on platforms
-    without descriptor-bound SQLite paths).
+    Reads the entire validated regular file directly from the O_NOFOLLOW file
+    descriptor and queries an immutable snapshot inside a private 0700 temp
+    directory. SQLite never opens the user-supplied path, eliminating any
+    xFullPathname / path-swap TOCTOU window.
     """
     fd = _open_regular_readonly(path, max_bytes)
+    with os.fdopen(fd, "rb") as fh:
+        data = fh.read(max_bytes + 1)
+    if len(data) > max_bytes:
+        raise InputValidationError(f"input exceeds max size ({max_bytes} bytes): {path}")
+    if not data.startswith(b"SQLite format 3\x00"):
+        raise InputValidationError(f"input is not a valid SQLite 3 database: {path}")
+
+    priv_dir = Path(tempfile.mkdtemp(prefix="reclassify-db-"))
+    snap_path = priv_dir / "snapshot.db"
     conn = None
     try:
-        proc_fd = Path(f"/proc/self/fd/{fd}")
-        if not proc_fd.exists():
-            raise InputValidationError(
-                "descriptor-bound read-only SQLite open requires /proc/self/fd; export to JSON and use --json"
-            )
-        uri = f"file:/proc/self/fd/{fd}?mode=ro"
-        conn = sqlite3.connect(uri, uri=True, timeout=5.0)
+        os.chmod(priv_dir, 0o700)
+        sfd = os.open(
+            snap_path,
+            os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | getattr(os, "O_CLOEXEC", 0),
+            0o600,
+        )
+        with os.fdopen(sfd, "wb") as sfh:
+            sfh.write(data)
+            sfh.flush()
+            os.fchmod(sfh.fileno(), 0o600)
+        conn = sqlite3.connect(_sqlite_immutable_uri(snap_path), uri=True, timeout=5.0)
         conn.execute("PRAGMA query_only = ON")
         conn.row_factory = sqlite3.Row
         cur = conn.execute("SELECT * FROM mod_infractions ORDER BY id")
@@ -309,7 +331,14 @@ def load_rows_from_db(path: Path, max_bytes: int = MAX_INPUT_BYTES) -> list[dict
     finally:
         if conn is not None:
             conn.close()
-        os.close(fd)
+        try:
+            snap_path.unlink()
+        except OSError:
+            pass
+        try:
+            priv_dir.rmdir()
+        except OSError:
+            pass
     return _validate_rows(raw_rows)
 
 
@@ -1078,29 +1107,87 @@ def atomic_write_json(path: Path, payload: dict[str, object]) -> None:
         raise
 
 
+def _open_private_out_dir(out_dir: Path) -> int:
+    """Ensure out_dir is an owner-only non-symlink directory and return its locked fd."""
+    if out_dir.is_symlink():
+        raise OSError(f"refusing to write inside symlinked directory: {out_dir}")
+    out_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
+    flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | getattr(os, "O_CLOEXEC", 0)
+    dir_fd = os.open(out_dir, flags)
+    try:
+        st = os.fstat(dir_fd)
+        if st.st_uid != os.geteuid():
+            raise OSError(f"refusing to write to output directory owned by another uid: {out_dir}")
+        if st.st_mode & 0o022:
+            raise OSError(f"refusing to write to group/world-writable output directory: {out_dir}")
+        fcntl.flock(dir_fd, fcntl.LOCK_EX)
+    except Exception:
+        os.close(dir_fd)
+        raise
+    return dir_fd
+
+
 def atomic_write_json_pair(
     path_a: Path,
     payload_a: dict[str, object],
     path_b: Path,
     payload_b: dict[str, object],
 ) -> None:
-    """Stage and validate both 0600 temp files before replacing either destination."""
+    """Stage both 0600 temp files under a directory lock and roll back path_a if path_b fails."""
+    if path_a.parent != path_b.parent:
+        raise ValueError("paired output files must share the same directory")
+
+    dir_fd = _open_private_out_dir(path_a.parent)
     tmp_a: Path | None = None
     tmp_b: Path | None = None
+    bak_a: Path | None = None
+    replaced_a = False
     try:
         tmp_a = _stage_temp_json(path_a, payload_a)
         tmp_b = _stage_temp_json(path_b, payload_b)
+
+        try:
+            st_a = os.lstat(path_a)
+        except FileNotFoundError:
+            st_a = None
+        if st_a is not None and stat.S_ISREG(st_a.st_mode):
+            bak_a = path_a.parent / f".{path_a.name}.{secrets.token_hex(8)}.bak"
+            os.link(path_a, bak_a)
+
         os.replace(tmp_a, path_a)
         tmp_a = None
-        os.replace(tmp_b, path_b)
-        tmp_b = None
+        replaced_a = True
+
+        try:
+            os.replace(tmp_b, path_b)
+            tmp_b = None
+        except OSError:
+            if replaced_a:
+                if bak_a is not None:
+                    os.replace(bak_a, path_a)
+                    bak_a = None
+                else:
+                    try:
+                        os.unlink(path_a)
+                    except OSError:
+                        pass
+            raise
+
+        if bak_a is not None:
+            os.unlink(bak_a)
+            bak_a = None
+        try:
+            os.fsync(dir_fd)
+        except OSError:
+            pass
     finally:
-        for leftover in (tmp_a, tmp_b):
+        for leftover in (tmp_a, tmp_b, bak_a):
             if leftover is not None:
                 try:
                     os.unlink(leftover)
                 except OSError:
                     pass
+        os.close(dir_fd)
 
 
 def format_local_llm_line(summary: dict[str, object], source_label: str, dry_run: bool) -> str:

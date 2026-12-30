@@ -41,6 +41,9 @@ async def cog(tmp_data_dir, monkeypatch):
     c.cfg = c.cfg.__class__(**{**c.cfg.__dict__, 'channel_id': 5000, 'review_channel_id': 6000})
     await c.attach()
     c.today = lambda: __import__('datetime').date(2026, 9, 3)      # frozen clock
+    # Keep hermetic cog tests offline unless a test explicitly injects sources/seeds.
+    c._discovery_sources = lambda: ()
+    c._known_events = lambda: ()
     yield c
     await c.store.db.close()
     database.reset_database()
@@ -1607,7 +1610,7 @@ async def test_discover_command_reports_a_crash_instead_of_raising(cog, monkeypa
     monkeypatch.setattr(cog, 'run_discovery', crash)
     mod = interaction(mod=True)
     await cog.events_discover.callback(cog, mod)
-    assert mod.response.sent[-1].content == 'Hacker Tracker discovery failed; check the bot log.'
+    assert mod.response.sent[-1].content == 'Discovery failed; check the bot log.'
 
 
 async def test_approve_refuses_a_row_with_the_location_placeholder(cog):
@@ -2201,3 +2204,424 @@ async def test_proposal_button_rejects_dm_interactions_and_incomplete_title_only
     assert summary == {'checked': 1, 'matched': 0, 'proposed': 0, 'errors': 0, 'skipped': 1}
     assert (await cog.store.get(eid))['last_verified_at'] is None
     assert (await cog.store.get_proposal(pid))['status'] == 'open'
+
+
+# -- Phase 2b (#291): curated seed verify, aggregators, merge button, triage --
+
+async def test_run_verify_discovers_newly_announced_known_events_seed(cog, monkeypatch):
+    from utils.events_logic import KnownEvent
+    guild, channels = wire(cog)
+    seeds = (
+        KnownEvent(
+            title='Hackers Teaching Hackers',
+            url='https://hthackers.com',
+            topic='cyber',
+            city='Columbus',
+            region='US-OH',
+            country='US',
+            usual_month=9,
+        ),
+        KnownEvent(
+            title='Queen City Con',
+            url='https://queencitycon.org/',
+            topic='cyber',
+            city='Cincinnati',
+            region='US-OH',
+            country='US',
+            usual_month=4,  # out of 1-4 month window on 2027-06-01
+        ),
+    )
+
+    async def fake_extract(url, **kwargs):
+        assert url == 'https://hthackers.com'
+        return ai_extract.ExtractionResult(
+            data={
+                'title': 'Hackers Teaching Hackers 2027',
+                'start_date': '2027-09-18',
+                'end_date': '2027-09-19',
+                'city': 'Columbus',
+                'region_code': 'US-OH',
+                'country_code': 'US',
+                'cfp_url': 'https://hthackers.com/cfp',
+                'cfp_close_date': '2027-07-15',
+            },
+            source='jsonld',
+            used_remote_ai=False,
+            final_url=url,
+        )
+
+    monkeypatch.setattr(ai_extract, 'extract_event_from_url', fake_extract)
+    summary = await cog.run_verify(
+        today=dt.date(2027, 6, 1),
+        ai_manager=types.SimpleNamespace(),
+        known_events=seeds,
+    )
+    assert summary['seed_checked'] == 1
+    assert summary['seed_queued'] == 1
+    pending = await cog.store.list_pending(GUILD)
+    assert len(pending) == 1
+    row = pending[0]
+    assert row['title'] == 'Hackers Teaching Hackers 2027'
+    assert row['city'] == 'Columbus' and row['region_code'] == 'US-OH'
+    assert row['cfp_url'] == 'https://hthackers.com/cfp'
+    assert row['source_note'] == 'seed:Hackers Teaching Hackers'
+    assert len(channels[6000].sent) == 1
+
+    # Running verify again skips it because 2027 is already tracked as confirmed pending.
+    summary2 = await cog.run_verify(
+        today=dt.date(2027, 6, 1),
+        ai_manager=types.SimpleNamespace(),
+        known_events=seeds,
+    )
+    assert summary2['seed_checked'] == 0 and summary2['seed_queued'] == 0
+
+
+async def test_run_discovery_aggregators_cap_dedupe_offtopic_and_metrics(cog, monkeypatch):
+    from utils import events_discovery as ed
+    from utils.config import load_ai_config
+    wire(cog)
+    cog.cfg = cog.cfg.__class__(**{**cog.cfg.__dict__, 'discovery_max_queue': 2})
+
+    # Pre-seed one rejected event (180-day rejected memory) so discovery skips it as dup.
+    await cog.store.insert(
+        event(title='Rejected Con 2027', fingerprint='rejected con:2027',
+              start_date='2027-08-10', end_date='2027-08-10', status='rejected'),
+        actor_id=7, action='reject',
+    )
+
+    ai_cfg = load_ai_config({'AI_ENABLED': 'true', 'AI_EVENTS_ENABLED': 'true'})
+
+    class _FakeLocalAI:
+        ai_settings = ai_cfg
+
+        async def generate(self, feature, prompt, **kwargs):
+            if 'Crypto Webinar' in prompt:
+                return 'off_topic'
+            return 'relevant'
+
+    src = ed.DiscoverySource(
+        key='infosecmap',
+        name='InfoSec Map',
+        url='https://infosecmap.com/',
+        topic='cyber',
+        countries=('US', 'CA'),
+        parser='infosecmap',
+        extract='parser',
+        enabled=True,
+    )
+
+    async def fake_fetch_source(source, **kwargs):
+        return ed.SourceFetchReport(
+            source_key=source.key,
+            fetched_bytes=2048,
+            candidates=(
+                ed.DiscoveredCandidate(
+                    title='Rejected Con 2027', start_date='2027-08-10', end_date='2027-08-10',
+                    city='Columbus', region_code='US-OH', country_code='US', scope='regional',
+                    url='https://rejected.example.org', topic='cyber',
+                    source_key=source.key, source_url=source.url,
+                ),
+                ed.DiscoveredCandidate(
+                    title='Crypto Webinar 2027', start_date='2027-08-12', end_date='2027-08-12',
+                    city='Miami', region_code='US-FL', country_code='US', scope='regional',
+                    url='https://spam.example.org', topic='cyber',
+                    source_key=source.key, source_url=source.url,
+                ),
+                ed.DiscoveredCandidate(
+                    title='Queen City Con 2027', start_date='2027-04-16', end_date='2027-04-17',
+                    city='Cincinnati', region_code='US-OH', country_code='US', scope='regional',
+                    url='https://queencitycon.org/', topic='cyber',
+                    source_key=source.key, source_url=source.url,
+                ),
+                ed.DiscoveredCandidate(
+                    title='BSides Columbus 2027', start_date='2027-10-15', end_date='2027-10-15',
+                    city='Columbus', region_code='US-OH', country_code='US', scope='regional',
+                    url='https://www.bsidescolumbus.com', topic='cyber',
+                    source_key=source.key, source_url=source.url,
+                ),
+                ed.DiscoveredCandidate(
+                    title='Third Over Cap Con 2027', start_date='2027-11-15', end_date='2027-11-15',
+                    city='Detroit', region_code='US-MI', country_code='US', scope='regional',
+                    url='https://third.example.org', topic='cyber',
+                    source_key=source.key, source_url=source.url,
+                ),
+            ),
+            invalid_count=1,
+            filtered_count=0,
+            error=None,
+        )
+
+    cand_counter = _FakeCounter()
+    monkeypatch.setattr('cogs.events.EVENTS_DISCOVERY_CANDIDATES', cand_counter)
+    monkeypatch.setattr(ed, 'fetch_source_candidates', fake_fetch_source)
+
+    result = await cog.run_discovery(
+        today=dt.date(2027, 1, 15),
+        source='infosecmap',
+        sources=(src,),
+        ai_manager=_FakeLocalAI(),
+    )
+    agg = result['aggregators']['infosecmap']
+    assert agg['queued'] == 2
+    assert agg['dup_skipped'] == 1
+    assert agg['offtopic_skipped'] == 1
+    assert agg['invalid'] == 1
+    assert [c['outcome'] for c in cand_counter.counted] == ['invalid', 'dup', 'offtopic', 'queued', 'queued']
+
+    pending = await cog.store.list_pending(GUILD)
+    assert [p['title'] for p in pending] == ['Queen City Con 2027', 'BSides Columbus 2027']
+    assert all(p['ai_relevance'] == 'relevant' for p in pending)
+
+    runs = await cog.store.recent_discovery_runs(limit=5)
+    assert len(runs) == 1
+    assert runs[0]['source_key'] == 'infosecmap'
+    assert runs[0]['queued'] == 2 and runs[0]['dup_skipped'] == 1 and runs[0]['offtopic_skipped'] == 1
+    assert runs[0]['fetched_bytes'] == 2048
+
+
+async def test_submit_surfaces_near_dup_merge_button_and_graceful_local_ai(cog, monkeypatch):
+    from cogs.events import EventMergeButton
+    from utils.config import load_ai_config
+    guild, channels = wire(cog)
+    cog.today = lambda: dt.date(2027, 1, 15)
+
+    existing_id = await cog.store.insert(
+        event(title='BSides San Francisco 2027', fingerprint='bsides san francisco:2027',
+              start_date='2027-03-20', end_date='2027-03-21', city='San Francisco',
+              region_code='US-CA', country_code='US', status='approved', url=None),
+        actor_id=0, action='import',
+    )
+
+    ai_cfg = load_ai_config({'AI_ENABLED': 'true', 'AI_EVENTS_ENABLED': 'true'})
+    cog.bot.config = types.SimpleNamespace(ai=ai_cfg, events=cog.cfg, paths=types.SimpleNamespace(data_dir='.'))
+
+    class _FakeLocalAI:
+        ai_settings = ai_cfg
+
+        async def generate(self, feature, prompt, **kwargs):
+            if 'UNTRUSTED EVENT COMPARISON' in prompt:
+                return 'same'
+            return 'off_topic'
+
+    async def _get_mgr():
+        return _FakeLocalAI()
+
+    monkeypatch.setattr(cog, '_get_ai_manager', _get_mgr)
+
+    sub = interaction(user_id=42, guild=guild)
+    await cog.events_submit.callback(
+        cog, sub, title='BSidesSF 2027', topic='cyber', start='2027-03-20', end='2027-03-21',
+        city='San Francisco', where='US-CA', url='https://bsidessf.org',
+    )
+    # Member submission is NEVER auto-rejected even if local AI says off_topic.
+    pending = await cog.store.list_pending(GUILD)
+    assert len(pending) == 1
+    pid = pending[0]['id']
+    assert pending[0]['ai_relevance'] == 'off_topic'
+
+    card = channels[6000].sent[-1]
+    fields = {f.name: f.value for f in card.embed.fields}
+    assert fields['AI triage'] == 'Off-topic'
+    assert (
+        f'Possible duplicate of #{existing_id} (BSides San Francisco 2027, Mar 20 to 21, 2027) '
+        '[approved] [AI: same]'
+    ) in fields['Possible duplicate']
+    custom_ids = [b.custom_id for b in card.view.children]
+    assert f'eventmerge:{pid}:{existing_id}' in custom_ids
+
+    # Round-trip EventMergeButton template and verify non-mod refusal + mod merge.
+    match = EventMergeButton.__discord_ui_compiled_template__.match(f'eventmerge:{pid}:{existing_id}')
+    assert match is not None
+    btn = await EventMergeButton.from_custom_id(None, None, match)
+    assert btn.event_id == pid and btn.target_id == existing_id
+
+    non_mod = interaction(user_id=99, mod=False, guild=guild, client=cog.bot)
+    await btn.callback(non_mod)
+    assert non_mod.response.sent[-1].content == MOD_ONLY_TEXT
+    assert (await cog.store.get(pid))['status'] == 'pending'
+
+    mod = interaction(user_id=7, mod=True, guild=guild, client=cog.bot)
+    await btn.callback(mod)
+    assert f'Merged #{pid} into #{existing_id}' in mod.response.sent[-1].content
+    assert (await cog.store.get(pid))['status'] == 'rejected'
+    assert (await cog.store.get(existing_id))['url'] == 'https://bsidessf.org'
+
+    # Ollama offline degrades cleanly to 'AI unavailable' without blocking submission.
+    class _DeadLocalAI:
+        ai_settings = ai_cfg
+
+        async def generate(self, feature, prompt, **kwargs):
+            return None
+
+    async def _get_dead():
+        return _DeadLocalAI()
+
+    monkeypatch.setattr(cog, '_get_ai_manager', _get_dead)
+    sub2 = interaction(user_id=43, guild=guild)
+    await cog.events_submit.callback(
+        cog, sub2, title='Offline AI Test Con 2027', topic='foss', start='2027-07-10',
+        city='Columbus', where='US-OH', url='https://offlinecon.example.org',
+    )
+    card2 = channels[6000].sent[-1]
+    fields2 = {f.name: f.value for f in card2.embed.fields}
+    assert fields2['AI triage'] == 'AI unavailable'
+
+    # Refreshing the card (e.g. after edit) preserves the 'AI unavailable' badge while
+    # keeping ai_relevance NULL in SQLite.
+    offline_row = (await cog.store.list_pending(GUILD))[-1]
+    assert offline_row['ai_relevance'] is None
+    await cog.refresh_card(offline_row)
+    refreshed_fields = {f.name: f.value for f in channels[6000].messages[card2.id].edits[-1].embed.fields}
+    assert refreshed_fields['AI triage'] == 'AI unavailable'
+
+
+async def test_discover_command_single_source_unknown_source_and_status_runs(cog, monkeypatch):
+    from utils import events_discovery as ed
+    guild, _ = wire(cog)
+    src = ed.DiscoverySource(
+        key='bsides',
+        name='Security BSides',
+        url='https://bsides.org/',
+        topic='cyber',
+        countries=('US', 'CA'),
+        parser='bsides',
+        extract='parser',
+        enabled=True,
+    )
+    cog._discovery_sources = lambda: (src,)
+
+    # Unknown source fails ephemerally without consuming cooldown.
+    mod_bad = interaction(user_id=7, mod=True, guild=guild)
+    await cog.events_discover.callback(cog, mod_bad, source='nonesuch')
+    assert "Unknown discovery source 'nonesuch'" in mod_bad.response.sent[-1].content
+    assert GUILD not in cog._discover_last_run
+
+    # Autocomplete returns hackertracker + configured sources.
+    ac = await cog._source_autocomplete(mod_bad, 'bsi')
+    assert [c.value for c in ac] == ['bsides']
+
+    async def fake_fetch_source(source, **kwargs):
+        return ed.SourceFetchReport(
+            source_key=source.key,
+            fetched_bytes=512,
+            candidates=(),
+            invalid_count=0,
+            filtered_count=0,
+            error='HTTP 503 from https://bsides.org/',
+        )
+
+    monkeypatch.setattr(ed, 'fetch_source_candidates', fake_fetch_source)
+    mod_ok = interaction(user_id=7, mod=True, guild=guild)
+    await cog.events_discover.callback(cog, mod_ok, source='bsides')
+    assert 'bsides: error (HTTP 503' in mod_ok.response.sent[-1].content
+
+    # /events status displays recent discovery runs (up to last 5) including errors.
+    mod_status = interaction(user_id=7, mod=True, guild=guild)
+    await cog.events_status.callback(cog, mod_status)
+    status_text = mod_status.response.sent[-1].content
+    assert 'recent discovery:' in status_text
+    assert '- bsides: queued=0, dup=0, offtopic=0, error=HTTP 503' in status_text
+
+
+async def test_review_card_omits_merge_button_for_rejected_dup_and_preserves_after_edit(cog):
+    guild, channels = wire(cog)
+    cog.today = lambda: dt.date(2027, 1, 15)
+
+    # Rejected near-duplicate: card warns with [rejected] status, but MUST NOT attach Merge button.
+    rej_id = await cog.store.insert(
+        event(title='BSides Detroit', fingerprint='bsides detroit:2027',
+              start_date='2027-05-29', end_date='2027-05-29', city='Detroit',
+              region_code='US-MI', country_code='US', status='rejected'),
+        actor_id=7, action='reject',
+    )
+    sub = interaction(user_id=42, guild=guild)
+    await cog.events_submit.callback(
+        cog, sub, title='BSidesDet 2027', topic='cyber', start='2027-05-29',
+        city='Detroit', where='US-MI', url='https://bsidesdetroit.org',
+    )
+    card = channels[6000].sent[-1]
+    fields = {f.name: f.value for f in card.embed.fields}
+    assert f'Possible duplicate of #{rej_id} (BSides Detroit, May 29, 2027) [rejected]' in (
+        fields['Possible duplicate']
+    )
+    assert not any(b.custom_id.startswith('eventmerge:') for b in card.view.children)
+
+    # Handle direct stale click targeting a rejected event cleanly.
+    mod = interaction(user_id=7, mod=True, guild=guild, client=cog.bot)
+    pending_id = (await cog.store.list_pending(GUILD))[0]['id']
+    await cog.handle_merge_button(mod, pending_id, rej_id)
+    assert 'status is rejected' in mod.response.sent[-1].content
+
+    # When an approved near-dup exists, editing the pending card preserves the warning + Merge button.
+    app_id = await cog.store.insert(
+        event(title='BSides Detroit 2027 Official', fingerprint='bsides detroit official:2027',
+              start_date='2027-05-29', end_date='2027-05-29', city='Detroit',
+              region_code='US-MI', country_code='US', status='approved'),
+        actor_id=7, action='import',
+    )
+    await cog.apply_edit(interaction(user_id=7, mod=True, guild=guild), pending_id, {'notes': 'edited'})
+    edited = channels[6000].messages[card.id].edits[-1]
+    assert f'eventmerge:{pending_id}:{app_id}' in [b.custom_id for b in edited.view.children]
+
+
+async def test_run_discovery_isolates_ht_crash_and_stops_fetching_after_queue_cap(cog, monkeypatch):
+    from utils import events_discovery as ed
+    guild, _ = wire(cog)
+    cog.cfg = cog.cfg.__class__(**{**cog.cfg.__dict__, 'discovery_max_queue': 1})
+
+    async def crash_ht(session, cache):
+        raise ValueError('corrupt cache')
+
+    monkeypatch.setattr(ht, 'fetch_or_cache', crash_ht)
+    fetched_keys: list[str] = []
+
+    async def fake_fetch_source(source, **kwargs):
+        fetched_keys.append(source.key)
+        return ed.SourceFetchReport(
+            source_key=source.key,
+            fetched_bytes=256,
+            candidates=(
+                ed.DiscoveredCandidate(
+                    title=f'Con From {source.key} 2027', start_date='2027-09-10', end_date='2027-09-10',
+                    city='Columbus', region_code='US-OH', country_code='US', scope='regional',
+                    url='https://example.org', topic='cyber',
+                    source_key=source.key, source_url=source.url,
+                ),
+            ),
+            invalid_count=0,
+            filtered_count=0,
+            error=None,
+        )
+
+    monkeypatch.setattr(ed, 'fetch_source_candidates', fake_fetch_source)
+    s1 = ed.DiscoverySource(
+        key='infosecmap', name='InfoSec Map', url='https://infosecmap.com/',
+        topic='cyber', countries=('US',), parser='infosecmap', extract='parser', enabled=True,
+    )
+    s2 = ed.DiscoverySource(
+        key='bsides', name='BSides', url='https://bsides.org/',
+        topic='cyber', countries=('US',), parser='bsides', extract='parser', enabled=True,
+    )
+
+    result = await cog.run_discovery(today=dt.date(2027, 1, 15), sources=(s1, s2))
+    # HT crash was recorded in event_discovery_runs and did not stop infosecmap;
+    # once infosecmap filled max_queue=1, bsides was NOT fetched.
+    assert fetched_keys == ['infosecmap']
+    assert result['queued'] == 1
+    runs = await cog.store.recent_discovery_runs(limit=5)
+    by_src = {r['source_key']: r for r in runs}
+    assert by_src['hackertracker']['finished_at'] is not None
+    assert 'ValueError' in (by_src['hackertracker']['error'] or '')
+    assert by_src['infosecmap']['queued'] == 1
+
+    # /events discover (both named-source and all-source) with no guild reports an error.
+    wire(cog, channels={})
+    cog._discovery_sources = lambda: (s1,)
+    mod = interaction(user_id=7, mod=True, guild=guild)
+    await cog.events_discover.callback(cog, mod, source='infosecmap')
+    assert 'no events channel guild resolved' in mod.response.sent[-1].content.lower()
+
+    cog._discover_last_run.clear()
+    mod_all = interaction(user_id=7, mod=True, guild=guild)
+    await cog.events_discover.callback(cog, mod_all)
+    assert 'no events channel guild resolved' in mod_all.response.sent[-1].content.lower()

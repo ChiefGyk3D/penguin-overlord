@@ -27,22 +27,24 @@ from discord.ext import commands, tasks
 
 from ai import config as ai_config
 from ai import extract as ai_extract
+from ai.features import events_triage
 from ai.keypool import KeyPool
 from ai.manager import get_ai_manager
 from utils import database
 from utils import events_cards as cards
-from utils import events_ical, hackertracker
+from utils import events_discovery, events_ical, hackertracker
 from utils.config import section_config
 from utils.database import get_database
 from utils.events_logic import (DATE_STATUSES, LOCATION_UNSET, MAX_URL, RECURRENCES, TOPIC_LABELS, TOPIC_ROLES,
-                                TOPICS, clean_http_url, clean_single_line, days_until, due_window, fingerprint,
-                                has_inferred_location, load_regions, local_today, location_field, next_annual_dates,
+                                TOPICS, clean_http_url, clean_single_line, days_until, due_window,
+                                find_near_duplicates, fingerprint, has_inferred_location,
+                                load_known_events, load_regions, local_today, location_field, next_annual_dates,
                                 parse_dates_field, parse_location_field, region_choices, resolve_place,
-                                role_names_for, strip_inferred_location_note, validate_submission)
+                                role_names_for, seed_target_year, strip_inferred_location_note, validate_submission)
 from utils.events_store import EVENT_COLUMNS, EventsStore
 from utils.http import client_session
-from utils.metrics import (EVENTS_DECISIONS, EVENTS_DISCOVERY, EVENTS_PENDING, EVENTS_POST_ERRORS,
-                           EVENTS_REMINDERS, EVENTS_ROLE_MISSING, EVENTS_SUBMISSIONS)
+from utils.metrics import (EVENTS_DECISIONS, EVENTS_DISCOVERY, EVENTS_DISCOVERY_CANDIDATES, EVENTS_PENDING,
+                           EVENTS_POST_ERRORS, EVENTS_REMINDERS, EVENTS_ROLE_MISSING, EVENTS_SUBMISSIONS)
 from utils.state import resolve_data_dir
 
 logger = logging.getLogger('penguin.events')
@@ -109,10 +111,38 @@ class EventButton(discord.ui.DynamicItem[discord.ui.Button],
         await cog.handle_button(interaction, self.event_id, self.verb)
 
 
-def review_view(event_id: int) -> discord.ui.View:
+class EventMergeButton(discord.ui.DynamicItem[discord.ui.Button],
+                       template=r'eventmerge:(?P<event_id>[0-9]+):(?P<target_id>[0-9]+)'):
+    """Persistent one-click Merge button for fuzzy near-duplicate review cards."""
+
+    def __init__(self, event_id: int, target_id: int):
+        super().__init__(discord.ui.Button(
+            style=discord.ButtonStyle.primary,
+            label=f'Merge into #{target_id}',
+            custom_id=f'eventmerge:{event_id}:{target_id}',
+        ))
+        self.event_id = event_id
+        self.target_id = target_id
+
+    @classmethod
+    async def from_custom_id(cls, interaction, item, match):
+        return cls(int(match['event_id']), int(match['target_id']))
+
+    async def callback(self, interaction: discord.Interaction):
+        logger.info('Event merge button %s->%s clicked by %s', self.event_id, self.target_id, interaction.user)
+        cog = interaction.client.get_cog('Events')
+        if cog is None or cog.store is None:
+            await interaction.response.send_message(DISABLED_TEXT, ephemeral=True)
+            return
+        await cog.handle_merge_button(interaction, self.event_id, self.target_id)
+
+
+def review_view(event_id: int, *, merge_target_id: Optional[int] = None) -> discord.ui.View:
     view = discord.ui.View(timeout=None)
     for verb in ('approve', 'reject', 'edit'):
         view.add_item(EventButton(event_id, verb))
+    if merge_target_id is not None:
+        view.add_item(EventMergeButton(event_id, merge_target_id))
     return view
 
 
@@ -276,7 +306,7 @@ class Events(commands.Cog):
             logger.info('Events disabled (EVENTS_ENABLED=false)')
             return
         await self.attach()
-        self.bot.add_dynamic_items(EventButton, EventProposalButton)
+        self.bot.add_dynamic_items(EventButton, EventMergeButton, EventProposalButton)
         if self.cfg.verify_enabled:
             ai_settings = getattr(getattr(self.bot, 'config', None), 'ai', None)
             self._verify_has_keys = bool(ai_config.gemini_api_keys(ai_settings))
@@ -344,6 +374,16 @@ class Events(commands.Cog):
     async def _where_autocomplete(self, interaction: discord.Interaction, current: str):
         return [app_commands.Choice(name=label, value=value)
                 for label, value in region_choices(self.regions, current)]
+
+    async def _source_autocomplete(self, interaction: discord.Interaction, current: str):
+        needle = (current or '').strip().lower()
+        choices = [('Hacker Tracker (hackertracker)', 'hackertracker')]
+        for src in self._discovery_sources():
+            choices.append((f'{src.name} ({src.key})', src.key))
+        if needle:
+            choices = [(label, val) for label, val in choices
+                       if needle in label.lower() or needle in val.lower()]
+        return [app_commands.Choice(name=label[:100], value=val) for label, val in choices[:25]]
 
     # -- member commands ------------------------------------------------------
 
@@ -547,13 +587,16 @@ class Events(commands.Cog):
             'scope': scope, 'recurrence': 'none', 'parent_event_id': None, 'status': 'pending',
             'provenance': 'member', 'submitted_by': user.id, 'source_url': None, 'source_note': None,
         }
+        ai_relevance, near_dups, ai_enabled = await self._triage_candidate(guild_id, row)
+        row['ai_relevance'] = ai_relevance
         event_id = await self.store.insert(row, actor_id=user.id, action='submit')
         EVENTS_SUBMISSIONS.labels(provenance='member').inc()
         # The gauge has no guild label, so it is the count across every
         # guild; a per-guild number here made the last writer win.
         EVENTS_PENDING.set(await self.store.pending_count())
         event = await self.store.get(event_id)
-        message_id = await self.post_review_card(event)
+        card_ai = ai_relevance if ai_relevance is not None else ('unavailable' if ai_enabled else None)
+        message_id = await self._send_review_card(event, ai_relevance=card_ai, near_duplicates=near_dups)
         if message_id:
             await self.store.set_review_message(event_id, message_id)
         logger.info('Event #%d submitted by %s: %s (%s)', event_id, user.id, clean['title'], clean['start_date'])
@@ -595,7 +638,13 @@ class Events(commands.Cog):
             text += f": {event['reject_reason']}"
         return text
 
-    def _card(self, event: dict) -> discord.Embed:
+    def _card(
+        self,
+        event: dict,
+        *,
+        ai_relevance: Optional[str] = None,
+        near_duplicates: Optional[list] = None,
+    ) -> discord.Embed:
         prov = event['provenance']
         if prov == 'hackertracker':
             if has_inferred_location(event):
@@ -605,12 +654,36 @@ class Events(commands.Cog):
                 line = PROVENANCE_LINES['hackertracker']
             else:
                 line = 'Found on Hacker Tracker; the organizer set the dates.'
-        elif prov == 'ai' and has_inferred_location(event):
-            line = 'Suggested by the discovery job. Auto-inferred location - verify before approving.'
+        elif prov == 'ai':
+            src_note = (event.get('source_note') or '').split(' | ', 1)[0].strip()
+            if src_note.startswith('discovery:'):
+                src_label = src_note.split(':', 1)[1]
+                line = f'Discovered from {src_label}'
+            elif src_note.startswith('seed:'):
+                line = 'Discovered from curated small-con seed'
+            else:
+                line = PROVENANCE_LINES['ai']
+            if has_inferred_location(event):
+                line += '. Auto-inferred location - verify before approving.'
         else:
             line = PROVENANCE_LINES.get(prov, 'Unknown source').format(**event)
         decided = self.decided_line(event) if event['status'] != 'pending' else None
-        return cards.review_card(event, self.regions, provenance_line=line, decided=decided)
+        effective_ai = ai_relevance
+        if effective_ai is None and event.get('ai_relevance') is None:
+            ai_settings = getattr(getattr(self.bot, 'config', None), 'ai', None)
+            if (
+                prov in ('member', 'ai', 'hackertracker')
+                and events_triage.is_events_ai_enabled(ai_settings)
+            ):
+                effective_ai = 'unavailable'
+        return cards.review_card(
+            event,
+            self.regions,
+            provenance_line=line,
+            decided=decided,
+            ai_relevance=effective_ai,
+            near_duplicates=near_duplicates,
+        )
 
     def proposal_decided_line(self, proposal: dict) -> str:
         who = 'the sweep' if not proposal.get('decided_by') else f"<@{proposal['decided_by']}>"
@@ -652,19 +725,50 @@ class Events(commands.Cog):
         except discord.HTTPException as e:
             logger.warning('Proposal #%d: card refresh failed: %s', proposal['id'], e)
 
-    async def post_review_card(self, event: dict) -> Optional[int]:
+    async def post_review_card(
+        self,
+        event: dict,
+        *,
+        ai_relevance: Optional[str] = None,
+        near_duplicates: Optional[list] = None,
+    ) -> Optional[int]:
         channel = await self._channel(self.cfg.review_channel_id)
         if channel is None:
             logger.warning('Event #%d: no review channel (%s); card not posted',
                            event['id'], self.cfg.review_channel_id)
             return None
+        merge_target_id = None
+        if near_duplicates:
+            for cand_dup in near_duplicates:
+                dup_status = cand_dup.status if hasattr(cand_dup, 'status') else cand_dup.get('status')
+                if dup_status in ('approved', 'pending'):
+                    merge_target_id = (
+                        cand_dup.event_id if hasattr(cand_dup, 'event_id') else cand_dup.get('event_id')
+                    )
+                    break
         try:
-            message = await channel.send(embed=self._card(event), view=review_view(event['id']),
-                                         allowed_mentions=cards.allowed_mentions([]))
+            message = await channel.send(
+                embed=self._card(event, ai_relevance=ai_relevance, near_duplicates=near_duplicates),
+                view=review_view(event['id'], merge_target_id=merge_target_id),
+                allowed_mentions=cards.allowed_mentions([]),
+            )
         except discord.HTTPException as e:
             logger.error('Event #%d: review card failed: %s', event['id'], e)
             return None
         return message.id
+
+    async def _send_review_card(
+        self,
+        event: dict,
+        *,
+        ai_relevance: Optional[str] = None,
+        near_duplicates: Optional[list] = None,
+    ) -> Optional[int]:
+        if ai_relevance is None and not near_duplicates:
+            return await self.post_review_card(event)
+        return await self.post_review_card(
+            event, ai_relevance=ai_relevance, near_duplicates=near_duplicates
+        )
 
     async def refresh_card(self, event: dict) -> None:
         """Rewrite the card after a decision or edit; buttons come off once
@@ -672,12 +776,75 @@ class Events(commands.Cog):
         channel = await self._channel(self.cfg.review_channel_id)
         if channel is None or not event.get('review_message_id'):
             return
+        near_dups = None
+        merge_target_id = None
+        if event['status'] == 'pending':
+            start_str = event.get('start_date') or ''
+            if len(start_str) >= 4 and start_str[:4].isdigit():
+                existing_rows = await self.store.list_candidates_for_dedupe(
+                    event['guild_id'], year=int(start_str[:4])
+                )
+                near_dups = find_near_duplicates(event, existing_rows) or None
+                if near_dups:
+                    for dup in near_dups:
+                        if dup.status in ('approved', 'pending'):
+                            merge_target_id = dup.event_id
+                            break
         try:
             message = await channel.fetch_message(event['review_message_id'])
-            view = review_view(event['id']) if event['status'] == 'pending' else None
-            await message.edit(embed=self._card(event), view=view)
+            view = (
+                review_view(event['id'], merge_target_id=merge_target_id)
+                if event['status'] == 'pending'
+                else None
+            )
+            await message.edit(embed=self._card(event, near_duplicates=near_dups), view=view)
         except discord.HTTPException as e:
             logger.warning('Event #%d: card refresh failed: %s', event['id'], e)
+
+    async def handle_merge_button(self, interaction: discord.Interaction, event_id: int, target_id: int) -> None:
+        if not self._is_mod(interaction):
+            await self._reply(interaction, MOD_ONLY_TEXT)
+            return
+        await interaction.response.defer(ephemeral=True, thinking=True)
+        pending = await self.store.get(event_id)
+        if pending is None or (interaction.guild_id and pending['guild_id'] != interaction.guild_id):
+            await self._reply(interaction, f'Event #{event_id} no longer exists.')
+            return
+        if pending['status'] != 'pending':
+            await self.refresh_card(pending)
+            await self._reply(interaction, f'Already decided. {self.decided_line(pending)}')
+            return
+        target = await self.store.get(target_id)
+        if target is None or target['guild_id'] != pending['guild_id']:
+            await self._reply(interaction, f'Target event #{target_id} no longer exists.')
+            return
+        if target['status'] not in ('approved', 'pending'):
+            await self._reply(
+                interaction,
+                f"Cannot merge into #{target_id} because its status is {target['status']}.",
+            )
+            return
+        merged, after_pending, after_target = await self.store.merge_into_existing(
+            event_id, target_id, moderator_id=interaction.user.id
+        )
+        if not merged:
+            if after_pending is not None and after_pending['status'] != 'pending':
+                await self.refresh_card(after_pending)
+                await self._reply(interaction, f'Already decided. {self.decided_line(after_pending)}')
+            else:
+                await self._reply(interaction, f'Could not merge #{event_id} into #{target_id}.')
+            return
+        EVENTS_DECISIONS.labels(decision='merge').inc()
+        EVENTS_PENDING.set(await self.store.pending_count())
+        logger.info('Event #%d merged into #%d by %s', event_id, target_id, interaction.user.id)
+        if after_pending is not None:
+            await self.refresh_card(after_pending)
+        if after_target is not None:
+            await self.refresh_card(after_target)
+        await self._reply(
+            interaction,
+            f"Merged #{event_id} into #{target_id} ({after_target['title'] if after_target else target['title']}).",
+        )
 
     @staticmethod
     def _is_mod(interaction: discord.Interaction) -> bool:
@@ -1195,9 +1362,189 @@ class Events(commands.Cog):
 
     EMPTY_VERIFY = {'checked': 0, 'matched': 0, 'proposed': 0, 'errors': 0, 'skipped': 0}
 
+    def _known_events(self):
+        return load_known_events(regions=self.regions)
+
+    def _discovery_sources(self):
+        return events_discovery.load_discovery_sources(regions=self.regions)
+
     async def _get_ai_manager(self):
         ai_settings = getattr(getattr(self.bot, 'config', None), 'ai', None)
         return await get_ai_manager(ai_settings, db=self.store.db if self.store else None)
+
+    async def _triage_candidate(
+        self,
+        guild_id: int,
+        row: dict,
+        *,
+        ai_manager=None,
+    ) -> tuple[Optional[str], list, bool]:
+        """Find fuzzy near-duplicates and run optional local Gemma4 advisory triage.
+
+        Returns (ai_relevance, near_duplicates, ai_enabled). Never raises.
+        """
+        near_dups = []
+        existing_by_id: dict[int, dict] = {}
+        start_str = row.get('start_date') or ''
+        if len(start_str) >= 4 and start_str[:4].isdigit():
+            existing_rows = await self.store.list_candidates_for_dedupe(
+                guild_id, year=int(start_str[:4])
+            )
+            existing_by_id = {int(r['id']): r for r in existing_rows}
+            near_dups = find_near_duplicates(row, existing_rows)
+
+        ai_settings = getattr(getattr(self.bot, 'config', None), 'ai', None)
+        if ai_settings is None and ai_manager is not None:
+            ai_settings = getattr(ai_manager, 'ai_settings', None)
+        ai_enabled = events_triage.is_events_ai_enabled(ai_settings)
+        if not ai_enabled:
+            return None, near_dups, False
+
+        manager = ai_manager if ai_manager is not None else await self._get_ai_manager()
+        ai_relevance = await events_triage.classify_event_relevance(
+            row, ai_manager=manager, ai_settings=ai_settings
+        )
+        if near_dups:
+            top = near_dups[0]
+            existing_match = existing_by_id.get(top.event_id)
+            if existing_match is not None:
+                verdict = await events_triage.check_near_duplicate(
+                    row, existing_match, ai_manager=manager, ai_settings=ai_settings
+                )
+                if verdict:
+                    near_dups = [top.with_ai_verdict(verdict), *near_dups[1:]]
+        return ai_relevance, near_dups, True
+
+    async def _verify_known_seeds(
+        self,
+        seeds,
+        *,
+        guild_id: int,
+        today: date,
+        manager,
+        session=None,
+        resolver=None,
+    ) -> tuple[int, int, int, int]:
+        """Check curated known_events.json entries 1-4 months ahead of usual_month.
+
+        Returns (seed_checked, seed_queued, seed_proposed, seed_errors).
+        """
+        seed_checked = 0
+        seed_queued = 0
+        seed_proposed = 0
+        seed_errors = 0
+        for seed in seeds:
+            target_year = seed_target_year(seed.usual_month, today)
+            if target_year is None:
+                continue
+            probe_fp = fingerprint(seed.title, date(target_year, seed.usual_month, 1))
+            existing = await self.store.find_fingerprint(guild_id, probe_fp)
+            if existing is not None:
+                if not (existing['status'] == 'pending' and existing.get('date_status') == 'estimated'):
+                    continue
+                if await self.store.has_open_proposal(existing['id']):
+                    continue
+            seed_checked += 1
+            try:
+                extraction = await ai_extract.extract_event_from_url(
+                    seed.url,
+                    expected_title=seed.title,
+                    regions=self.regions,
+                    ai_manager=manager,
+                    session=session,
+                    max_bytes=self.cfg.fetch_max_bytes,
+                    resolver=resolver,
+                    today=today,
+                )
+            except ai_extract.FetchError as exc:
+                logger.warning('Verify seed %s fetch blocked/failed: %s', seed.title, exc)
+                seed_errors += 1
+                continue
+            except Exception:
+                logger.exception('Verify seed %s failed unexpectedly', seed.title)
+                seed_errors += 1
+                continue
+            if extraction is None:
+                continue
+            data = extraction.data
+            if data.get('title') and not ai_extract._titles_compatible(seed.title, data.get('title')):
+                logger.info('Verify seed %s: extracted unrelated event %r; skipping',
+                            seed.title, data.get('title'))
+                continue
+            start_str = data.get('start_date')
+            end_str = data.get('end_date') or start_str
+            if not start_str or not end_str:
+                continue
+            try:
+                start_obj = date.fromisoformat(start_str)
+                end_obj = date.fromisoformat(end_str)
+            except ValueError:
+                continue
+            if start_obj.year != target_year or start_obj < today or end_obj < start_obj:
+                continue
+
+            if existing is not None:
+                diff = ai_extract.build_proposal_diff(existing, extraction)
+                if diff:
+                    proposal_id = await self.store.insert_proposal(existing['id'], diff)
+                    if proposal_id is not None:
+                        proposal = await self.store.get_proposal(proposal_id)
+                        if proposal is not None:
+                            msg_id = await self.post_proposal_card(existing, proposal)
+                            if msg_id:
+                                await self.store.set_proposal_review_message(proposal_id, msg_id)
+                                seed_proposed += 1
+                            else:
+                                await self.store.discard_unposted_proposal(proposal_id)
+                                seed_errors += 1
+                continue
+
+            fp = fingerprint(seed.title, start_obj)
+            if await self.store.find_fingerprint(guild_id, fp) is not None:
+                continue
+            row = {
+                'guild_id': guild_id,
+                'title': f'{seed.title} {target_year}',
+                'fingerprint': fp,
+                'topic': seed.topic,
+                'start_date': start_obj.isoformat(),
+                'end_date': end_obj.isoformat(),
+                'start_time': None,
+                'timezone': None,
+                'date_status': 'confirmed',
+                'city': seed.city,
+                'region_code': seed.region,
+                'country_code': seed.country,
+                'scope': seed.scope,
+                'url': data.get('url') or seed.url,
+                'cfp_url': data.get('cfp_url'),
+                'cfp_close_date': data.get('cfp_close_date'),
+                'ticket_url': data.get('ticket_url'),
+                'notes': None,
+                'recurrence': 'annual',
+                'parent_event_id': None,
+                'status': 'pending',
+                'provenance': 'ai',
+                'submitted_by': None,
+                'source_url': seed.url,
+                'source_note': f'seed:{seed.title}',
+            }
+            ai_rel, near_dups, ai_enabled = await self._triage_candidate(
+                guild_id, row, ai_manager=manager
+            )
+            row['ai_relevance'] = ai_rel
+            try:
+                event_id = await self.store.insert(row, actor_id=0, action='discover')
+            except database.aiosqlite.IntegrityError:
+                continue
+            EVENTS_SUBMISSIONS.labels(provenance='ai').inc()
+            event = await self.store.get(event_id)
+            card_ai = ai_rel if ai_rel is not None else ('unavailable' if ai_enabled else None)
+            msg_id = await self._send_review_card(event, ai_relevance=card_ai, near_duplicates=near_dups)
+            if msg_id:
+                await self.store.set_review_message(event_id, msg_id)
+            seed_queued += 1
+        return seed_checked, seed_queued, seed_proposed, seed_errors
 
     async def run_verify(
         self,
@@ -1208,10 +1555,12 @@ class Events(commands.Cog):
         limit: int = VERIFY_MAX_PER_RUN,
         stale_days: int = VERIFY_STALE_DAYS,
         resolver=None,
+        known_events=None,
     ) -> dict:
         """Recheck approved upcoming event URLs (JSON-LD first, then remote AI),
         stamping last_verified_at when the page agrees or posting 1-click
-        proposal cards when updates are detected."""
+        proposal cards when updates are detected, then check curated
+        known_events.json entries whose usual_month is 1-4 months away."""
         today = today or self.today()
         result = dict(self.EMPTY_VERIFY)
         guild_id = await self._target_guild_id()
@@ -1224,7 +1573,8 @@ class Events(commands.Cog):
             ),
             guild_id,
         )
-        if not due:
+        seeds = self._known_events() if known_events is None else tuple(known_events)
+        if not due and not seeds:
             return result
         manager = ai_manager if ai_manager is not None else await self._get_ai_manager()
         for event in due:
@@ -1283,6 +1633,23 @@ class Events(commands.Cog):
                 else:
                     await self.store.discard_unposted_proposal(proposal_id)
                     result['errors'] += 1
+
+        if seeds and guild_id is not None:
+            seed_checked, seed_queued, seed_proposed, seed_errors = await self._verify_known_seeds(
+                seeds,
+                guild_id=guild_id,
+                today=today,
+                manager=manager,
+                session=session,
+                resolver=resolver,
+            )
+            result['seed_checked'] = seed_checked
+            result['seed_queued'] = seed_queued
+            result['proposed'] += seed_proposed
+            result['errors'] += seed_errors
+            if seed_queued:
+                EVENTS_PENDING.set(await self.store.pending_count())
+
         logger.info('Events verify for %s: %s', today, result)
         return result
 
@@ -1295,45 +1662,250 @@ class Events(commands.Cog):
         data_dir = config.paths.data_dir if config is not None else resolve_data_dir()
         return hackertracker.cache_path(Path(data_dir))
 
-    async def run_discovery(self, today: Optional[date] = None, *, session=None) -> dict:
-        """Read Hacker Tracker once, queue unknown upcoming cons for review,
-        link rows we already had, and tell moderators when the organizer's
-        dates differ from an approved row. Never raises: the sweep and the
-        command both read the returned counts."""
+    async def _run_aggregator_source(
+        self,
+        src: events_discovery.DiscoverySource,
+        *,
+        guild_id: int,
+        today: date,
+        remaining_quota: int,
+        session=None,
+        ai_manager=None,
+        resolver=None,
+    ) -> dict:
+        run_id = await self.store.record_discovery_run(src.key)
+        manager = ai_manager
+        if manager is None and src.extract == 'llm':
+            manager = await self._get_ai_manager()
+        try:
+            report = await events_discovery.fetch_source_candidates(
+                src,
+                regions=self.regions,
+                today=today,
+                session=session,
+                ai_manager=manager,
+                max_bytes=self.cfg.fetch_max_bytes,
+                resolver=resolver,
+            )
+        except Exception as exc:
+            logger.exception('Discovery source %s crashed unexpectedly', src.key)
+            EVENTS_DISCOVERY.labels(source=src.key, outcome='failed').inc()
+            await self.store.finish_discovery_run(run_id, error=f'{type(exc).__name__}: {exc}')
+            return {
+                'fetched_bytes': 0,
+                'candidates': 0,
+                'queued': 0,
+                'dup_skipped': 0,
+                'offtopic_skipped': 0,
+                'invalid': 0,
+                'error': f'{type(exc).__name__}: {exc}',
+            }
+
+        if report.error:
+            EVENTS_DISCOVERY.labels(source=src.key, outcome='failed').inc()
+            await self.store.finish_discovery_run(
+                run_id,
+                fetched_bytes=report.fetched_bytes,
+                error=report.error,
+            )
+            return {
+                'fetched_bytes': report.fetched_bytes,
+                'candidates': 0,
+                'queued': 0,
+                'dup_skipped': 0,
+                'offtopic_skipped': 0,
+                'invalid': 0,
+                'error': report.error,
+            }
+
+        EVENTS_DISCOVERY.labels(source=src.key, outcome='ok').inc()
+        for _ in range(report.invalid_count):
+            EVENTS_DISCOVERY_CANDIDATES.labels(outcome='invalid').inc()
+
+        queued = 0
+        dup_skipped = 0
+        offtopic_skipped = 0
+        for cand in report.candidates:
+            row = cand.to_event_row(guild_id=guild_id)
+            if await self.store.find_fingerprint(guild_id, row['fingerprint']) is not None:
+                dup_skipped += 1
+                EVENTS_DISCOVERY_CANDIDATES.labels(outcome='dup').inc()
+                continue
+            if queued >= remaining_quota:
+                break
+            ai_rel, near_dups, ai_enabled = await self._triage_candidate(
+                guild_id, row, ai_manager=ai_manager
+            )
+            if ai_rel == 'off_topic':
+                offtopic_skipped += 1
+                EVENTS_DISCOVERY_CANDIDATES.labels(outcome='offtopic').inc()
+                continue
+            row['ai_relevance'] = ai_rel
+            try:
+                event_id = await self.store.insert(row, actor_id=0, action='discover')
+            except database.aiosqlite.IntegrityError:
+                dup_skipped += 1
+                EVENTS_DISCOVERY_CANDIDATES.labels(outcome='dup').inc()
+                continue
+            EVENTS_SUBMISSIONS.labels(provenance='ai').inc()
+            EVENTS_DISCOVERY_CANDIDATES.labels(outcome='queued').inc()
+            event = await self.store.get(event_id)
+            card_ai = ai_rel if ai_rel is not None else ('unavailable' if ai_enabled else None)
+            msg_id = await self._send_review_card(event, ai_relevance=card_ai, near_duplicates=near_dups)
+            if msg_id:
+                await self.store.set_review_message(event_id, msg_id)
+            queued += 1
+
+        total_candidates = len(report.candidates) + report.invalid_count
+        await self.store.finish_discovery_run(
+            run_id,
+            fetched_bytes=report.fetched_bytes,
+            candidates=total_candidates,
+            queued=queued,
+            dup_skipped=dup_skipped,
+            offtopic_skipped=offtopic_skipped,
+        )
+        return {
+            'fetched_bytes': report.fetched_bytes,
+            'candidates': total_candidates,
+            'queued': queued,
+            'dup_skipped': dup_skipped,
+            'offtopic_skipped': offtopic_skipped,
+            'invalid': report.invalid_count,
+            'error': None,
+        }
+
+    async def run_discovery(
+        self,
+        today: Optional[date] = None,
+        *,
+        session=None,
+        source: Optional[str] = None,
+        sources=None,
+        ai_manager=None,
+        resolver=None,
+    ) -> dict:
+        """Run Hacker Tracker first, then enabled discovery_sources.json sources
+        (or a single named source), persisting every run to event_discovery_runs
+        and enforcing EVENTS_DISCOVERY_MAX_QUEUE. Never raises."""
         today = today or self.today()
         result = dict(self.EMPTY_DISCOVERY)
         guild_id = await self._target_guild_id()
         if guild_id is None:
-            logger.warning('Hacker Tracker: no events channel guild resolved; discovery skipped')
-            EVENTS_DISCOVERY.labels(source='hackertracker', outcome='no_guild').inc()
+            logger.warning('Discovery: no events channel guild resolved; discovery skipped')
+            EVENTS_DISCOVERY.labels(source=source or 'hackertracker', outcome='no_guild').inc()
+            result['error'] = 'No events channel guild resolved; discovery skipped.'
             return result
-        own_session = session is None
-        if own_session:
-            session = client_session(timeout=aiohttp.ClientTimeout(total=20),
-                                     headers={'Accept': 'application/json'})
-        try:
-            confs, source = await hackertracker.fetch_or_cache(session, self.discovery_cache_path())
-        except hackertracker.HackerTrackerError as e:
-            logger.warning('Hacker Tracker: discovery failed: %s', e)
-            EVENTS_DISCOVERY.labels(source='hackertracker', outcome='failed').inc()
-            return result
-        finally:
+
+        selected = (source or '').strip().lower() or None
+        all_sources = self._discovery_sources() if sources is None else tuple(sources)
+        run_ht = selected in (None, 'hackertracker')
+        if selected is None:
+            agg_sources = [s for s in all_sources if s.enabled]
+        elif selected == 'hackertracker':
+            agg_sources = []
+        else:
+            agg_sources = [s for s in all_sources if s.key == selected]
+            if not agg_sources:
+                result['error'] = f'Unknown discovery source: {selected}'
+                return result
+            result['source'] = selected
+
+        max_queue = self.cfg.discovery_max_queue
+        queued_total = 0
+
+        if run_ht:
+            ht_run_id = await self.store.record_discovery_run('hackertracker')
+            own_session = session is None
+            ht_session = session
             if own_session:
-                await session.close()
-        result['source'] = source
-        result['fetched'] = len(confs)
-        EVENTS_DISCOVERY.labels(source='hackertracker', outcome=source).inc()
-        for conf in confs:
-            if conf.hidden or conf.end_date < today:
-                result['skipped'] += 1
-                continue
-            outcome = await self._reconcile_conference(conf, guild_id, today)
-            result[outcome] += 1
+                ht_session = client_session(timeout=aiohttp.ClientTimeout(total=20),
+                                            headers={'Accept': 'application/json'})
+            confs = None
+            ht_source = 'failed'
+            ht_error = None
+            try:
+                confs, ht_source = await hackertracker.fetch_or_cache(ht_session, self.discovery_cache_path())
+            except hackertracker.HackerTrackerError as e:
+                logger.warning('Hacker Tracker: discovery failed: %s', e)
+                EVENTS_DISCOVERY.labels(source='hackertracker', outcome='failed').inc()
+                ht_error = str(e)
+            except Exception as e:
+                logger.exception('Hacker Tracker: unexpected discovery crash')
+                EVENTS_DISCOVERY.labels(source='hackertracker', outcome='failed').inc()
+                ht_error = f'{type(e).__name__}: {e}'
+            finally:
+                if own_session and ht_session is not None:
+                    await ht_session.close()
+            if confs is not None:
+                result['source'] = ht_source
+                result['fetched'] = len(confs)
+                EVENTS_DISCOVERY.labels(source='hackertracker', outcome=ht_source).inc()
+                try:
+                    for conf in confs:
+                        if conf.hidden or conf.end_date < today:
+                            result['skipped'] += 1
+                            continue
+                        outcome = await self._reconcile_conference(
+                            conf,
+                            guild_id,
+                            today,
+                            can_queue=(queued_total < max_queue),
+                            ai_manager=ai_manager,
+                        )
+                        result[outcome] += 1
+                        if outcome == 'new':
+                            queued_total += 1
+                except Exception as e:
+                    logger.exception('Hacker Tracker: conference reconciliation failed')
+                    ht_error = f'{type(e).__name__}: {e}'
+                await self.store.finish_discovery_run(
+                    ht_run_id,
+                    candidates=result['fetched'],
+                    queued=result['new'],
+                    dup_skipped=result['linked'] + result['skipped'],
+                    error=ht_error,
+                )
+            else:
+                await self.store.finish_discovery_run(ht_run_id, error=ht_error)
+
+        if agg_sources:
+            agg_results: dict[str, dict] = {}
+            for src in agg_sources:
+                remaining = max(0, max_queue - queued_total)
+                if remaining <= 0:
+                    logger.info(
+                        'Discovery queue cap (%d) reached; skipping remaining source %s',
+                        max_queue, src.key,
+                    )
+                    break
+                src_summary = await self._run_aggregator_source(
+                    src,
+                    guild_id=guild_id,
+                    today=today,
+                    remaining_quota=remaining,
+                    session=session,
+                    ai_manager=ai_manager,
+                    resolver=resolver,
+                )
+                agg_results[src.key] = src_summary
+                queued_total += src_summary['queued']
+            result['aggregators'] = agg_results
+            result['queued'] = queued_total
+
         EVENTS_PENDING.set(await self.store.pending_count())
-        logger.info('Hacker Tracker discovery for %s: %s', today, result)
+        logger.info('Events discovery for %s: %s', today, result)
         return result
 
-    async def _reconcile_conference(self, conf, guild_id: int, today: date) -> str:
+    async def _reconcile_conference(
+        self,
+        conf,
+        guild_id: int,
+        today: date,
+        *,
+        can_queue: bool = True,
+        ai_manager=None,
+    ) -> str:
         """One conference against the table. Returns the counter to bump:
         'new', 'linked', 'mismatches' or 'skipped'."""
         row = hackertracker.conference_to_event(conf, guild_id=guild_id, regions=self.regions)
@@ -1365,13 +1937,23 @@ class Events(commands.Cog):
                         await self.refresh_card(linked)
                     return 'linked'
                 return 'skipped'
+            if not can_queue:
+                return 'skipped'
+            ai_rel, near_dups, ai_enabled = await self._triage_candidate(
+                guild_id, row, ai_manager=ai_manager
+            )
+            row['ai_relevance'] = ai_rel
             try:
                 event_id = await self.store.insert(row, actor_id=0, action='discover')
             except database.aiosqlite.IntegrityError:
                 return 'skipped'
             EVENTS_SUBMISSIONS.labels(provenance='hackertracker').inc()
+            EVENTS_DISCOVERY_CANDIDATES.labels(outcome='queued').inc()
             event = await self.store.get(event_id)
-            message_id = await self.post_review_card(event)
+            card_ai = ai_rel if ai_rel is not None else ('unavailable' if ai_enabled else None)
+            message_id = await self._send_review_card(
+                event, ai_relevance=card_ai, near_duplicates=near_dups
+            )
             if message_id:
                 await self.store.set_review_message(event_id, message_id)
             return 'new'
@@ -1559,16 +2141,38 @@ class Events(commands.Cog):
         if self.cfg.review_channel_id:
             lines.append(self._posting_line('review posting', review_channel, interaction.guild.me,
                                             'the review channel'))
-        await self._reply(interaction, '\n'.join(lines))
+        recent_runs = await self.store.recent_discovery_runs(limit=5)
+        if recent_runs:
+            lines.append('recent discovery:')
+            for run in recent_runs:
+                err_part = f", error={clean_single_line(run['error'])[:80]}" if run.get('error') else ''
+                lines.append(
+                    f"- {run['source_key']}: queued={run['queued']}, dup={run['dup_skipped']}, "
+                    f"offtopic={run['offtopic_skipped']}{err_part}"
+                )
+        else:
+            lines.append('recent discovery: none')
+        await self._reply(interaction, '\n'.join(lines)[:1990])
 
-    @events.command(name='discover', description='Read Hacker Tracker now and queue new cons for review')
+    @events.command(name='discover', description='Run Con Recon discovery now (all sources or one named source)')
+    @app_commands.describe(source='Optional: run only this source (e.g. hackertracker, infosecmap, bsides)')
+    @app_commands.autocomplete(source=_source_autocomplete)
     @app_commands.checks.has_permissions(moderate_members=True)
-    async def events_discover(self, interaction: discord.Interaction):
+    async def events_discover(self, interaction: discord.Interaction, source: Optional[str] = None):
         if await self._refuse_if_off(interaction):
             return
         if not self._is_mod(interaction):
             await self._reply(interaction, MOD_ONLY_TEXT)
             return
+        selected = (source or '').strip().lower() or None
+        if selected is not None:
+            valid_keys = ['hackertracker'] + [s.key for s in self._discovery_sources()]
+            if selected not in valid_keys:
+                await self._reply(
+                    interaction,
+                    f"Unknown discovery source '{selected}'. Valid sources: {', '.join(valid_keys)}.",
+                )
+                return
         now_mono = self._monotonic()
         last = self._discover_last_run.get(interaction.guild_id)
         if last is not None:
@@ -1577,21 +2181,36 @@ class Events(commands.Cog):
                 mins = (remaining + 59) // 60
                 await self._reply(
                     interaction,
-                    f'Hacker Tracker discovery was run recently. Try again in about {mins} minute(s).',
+                    f'Discovery was run recently. Try again in about {mins} minute(s).',
                 )
                 return
         self._discover_last_run[interaction.guild_id] = now_mono
         await interaction.response.defer(ephemeral=True, thinking=True)
         try:
-            result = await self.run_discovery()
+            result = await self.run_discovery(source=selected)
         except Exception:
-            logger.exception('Hacker Tracker discovery failed')
-            await self._reply(interaction, 'Hacker Tracker discovery failed; check the bot log.')
+            logger.exception('Discovery failed')
+            await self._reply(interaction, 'Discovery failed; check the bot log.')
             return
-        await self._reply(interaction,
-                          f"Hacker Tracker ({result['source']}): fetched {result['fetched']}, new: {result['new']}, "
-                          f"linked: {result['linked']}, date mismatches: {result['mismatches']}, "
-                          f"skipped: {result['skipped']}.")
+        if result.get('error'):
+            await self._reply(interaction, result['error'])
+            return
+        parts = []
+        if selected in (None, 'hackertracker'):
+            parts.append(
+                f"Hacker Tracker ({result['source']}): fetched {result['fetched']}, new: {result['new']}, "
+                f"linked: {result['linked']}, date mismatches: {result['mismatches']}, "
+                f"skipped: {result['skipped']}."
+            )
+        for key, agg in (result.get('aggregators') or {}).items():
+            if agg.get('error'):
+                parts.append(f"{key}: error ({clean_single_line(agg['error'])[:100]})")
+            else:
+                parts.append(
+                    f"{key}: queued {agg['queued']}, dup {agg['dup_skipped']}, "
+                    f"offtopic {agg['offtopic_skipped']}, invalid {agg['invalid']}"
+                )
+        await self._reply(interaction, '\n'.join(parts)[:1990] if parts else 'Discovery complete.')
 
     @events.command(name='approve', description='Approve a pending event by id')
     @app_commands.checks.has_permissions(moderate_members=True)

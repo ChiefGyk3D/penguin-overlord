@@ -396,3 +396,39 @@ def test_location_deduplicates_matching_city_and_area(regions):
                           regions) == 'Singapore (national)'
     assert cards.location(event(city='Ohio', region_code='US-OH', country_code='US', scope='regional'),
                           regions) == 'Ohio'
+
+
+def test_review_card_displays_ai_triage_and_near_duplicate_warning(regions):
+    from utils.events_logic import NearDuplicate
+    dup = NearDuplicate(
+        event_id=9,
+        title='BSides San Francisco 2027',
+        start_date='2027-03-20',
+        end_date='2027-03-21',
+        status='approved',
+        score=1.0,
+        reason='canonical title match',
+        ai_verdict='same',
+    )
+    embed = cards.review_card(
+        event(id=44, title='BSidesSF 2027', status='pending', ai_relevance='relevant'),
+        regions,
+        provenance_line='Discovered from infosecmap',
+        near_duplicates=[dup],
+    )
+    fields = {f.name: f.value for f in embed.fields}
+    assert fields['AI triage'] == 'Relevant'
+    assert 'Possible duplicate of #9 (BSides San Francisco 2027, Mar 20 to 21, 2027) [approved] [AI: same]' in (
+        fields['Possible duplicate']
+    )
+    blob = (embed.title or '') + (embed.description or '') + ''.join(f.value for f in embed.fields)
+    assert '\u2014' not in blob and '\u2013' not in blob
+
+    unavail = cards.review_card(
+        event(id=45, status='pending'),
+        regions,
+        provenance_line='Submitted by <@42>',
+        ai_relevance='unavailable',
+    )
+    unavail_fields = {f.name: f.value for f in unavail.fields}
+    assert unavail_fields['AI triage'] == 'AI unavailable'

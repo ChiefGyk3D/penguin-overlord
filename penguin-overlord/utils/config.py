@@ -366,6 +366,7 @@ class EventsConfig:
     pending_expire_days: int = 30
     discovery_enabled: bool = False
     verify_enabled: bool = False
+    discovery_max_queue: int = 10
     fetch_max_bytes: int = 524288
 
 
@@ -929,6 +930,7 @@ def _load_events(r: _Reader) -> EventsConfig:
         pending_expire_days=r.int('EVENTS_PENDING_EXPIRE_DAYS', 30, minimum=1),
         discovery_enabled=r.bool('EVENTS_DISCOVERY_ENABLED', False),
         verify_enabled=r.bool('EVENTS_VERIFY_ENABLED', False),
+        discovery_max_queue=r.int('EVENTS_DISCOVERY_MAX_QUEUE', 10, minimum=1, maximum=100),
         fetch_max_bytes=r.int('EVENTS_FETCH_MAX_BYTES', 524288, minimum=16384, maximum=5242880),
     )
 

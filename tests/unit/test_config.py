@@ -475,9 +475,18 @@ def test_events_discovery_flag_defaults_off_and_parses():
 def test_events_verify_and_fetch_max_bytes_defaults_and_bounds():
     events = _load().events
     assert events.verify_enabled is False
+    assert events.discovery_max_queue == 10
     assert events.fetch_max_bytes == 524288
-    custom = _load(EVENTS_VERIFY_ENABLED='true', EVENTS_FETCH_MAX_BYTES='262144').events
-    assert custom.verify_enabled is True and custom.fetch_max_bytes == 262144
+    custom = _load(
+        EVENTS_VERIFY_ENABLED='true',
+        EVENTS_DISCOVERY_MAX_QUEUE='25',
+        EVENTS_FETCH_MAX_BYTES='262144',
+    ).events
+    assert custom.verify_enabled is True
+    assert custom.discovery_max_queue == 25
+    assert custom.fetch_max_bytes == 262144
+    assert 'EVENTS_DISCOVERY_MAX_QUEUE' in _problems(EVENTS_DISCOVERY_MAX_QUEUE='0')
+    assert 'EVENTS_DISCOVERY_MAX_QUEUE' in _problems(EVENTS_DISCOVERY_MAX_QUEUE='101')
     assert 'EVENTS_FETCH_MAX_BYTES' in _problems(EVENTS_FETCH_MAX_BYTES='1024')
     assert 'EVENTS_FETCH_MAX_BYTES' in _problems(EVENTS_FETCH_MAX_BYTES='99999999')
     assert 'EVENTS_FETCH_MAX_BYTES' in _problems(EVENTS_FETCH_MAX_BYTES='big')
@@ -487,6 +496,9 @@ def test_events_discovery_metric_exists():
     from utils import metrics
     assert hasattr(metrics, 'EVENTS_DISCOVERY')
     metrics.EVENTS_DISCOVERY.labels(source='hackertracker', outcome='live').inc()
+    assert hasattr(metrics, 'EVENTS_DISCOVERY_CANDIDATES')
+    for outcome in ('queued', 'dup', 'offtopic', 'invalid'):
+        metrics.EVENTS_DISCOVERY_CANDIDATES.labels(outcome=outcome).inc()
 
 
 # ---------------------------------------------------------------------------

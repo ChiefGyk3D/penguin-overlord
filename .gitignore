@@ -50,6 +50,7 @@ Thumbs.db
 # Bot specific — runtime state must never be committed, but keep *.example.json templates
 bot_data/
 data/
+!tests/data/
 penguin-overlord/data/*
 !penguin-overlord/data/*.example.json
 

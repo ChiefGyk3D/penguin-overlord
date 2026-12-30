@@ -74,6 +74,8 @@ if METRICS_ENABLED and PROMETHEUS_AVAILABLE:
     EVENTS_PENDING = Gauge('penguin_events_pending', 'Event submissions awaiting a moderator')
     EVENTS_DISCOVERY = Counter('penguin_events_discovery_total', 'Discovery runs by source and outcome',
                                ['source', 'outcome'])
+    EVENTS_DISCOVERY_CANDIDATES = Counter('penguin_events_discovery_candidates_total',
+                                          'Discovery candidates by outcome', ['outcome'])
     GEMINI_REQUESTS = Counter('penguin_gemini_requests_total', 'Remote Gemini API requests by key and outcome',
                               ['key_id', 'outcome'])
     GEMINI_QUOTA_REMAINING = Gauge('penguin_gemini_quota_remaining',
@@ -86,7 +88,7 @@ else:
 
     EVENTS_SUBMISSIONS = EVENTS_DECISIONS = EVENTS_REMINDERS = _NoopMetric()
     EVENTS_POST_ERRORS = EVENTS_ROLE_MISSING = EVENTS_PENDING = _NoopMetric()
-    EVENTS_DISCOVERY = _NoopMetric()
+    EVENTS_DISCOVERY = EVENTS_DISCOVERY_CANDIDATES = _NoopMetric()
     GEMINI_REQUESTS = GEMINI_QUOTA_REMAINING = _NoopMetric()
 
 

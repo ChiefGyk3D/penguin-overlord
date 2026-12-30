@@ -16,7 +16,7 @@ from collections.abc import Sequence
 from datetime import date, datetime, timedelta, timezone
 
 from utils.database import ModerationDatabase
-from utils.events_logic import fingerprint
+from utils.events_logic import clean_single_line, fingerprint, strip_inferred_location_note
 
 logger = logging.getLogger(__name__)
 
@@ -37,6 +37,11 @@ PROPOSAL_APPLY_COLUMNS = frozenset((
     'country_code', 'scope', 'url', 'topic', 'cfp_url', 'cfp_close_date',
     'ticket_url',
 ))
+
+# Columns a moderator-applied merge may backfill on a target event when empty.
+MERGE_BACKFILL_COLUMNS = (
+    'url', 'cfp_url', 'cfp_close_date', 'ticket_url', 'source_url', 'source_note',
+)
 
 PROPOSAL_META_KEYS = frozenset(('_source', '_source_url'))
 
@@ -138,6 +143,90 @@ class EventsStore:
             'SELECT * FROM events WHERE guild_id = ? AND fingerprint = ?', (guild_id, fingerprint))
         row = await cursor.fetchone()
         return dict(row) if row else None
+
+    async def list_candidates_for_dedupe(self, guild_id: int, *, year: int) -> list[dict]:
+        """Non-retired events in *guild_id* starting in *year* for fuzzy near-dup checks."""
+        start_min = f'{year:04d}-01-01'
+        start_max = f'{year:04d}-12-31'
+        cursor = await self._conn.execute(
+            """SELECT * FROM events
+               WHERE guild_id = ?
+                 AND status IN ('approved', 'pending', 'rejected', 'cancelled')
+                 AND start_date >= ? AND start_date <= ?
+               ORDER BY id ASC""",
+            (guild_id, start_min, start_max),
+        )
+        return [dict(r) for r in await cursor.fetchall()]
+
+    async def merge_into_existing(
+        self,
+        pending_id: int,
+        target_id: int,
+        *,
+        moderator_id: int,
+    ) -> tuple[bool, dict | None, dict | None]:
+        """Atomically merge a pending near-duplicate into an existing target event.
+
+        Backfills empty metadata URLs/source fields on the target without
+        overwriting existing approved values, marks the pending row rejected
+        with reason 'Merged into #<target_id>', and writes merge audit rows on
+        both events in one transaction.
+        """
+        if pending_id == target_id:
+            return False, None, None
+        async with self.db.lock:
+            pending = await self._get_unlocked(pending_id)
+            target = await self._get_unlocked(target_id)
+            if pending is None or target is None:
+                return False, pending, target
+            if pending['guild_id'] != target['guild_id']:
+                return False, pending, target
+            if pending['status'] != 'pending' or target['status'] not in ('approved', 'pending'):
+                return False, pending, target
+            now = _utcnow()
+            reason = f'Merged into #{target_id}'
+            try:
+                upd = await self._conn.execute(
+                    """UPDATE events
+                       SET status = 'rejected', decided_by = ?, decided_at = ?,
+                           reject_reason = ?, updated_at = ?
+                       WHERE id = ? AND status = 'pending'""",
+                    (moderator_id, now, reason, now, pending_id),
+                )
+                if upd.rowcount == 0:
+                    await self._conn.rollback()
+                    return False, await self._get_unlocked(pending_id), target
+
+                backfill = {}
+                for col in MERGE_BACKFILL_COLUMNS:
+                    if not target.get(col) and pending.get(col):
+                        val = pending[col]
+                        if col == 'source_note':
+                            val = strip_inferred_location_note(val)
+                        if val:
+                            backfill[col] = val
+                if backfill:
+                    backfill['updated_at'] = now
+                    assignments = ', '.join(f'{col} = ?' for col in backfill)
+                    await self._conn.execute(
+                        f'UPDATE events SET {assignments} WHERE id = ?',  # noqa: S608  # columns from MERGE_BACKFILL_COLUMNS + updated_at
+                        (*backfill.values(), target_id),
+                    )
+                after_pending = await self._get_unlocked(pending_id)
+                after_target = await self._get_unlocked(target_id)
+                await self._audit_unlocked(pending_id, moderator_id, 'merge', pending, after_pending)
+                await self._audit_unlocked(
+                    target_id,
+                    moderator_id,
+                    'merge',
+                    target,
+                    {**(after_target or target), '_merged_from': pending_id},
+                )
+                await self._conn.commit()
+            except BaseException:
+                await self._conn.rollback()
+                raise
+        return True, after_pending, after_target
 
     async def find_source_note(self, guild_id: int, note: str) -> dict | None:
         """The row a discovery source already produced for this guild
@@ -601,6 +690,13 @@ class EventsStore:
             out['proposed'] = {}
         return out
 
+    async def has_open_proposal(self, event_id: int) -> bool:
+        cursor = await self._conn.execute(
+            "SELECT 1 FROM event_proposals WHERE event_id = ? AND status = 'open' LIMIT 1",
+            (event_id,),
+        )
+        return await cursor.fetchone() is not None
+
     async def get_proposal(self, proposal_id: int) -> dict | None:
         cursor = await self._conn.execute('SELECT * FROM event_proposals WHERE id = ?', (proposal_id,))
         row = await cursor.fetchone()
@@ -790,3 +886,80 @@ class EventsStore:
                 "DELETE FROM events WHERE status = 'rejected' AND decided_at < ?", (cutoff_iso,))
             await self._conn.commit()
             return cursor.rowcount
+
+    # -- discovery run history ----------------------------------------------
+
+    async def record_discovery_run(
+        self,
+        source_key: str,
+        *,
+        key_id: str | None = None,
+        started_at: str | None = None,
+    ) -> int:
+        """Insert a started row in event_discovery_runs and return its id."""
+        now = started_at or _utcnow()
+        async with self.db.lock:
+            cursor = await self._conn.execute(
+                """INSERT INTO event_discovery_runs (source_key, started_at, key_id)
+                   VALUES (?, ?, ?)""",
+                (clean_single_line(source_key)[:64], now, key_id),
+            )
+            await self._conn.commit()
+            return cursor.lastrowid
+
+    async def finish_discovery_run(
+        self,
+        run_id: int,
+        *,
+        fetched_bytes: int = 0,
+        candidates: int = 0,
+        queued: int = 0,
+        dup_skipped: int = 0,
+        offtopic_skipped: int = 0,
+        key_id: str | None = None,
+        error: str | None = None,
+        finished_at: str | None = None,
+    ) -> dict | None:
+        """Finalize an event_discovery_runs row with counts and optional error."""
+        done_at = finished_at or _utcnow()
+        clean_err = clean_single_line(error)[:500] if error else None
+        async with self.db.lock:
+            await self._conn.execute(
+                """UPDATE event_discovery_runs
+                   SET finished_at = ?,
+                       key_id = COALESCE(?, key_id),
+                       fetched_bytes = ?,
+                       candidates = ?,
+                       queued = ?,
+                       dup_skipped = ?,
+                       offtopic_skipped = ?,
+                       error = ?
+                   WHERE id = ?""",
+                (
+                    done_at,
+                    key_id,
+                    max(0, int(fetched_bytes)),
+                    max(0, int(candidates)),
+                    max(0, int(queued)),
+                    max(0, int(dup_skipped)),
+                    max(0, int(offtopic_skipped)),
+                    clean_err,
+                    run_id,
+                ),
+            )
+            await self._conn.commit()
+            cur = await self._conn.execute(
+                'SELECT * FROM event_discovery_runs WHERE id = ?',
+                (run_id,),
+            )
+            row = await cur.fetchone()
+            return dict(row) if row else None
+
+    async def recent_discovery_runs(self, limit: int = 5) -> list[dict]:
+        """Most recent discovery runs, newest first."""
+        capped = max(1, min(int(limit), 50))
+        cursor = await self._conn.execute(
+            'SELECT * FROM event_discovery_runs ORDER BY id DESC LIMIT ?',
+            (capped,),
+        )
+        return [dict(r) for r in await cursor.fetchall()]

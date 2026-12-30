@@ -1,0 +1,38 @@
+{
+  "source_key": "foss_events",
+  "today": "2027-01-15",
+  "content_type": "text/html; charset=utf-8",
+  "html": "<!doctype html><html><head><script type=\"application/ld+json\">[{\"@context\":\"https://schema.org\",\"@type\":\"Event\",\"name\":\"FOSDEM 2027\",\"startDate\":\"2027-02-06\",\"endDate\":\"2027-02-07\",\"url\":\"https://fosdem.org\",\"location\":{\"@type\":\"Place\",\"address\":{\"@type\":\"PostalAddress\",\"addressLocality\":\"Brussels\",\"addressCountry\":\"BE\"}}},{\"@context\":\"https://schema.org\",\"@type\":\"Event\",\"name\":\"FOSS Brazil 2027\",\"startDate\":\"2027-07-10\",\"endDate\":\"2027-07-11\",\"url\":\"https://fossbr.example.br\",\"location\":{\"@type\":\"Place\",\"address\":{\"@type\":\"PostalAddress\",\"addressLocality\":\"Sao Paulo\",\"addressCountry\":\"BR\"}}}]</script></head><body><article><a href=\"https://www.socallinuxexpo.org\">SCaLE 24x</a> | <time datetime=\"2027-03-04\">Mar 4</time> to <time datetime=\"2027-03-07\">Mar 7, 2027</time> | Pasadena, CA, US</article><article><a href=\"https://allthingsopen.org\">All Things Open 2027</a> | Oct 17-19, 2027 | Raleigh, NC</article></body></html>",
+  "expected": [
+    {
+      "title": "FOSDEM 2027",
+      "start_date": "2027-02-06",
+      "end_date": "2027-02-07",
+      "city": "Brussels",
+      "region_code": null,
+      "country_code": "BE",
+      "url": "https://fosdem.org",
+      "topic": "foss"
+    },
+    {
+      "title": "SCaLE 24x",
+      "start_date": "2027-03-04",
+      "end_date": "2027-03-07",
+      "city": "Pasadena",
+      "region_code": "US-CA",
+      "country_code": "US",
+      "url": "https://www.socallinuxexpo.org",
+      "topic": "foss"
+    },
+    {
+      "title": "All Things Open 2027",
+      "start_date": "2027-10-17",
+      "end_date": "2027-10-19",
+      "city": "Raleigh",
+      "region_code": "US-NC",
+      "country_code": "US",
+      "url": "https://allthingsopen.org",
+      "topic": "foss"
+    }
+  ]
+}

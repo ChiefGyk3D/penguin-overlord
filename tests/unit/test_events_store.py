@@ -653,3 +653,102 @@ async def test_decide_proposal_refuses_inactive_event_and_rolls_back_on_failure(
     decided, prop, row = await store.decide_proposal(pid, 'apply', actor_id=7)
     assert decided is False and prop['status'] == 'open' and row['status'] == 'cancelled'
     assert row['start_date'] == '2026-10-01'
+
+
+# -- discovery runs & fuzzy merge (#291) --------------------------------------
+
+async def test_discovery_runs_persistence_and_recent_ordering(store):
+    ids = []
+    for idx, src in enumerate(('hackertracker', 'infosecmap', 'bsides', 'arrl_hamfests', 'foss_events', 'extra')):
+        rid = await store.record_discovery_run(src, key_id='abcd1234' if idx == 5 else None)
+        await store.finish_discovery_run(
+            rid,
+            fetched_bytes=1000 * (idx + 1),
+            candidates=10 + idx,
+            queued=idx,
+            dup_skipped=2,
+            offtopic_skipped=1 if idx % 2 else 0,
+            error='HTTP 503\nService Unavailable' if idx == 4 else None,
+        )
+        ids.append(rid)
+
+    recent = await store.recent_discovery_runs(limit=5)
+    assert len(recent) == 5
+    assert [r['id'] for r in recent] == list(reversed(ids[-5:]))
+    assert recent[0]['source_key'] == 'extra' and recent[0]['key_id'] == 'abcd1234'
+    assert recent[1]['source_key'] == 'foss_events'
+    assert recent[1]['error'] == 'HTTP 503 Service Unavailable'
+    assert recent[1]['fetched_bytes'] == 5000 and recent[1]['queued'] == 4
+
+
+async def test_merge_into_existing_backfills_missing_metadata_and_audits(store):
+    target_id = await store.insert(
+        event(title='BSides San Francisco 2027', fingerprint='bsides san francisco:2027',
+              start_date='2027-03-20', end_date='2027-03-21', status='approved',
+              url='https://bsidessf.org', cfp_url=None, ticket_url=None),
+        actor_id=0, action='import',
+    )
+    pending_id = await store.insert(
+        event(title='BSidesSF 2027', fingerprint='bsidessf:2027',
+              start_date='2027-03-20', end_date='2027-03-21', status='pending',
+              provenance='ai', url='https://other.example.org',
+              cfp_url='https://bsidessf.org/cfp', cfp_close_date='2027-01-15',
+              ticket_url='https://bsidessf.org/tickets',
+              source_url='https://infosecmap.com/', source_note='discovery:infosecmap'),
+        actor_id=0, action='discover',
+    )
+
+    cands = await store.list_candidates_for_dedupe(1, year=2027)
+    assert {r['id'] for r in cands} == {target_id, pending_id}
+
+    merged, after_pending, after_target = await store.merge_into_existing(
+        pending_id, target_id, moderator_id=77
+    )
+    assert merged is True
+    assert after_pending['status'] == 'rejected'
+    assert after_pending['reject_reason'] == f'Merged into #{target_id}'
+    # Existing target URL is preserved while empty CFP/ticket/source fields are backfilled.
+    assert after_target['url'] == 'https://bsidessf.org'
+    assert after_target['cfp_url'] == 'https://bsidessf.org/cfp'
+    assert after_target['cfp_close_date'] == '2027-01-15'
+    assert after_target['ticket_url'] == 'https://bsidessf.org/tickets'
+    assert (await store.audit_rows(pending_id))[-1]['action'] == 'merge'
+    assert (await store.audit_rows(target_id))[-1]['action'] == 'merge'
+
+    # Second merge attempt is a clean no-op.
+    merged_again, _, _ = await store.merge_into_existing(pending_id, target_id, moderator_id=77)
+    assert merged_again is False
+
+
+async def test_merge_refuses_rejected_or_cancelled_target_and_strips_inferred_note(store):
+    rejected_target = await store.insert(
+        event(title='Old Con', fingerprint='old con:2027', start_date='2027-05-01',
+              end_date='2027-05-01', status='rejected'),
+        actor_id=7, action='reject',
+    )
+    cancelled_target = await store.insert(
+        event(title='Can Con', fingerprint='can con:2027', start_date='2027-05-02',
+              end_date='2027-05-02', status='cancelled'),
+        actor_id=7, action='cancel',
+    )
+    approved_target = await store.insert(
+        event(title='Good Con', fingerprint='good con:2027', start_date='2027-05-03',
+              end_date='2027-05-03', status='approved', source_note=None),
+        actor_id=7, action='import',
+    )
+    pending_id = await store.insert(
+        event(title='Good Con Detroit', fingerprint='good con detroit:2027',
+              start_date='2027-05-03', end_date='2027-05-03', status='pending',
+              source_note='discovery:infosecmap | auto-inferred location - verify'),
+        actor_id=0, action='discover',
+    )
+
+    ok_rej, _, _ = await store.merge_into_existing(pending_id, rejected_target, moderator_id=77)
+    assert ok_rej is False
+    ok_can, _, _ = await store.merge_into_existing(pending_id, cancelled_target, moderator_id=77)
+    assert ok_can is False
+    assert (await store.get(pending_id))['status'] == 'pending'
+
+    ok_app, _, after_target = await store.merge_into_existing(pending_id, approved_target, moderator_id=77)
+    assert ok_app is True
+    assert after_target['source_note'] == 'discovery:infosecmap'

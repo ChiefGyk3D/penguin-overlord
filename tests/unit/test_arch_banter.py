@@ -157,12 +157,12 @@ def test_joke_banks_come_from_the_shipped_data(banter):
     assert list(banter.ARCH_JOKES) == list(load_roast_data("arch").fallback_jokes)
     assert list(banter.NIX_JOKES) == list(load_roast_data("nix").fallback_jokes)
     assert len(banter.HOUSE_JOKES) == 3
-    assert (len(banter.ARCH_JOKES), len(banter.NIX_JOKES)) == (149, 16)
+    assert (len(banter.ARCH_JOKES), len(banter.NIX_JOKES)) == (150, 60)
     assert banter.HOUSE_JOKE_CHANCE == 0.12
 
 
 def test_class_attributes_still_work_without_an_instance():
-    assert len(ArchBanter.ARCH_JOKES) == 149 and len(ArchBanter.HOUSE_JOKES) == 3
+    assert len(ArchBanter.ARCH_JOKES) == 150 and len(ArchBanter.HOUSE_JOKES) == 3
     assert ArchBanter.HOUSE_JOKE_CHANCE == 0.12
 
 
@@ -175,14 +175,14 @@ def test_operator_override_dir_replaces_the_joke_bank(monkeypatch, tmp_path):
     monkeypatch.setenv("DATA_DIR", str(tmp_path))
     cog = ArchBanter(bot=bot_with_config(ARCH_BANTER_DATA_DIR=str(tmp_path / "ov")))
     assert list(cog.NIX_JOKES) == ["override nix joke"]
-    assert len(cog.ARCH_JOKES) == 149  # no arch override: shipped
+    assert len(cog.ARCH_JOKES) == 150  # no arch override: shipped
 
 
 def test_invalid_override_keeps_the_shipped_bank(monkeypatch, tmp_path):
     (tmp_path / "nix.json").write_text("{ not json")
     monkeypatch.setenv("DATA_DIR", str(tmp_path))
     cog = ArchBanter(bot=bot_with_config(ARCH_BANTER_DATA_DIR=str(tmp_path)))
-    assert len(cog.NIX_JOKES) == 16
+    assert len(cog.NIX_JOKES) == 60
 
 
 async def test_stats_embed_still_counts_jokes(banter):
@@ -194,7 +194,7 @@ async def test_stats_embed_still_counts_jokes(banter):
     ctx = types.SimpleNamespace(send=send)
     await banter.arch_banter_stats.callback(banter, ctx)
     values = [f.value for f in sent[0].fields]
-    assert "149 unique roasts" in values
+    assert "150 unique roasts" in values
 
 
 async def test_roaster_gets_the_cogs_data_and_settings(monkeypatch, tmp_path):
@@ -547,3 +547,17 @@ def test_detect_distro_linear_time_on_4000_char_inputs(adversarial):
     assert detect_distro(adversarial) is None
     elapsed = time.monotonic() - start
     assert elapsed < 0.1, f"detect_distro took {elapsed:.3f}s on 4000-char input"
+
+
+async def test_override_fallback_blocks_deny_list_terms(monkeypatch, tmp_path):
+    import json
+    from tests.unit.test_roast_data import good
+
+    (tmp_path / "ov").mkdir()
+    (tmp_path / "ov" / "nix.json").write_text(json.dumps(good(fallback_jokes=["1488 📦"])))
+    monkeypatch.setenv("DATA_DIR", str(tmp_path))
+    cog = ArchBanter(bot=bot_with_config(ARCH_BANTER_DATA_DIR=str(tmp_path / "ov")))
+    cog.cooldown_seconds = 0
+    msg = make_message("finally installed NixOS", user_id=70)
+    await cog.on_message(msg)
+    assert msg.sent == []

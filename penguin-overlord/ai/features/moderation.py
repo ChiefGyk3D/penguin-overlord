@@ -22,6 +22,7 @@ import re
 from dataclasses import dataclass, field
 
 from ai.guardrails import (
+    OperatorListError,
     find_blocked_terms,
     find_injection_markers,
     sanitize_input,
@@ -629,7 +630,11 @@ class ModerationAnalyzer:
         """Analyze one message. Never raises; returns a ModerationResult."""
         # Hard deny-list first: a slur in chat is a hate_speech alert even if
         # the model is down or waffles.
-        denylist_hits = find_blocked_terms(message_content)
+        try:
+            denylist_hits = find_blocked_terms(message_content)
+        except OperatorListError as e:
+            logger.error(f"Moderation operator blocklist configuration error (using built-in deny-list only): {e}")
+            denylist_hits = find_blocked_terms(message_content, extra_terms=())
 
         safe_content = sanitize_input(message_content, max_length=1500)
         template_content = (

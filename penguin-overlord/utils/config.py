@@ -342,7 +342,7 @@ class BanterConfig:
     roast_recent: int = 12                   # accepted roasts remembered per distro
     roast_dup_threshold: float = 0.6         # token Jaccard at or above = duplicate
     roast_temperature: float = 0.85
-    roast_max_tokens: int = 80
+    roast_max_tokens: int = 110
 
 
 @dataclass(frozen=True)
@@ -858,7 +858,7 @@ def _load_banter(r: _Reader) -> BanterConfig:
         roast_recent=r.int('ARCH_BANTER_RECENT_ROASTS', 12, minimum=0, maximum=50),
         roast_dup_threshold=_ranged_float(r, 'ARCH_BANTER_DUP_THRESHOLD', 0.6, 0.0, 1.0, low_open=True),
         roast_temperature=_ranged_float(r, 'ARCH_BANTER_TEMPERATURE', 0.85, 0.0, 2.0),
-        roast_max_tokens=r.int('ARCH_BANTER_MAX_TOKENS', 80, minimum=16, maximum=400),
+        roast_max_tokens=r.int('ARCH_BANTER_MAX_TOKENS', 110, minimum=16, maximum=400),
     )
 
 

@@ -1404,3 +1404,25 @@ async def test_bot_target_joke_guidance_and_reply_context_forwarded(monkeypatch)
     assert "REPLYING TO 'TestBot [bot]': \"try me, my uptime is unbeaten\"" in second_prompt
     assert 'replying to bot TestBot [bot]' in second_prompt
     assert 'aimed at a bot, software, or' in manager.calls[1]['system_prompt']
+
+
+async def test_moderation_analyze_does_not_mislabel_safe_message_on_broken_blocklist(monkeypatch, tmp_path):
+    import os
+    from ai.features.moderation import ModerationAnalyzer
+
+    monkeypatch.setenv('DATA_DIR', str(tmp_path))
+    os.mkfifo(tmp_path / 'blocklist.txt')
+
+    class SafeManager:
+        ai_settings = None
+
+        async def generate(self, **kw):
+            return 'SAFE: true\nCATEGORY: safe\nCONFIDENCE: 0.99\nREASON: benign\nACTION: none\nPII: none'
+
+    analyzer = ModerationAnalyzer(SafeManager())
+    safe_result = await analyzer.analyze('hello world, nice linux setup', 'alice')
+    assert safe_result.is_safe is True and safe_result.category == 'safe'
+
+    # Built-in deny-list terms are still caught even when operator blocklist fails
+    slur_result = await analyzer.analyze('1488', 'mallory')
+    assert slur_result.is_safe is False and slur_result.category == 'hate_speech'

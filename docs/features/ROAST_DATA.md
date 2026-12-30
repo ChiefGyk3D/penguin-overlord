@@ -41,8 +41,9 @@ entries and files over 256 KiB are rejected with a clear error.
 Each `formats` entry is `{"name": ..., "instruction": ..., "max_length": ...}`.
 `instruction` is text added to the prompt for that format (empty is fine).
 `max_length` is optional and overrides the top-level limit for that format.
-The shipped files have one format, `one-liner`, so behaviour is unchanged
-until more are added.
+The shipped files define six formats (`one-liner`, `dry-diagnosis`,
+`patch-notes`, `mock-sympathy`, `support-ticket`, `overheard`) with
+per-format `max_length` overrides.
 
 ### Placeholders in `system_prompt`
 
@@ -96,7 +97,7 @@ Per roast, in code:
    posts a fallback joke.
 
 Other knobs: `ARCH_BANTER_TEMPERATURE` (default 0.85) and
-`ARCH_BANTER_MAX_TOKENS` (default 80). Each ring is per distro and lives in
+`ARCH_BANTER_MAX_TOKENS` (default 110). Each ring is per distro and lives in
 memory only.
 
 Context cost: the avoid block adds up to about a dozen short lines to the

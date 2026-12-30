@@ -41,14 +41,14 @@ _AVOID_ENTRY_CHARS = 200
 
 @dataclass(frozen=True)
 class RoastSettings:
-    """Knobs. Defaults reproduce the pre-rotation behaviour (0.85 / 80)."""
+    """Knobs for rotation, deduplication, and generation budget."""
 
     angles_per_call: int = 2
     angle_window: int = 6          # avoid angles used in the last N calls
     ring_size: int = 12            # accepted roasts remembered per distro
     dup_threshold: float = 0.6     # token Jaccard at or above this is a duplicate
     temperature: float = 0.85
-    max_tokens: int = 80
+    max_tokens: int = 110
     retry_temperature_step: float = 0.15
     exemplars_per_call: int = 3
     timeout: float = 15

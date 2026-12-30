@@ -1016,6 +1016,42 @@ def test_moderation_stays_off_without_watched_channels():
     assert cog.enabled is False
 
 
+async def test_broken_operator_lists_do_not_trigger_adjudication_or_hate_speech(monkeypatch, tmp_path):
+    import os
+
+    monkeypatch.setenv('DATA_DIR', str(tmp_path))
+    os.mkfifo(tmp_path / 'blocklist.txt')
+    os.mkfifo(tmp_path / 'dogwhistles.txt')
+
+    bot = bot_with_config(
+        MOD_ENABLED='true',
+        MOD_ALERT_CHANNEL_ID=str(ALERT_CHANNEL),
+        MOD_CHANNELS=str(WATCHED_CHANNEL),
+        MOD_MIN_MESSAGE_LENGTH='100',
+    )
+    cog = AIModeration(bot=bot)
+    adjudicate_calls = []
+
+    class StubAnalyzer:
+        async def analyze(self, *args, **kw):
+            raise AssertionError('short safe message should not trigger LLM analyze')
+
+        async def adjudicate(self, *args, **kw):
+            adjudicate_calls.append((args, kw))
+            return 'benign'
+
+    cog.analyzer = StubAnalyzer()
+    msg = types.SimpleNamespace(
+        id=999,
+        content='hello!',
+        author=types.SimpleNamespace(id=1234, bot=False, display_name='alice', name='alice'),
+        channel=types.SimpleNamespace(id=WATCHED_CHANNEL, name='general'),
+        guild=types.SimpleNamespace(id=1),
+    )
+    await cog._scan_message(msg, msg.content)
+    assert adjudicate_calls == []
+
+
 # -- automatic Discord moderator exemption -----------------------------------
 
 def _make_member_message(content='hello there friends', *,

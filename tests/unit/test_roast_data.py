@@ -308,7 +308,11 @@ def test_render_does_not_reexpand_placeholders_inside_inserted_text():
 def test_shipped_files_validate(distro):
     data = load_roast_data(distro)
     assert len(data.angles) >= 5 and len(data.fallback_jokes) >= 5
-    assert [f.name for f in data.formats] == ['one-liner']
+    assert {f.name: f.max_length for f in data.formats} == {
+        'one-liner': 145, 'dry-diagnosis': 175, 'patch-notes': 170,
+        'mock-sympathy': 165, 'support-ticket': 175, 'overheard': 170,
+    }
+    assert all(f.instruction.strip() for f in data.formats)
     assert '{angles}' in data.system_prompt
 
 
@@ -318,11 +322,12 @@ def test_shipped_house_jokes_stay_in_the_arch_file():
     assert nix.house_jokes is None
 
 
-def test_shipped_files_are_verbatim_moves():
-    # counts of the pre-refactor inline lists (149 Arch, 16 Nix, 10 and 11 angles)
+def test_shipped_files_have_upgraded_banks_and_prompts():
     arch, nix = load_roast_data('arch'), load_roast_data('nix')
-    assert (len(arch.fallback_jokes), len(nix.fallback_jokes)) == (149, 16)
-    assert (len(arch.angles), len(nix.angles)) == (10, 11)
+    assert (len(arch.fallback_jokes), len(nix.fallback_jokes)) == (150, 60)
+    assert (len(arch.angles), len(nix.angles)) == (32, 32)
+    assert (len(arch.exemplars), len(nix.exemplars)) == (12, 12)
+    assert len(arch.banned_phrases) >= 40 and len(nix.banned_phrases) >= 40
     assert 'no-shower' in arch.system_prompt and 'no-shower' not in nix.system_prompt
 
 
@@ -348,28 +353,28 @@ def test_valid_override_replaces_the_shipped_file_wholesale(tmp_path):
     assert data.fallback_jokes == ('joke one', 'joke two')
     assert data.house_jokes.jokes == ('house one',)       # from the override, not merged
     # arch has no override file: the shipped one is used silently
-    assert len(load_roast_data('arch', str(tmp_path)).fallback_jokes) == 149
+    assert len(load_roast_data('arch', str(tmp_path)).fallback_jokes) == 150
 
 
 def test_invalid_override_falls_back_with_a_warning(tmp_path, caplog):
     write(tmp_path / 'nix.json', good(angles=[]))
     with caplog.at_level(logging.WARNING, logger='ai.features.roast_loader'):
         data = load_roast_data('nix', str(tmp_path))
-    assert len(data.fallback_jokes) == 16
+    assert len(data.fallback_jokes) == 60
     assert any('nix.json' in r.message and r.levelno == logging.WARNING for r in caplog.records)
 
 
 def test_garbage_override_falls_back(tmp_path, caplog):
     write(tmp_path / 'arch.json', b'\xff\xff not json')
     with caplog.at_level(logging.WARNING, logger='ai.features.roast_loader'):
-        assert len(load_roast_data('arch', str(tmp_path)).fallback_jokes) == 149
+        assert len(load_roast_data('arch', str(tmp_path)).fallback_jokes) == 150
     assert caplog.records
 
 
 def test_oversize_override_falls_back_without_reading_it_all(tmp_path, caplog):
     write(tmp_path / 'arch.json', b' ' * (MAX_FILE_BYTES + 10))
     with caplog.at_level(logging.WARNING, logger='ai.features.roast_loader'):
-        assert len(load_roast_data('arch', str(tmp_path)).fallback_jokes) == 149
+        assert len(load_roast_data('arch', str(tmp_path)).fallback_jokes) == 150
     assert 'too large' in caplog.text
 
 
@@ -381,7 +386,7 @@ def test_symlinked_override_is_refused(tmp_path, caplog):
     os.symlink(real, link_dir / 'nix.json')
     with caplog.at_level(logging.WARNING, logger='ai.features.roast_loader'):
         data = load_roast_data('nix', str(link_dir))
-    assert len(data.fallback_jokes) == 16
+    assert len(data.fallback_jokes) == 60
     assert caplog.records
 
 
@@ -389,21 +394,21 @@ def test_fifo_override_does_not_hang(tmp_path, caplog):
     os.mkfifo(tmp_path / 'nix.json')
     with caplog.at_level(logging.WARNING, logger='ai.features.roast_loader'):
         data = load_roast_data('nix', str(tmp_path))
-    assert len(data.fallback_jokes) == 16
+    assert len(data.fallback_jokes) == 60
     assert 'not a regular file' in caplog.text
 
 
 def test_directory_in_place_of_file_falls_back(tmp_path, caplog):
     (tmp_path / 'nix.json').mkdir()
     with caplog.at_level(logging.WARNING, logger='ai.features.roast_loader'):
-        assert len(load_roast_data('nix', str(tmp_path)).fallback_jokes) == 16
+        assert len(load_roast_data('nix', str(tmp_path)).fallback_jokes) == 60
     assert 'not a regular file' in caplog.text
 
 
 def test_missing_override_dir_falls_back_with_a_warning(tmp_path, caplog):
     with caplog.at_level(logging.WARNING, logger='ai.features.roast_loader'):
         data = load_roast_data('nix', str(tmp_path / 'nope'))
-    assert len(data.fallback_jokes) == 16
+    assert len(data.fallback_jokes) == 60
     assert caplog.records
 
 

@@ -19,9 +19,12 @@ to every feature, roasting included.
 """
 
 import logging
+import os
 import re
+import stat
 import unicodedata
 from functools import lru_cache
+from itertools import groupby
 from pathlib import Path
 
 from utils.state import resolve_data_dir
@@ -293,22 +296,77 @@ _BOUNDARY_START = r'(?<![0-9a-z])'
 _BOUNDARY_END = r'(?![0-9a-z])'
 
 
-def _load_operator_blocklist() -> tuple:
-    """Optional operator-extended blocklist: one term per line, # comments."""
-    path = Path(resolve_data_dir()) / 'blocklist.txt'
+_MAX_OPERATOR_LIST_BYTES = 256 * 1024
+_MAX_OPERATOR_LIST_TERMS = 500
+_LIST_MISSING = object()
+_LIST_ERROR = object()
+
+
+class OperatorListError(RuntimeError):
+    """A configured operator blocklist or dog-whistle file could not be safely loaded."""
+
+
+def _read_regular_text(path: Path, max_bytes: int = _MAX_OPERATOR_LIST_BYTES):
+    """Read a small regular UTF-8 file without following symlinks or blocking on a FIFO.
+
+    Returns the file text, `_LIST_MISSING` when the optional file does not exist,
+    or `_LIST_ERROR` when the path exists but cannot be safely read.
+    """
+    flags = os.O_RDONLY | getattr(os, 'O_NOFOLLOW', 0) | getattr(os, 'O_NONBLOCK', 0)
     try:
-        if path.exists():
-            terms = []
-            for line in path.read_text(encoding='utf-8').splitlines():
-                line = line.strip().lower()
-                if line and not line.startswith('#'):
-                    terms.append(line)
-            if terms:
-                logger.info(f"Loaded {len(terms)} operator blocklist terms from {path}")
-            return tuple(terms)
+        fd = os.open(os.fspath(path), flags)
+    except FileNotFoundError:
+        return _LIST_MISSING
     except OSError as e:
-        logger.error(f"Could not read operator blocklist {path}: {e}")
-    return ()
+        logger.error(f"Could not open operator list {path}: {type(e).__name__}")
+        return _LIST_ERROR
+    try:
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            logger.warning(f"Refusing non-regular operator list {path}")
+            return _LIST_ERROR
+        chunks, total = [], 0
+        while total <= max_bytes:
+            chunk = os.read(fd, min(65536, max_bytes + 1 - total))
+            if not chunk:
+                break
+            chunks.append(chunk)
+            total += len(chunk)
+        if total > max_bytes:
+            logger.warning(f"Refusing oversize operator list {path} (limit {max_bytes} bytes)")
+            return _LIST_ERROR
+        return b''.join(chunks).decode('utf-8')
+    except (OSError, UnicodeDecodeError) as e:
+        logger.error(f"Could not read operator list {path}: {type(e).__name__}")
+        return _LIST_ERROR
+    finally:
+        os.close(fd)
+
+
+def _load_operator_blocklist() -> tuple:
+    """Optional operator-extended blocklist: one term per line, # comments.
+
+    Returns a tuple of terms (empty when absent). Raises OperatorListError when
+    a configured blocklist exists but cannot be safely read or exceeds limits.
+    """
+    path = Path(resolve_data_dir()) / 'blocklist.txt'
+    content = _read_regular_text(path)
+    if content is _LIST_MISSING:
+        return ()
+    if content is _LIST_ERROR:
+        raise OperatorListError(f"Operator blocklist unreadable: {path}")
+    terms = []
+    for line in content.splitlines():
+        line = line.strip().lower()
+        if line and not line.startswith('#'):
+            terms.append(line)
+            if len(terms) > _MAX_OPERATOR_LIST_TERMS:
+                logger.warning(f"Refusing operator blocklist {path}: exceeds {_MAX_OPERATOR_LIST_TERMS} terms")
+                raise OperatorListError(
+                    f"Operator blocklist exceeds {_MAX_OPERATOR_LIST_TERMS} terms: {path}"
+                )
+    if terms:
+        logger.info(f"Loaded {len(terms)} operator blocklist terms from {path}")
+    return tuple(terms)
 
 
 # ---------------------------------------------------------------------------
@@ -392,35 +450,53 @@ _compiled_dogwhistles = tuple(
 
 def _load_operator_dogwhistles() -> tuple:
     """Optional operator extension: one term per line in data/dogwhistles.txt,
-    matched with word boundaries; # comments."""
+    matched with word boundaries; # comments.
+
+    Returns a tuple of (name, pattern) pairs (empty when absent). Raises
+    OperatorListError when a configured file cannot be safely loaded.
+    """
     path = Path(resolve_data_dir()) / 'dogwhistles.txt'
+    content = _read_regular_text(path)
+    if content is _LIST_MISSING:
+        return ()
+    if content is _LIST_ERROR:
+        raise OperatorListError(f"Operator dog-whistle list unreadable: {path}")
     try:
-        if path.exists():
-            terms = []
-            for line in path.read_text(encoding='utf-8').splitlines():
-                line = line.strip().lower()
-                if line and not line.startswith('#'):
-                    terms.append((line, re.compile(
-                        r'\b' + re.escape(line).replace(r'\ ', r'\s+') + r'\b',
-                        re.IGNORECASE)))
-            if terms:
-                logger.info(f"Loaded {len(terms)} operator dog-whistle terms from {path}")
-            return tuple(terms)
-    except (OSError, re.error) as e:
-        logger.error(f"Could not read operator dog-whistle list {path}: {e}")
-    return ()
+        terms = []
+        for line in content.splitlines():
+            line = line.strip().lower()
+            if line and not line.startswith('#'):
+                if len(terms) >= _MAX_OPERATOR_LIST_TERMS:
+                    logger.warning(f"Refusing operator dog-whistle list {path}: exceeds {_MAX_OPERATOR_LIST_TERMS} terms")
+                    raise OperatorListError(
+                        f"Operator dog-whistle list exceeds {_MAX_OPERATOR_LIST_TERMS} terms: {path}"
+                    )
+                terms.append((line, re.compile(
+                    r'\b' + re.escape(line).replace(r'\ ', r'\s+') + r'\b',
+                    re.IGNORECASE)))
+        if terms:
+            logger.info(f"Loaded {len(terms)} operator dog-whistle terms from {path}")
+        return tuple(terms)
+    except re.error as e:
+        logger.error(f"Could not compile operator dog-whistle list {path}: {e}")
+        raise OperatorListError(f"Operator dog-whistle list regex error: {path}") from e
 
 
-def find_dogwhistles(text: str) -> list:
+def find_dogwhistles(text: str, *, include_operator: bool = True) -> list:
     """Return names of context-dependent dog-whistle patterns found in
     *text* (empty list = none). A hit means 'adjudicate with context',
-    never 'alert' — see the moderation cog."""
+    never 'alert' — see the moderation cog.
+
+    Raises OperatorListError when *include_operator* is True and a configured
+    dogwhistles.txt file cannot be safely loaded.
+    """
     if not text:
         return []
     text = strip_invisible(text)
     hits = [name for name, pattern in _compiled_dogwhistles if pattern.search(text)]
-    hits += [name for name, pattern in _load_operator_dogwhistles()
-             if pattern.search(text)]
+    if include_operator:
+        operator = _load_operator_dogwhistles()
+        hits += [name for name, pattern in operator if pattern.search(text)]
     return hits
 
 
@@ -452,28 +528,72 @@ def _fold(text: str) -> str:
     return text.lower()
 
 
-def _build_term_pattern(term: str):
-    """Compile one deny-term into its elastic, boundary-anchored regex.
+_WORD_SEP = r'[\W_]{1,3}'
+_TERM_CHUNK_RE = re.compile(r'[^\W\d_]+|[0-9]+|\s+|[\W_]+')
 
-    Letter terms match against leet-folded text; each letter becomes its
-    own 'x+' group, so doubled letters stay required ('heeb' needs two e's
-    and can never match the h-e-b inside "the best") while separators are
-    allowed inside them ("t-r-a-n-n-y"). Digit-bearing terms ('1488')
-    match literally against the raw folded text — leet-mapping would turn
-    the term itself into letters that alias innocent words ("viable").
+
+def _compile_letter_word(word: str) -> str:
+    """Compile a pure-letter word into a ReDoS-safe, separator-tolerant pattern."""
+    parts = []
+    for char, group in groupby(word):
+        count = sum(1 for _ in group)
+        esc = re.escape(char)
+        if count == 1:
+            parts.append(f'{esc}+')
+        else:
+            parts.append(f'{esc}(?:{_GAP}{esc}){{{count - 1},}}')
+    return _GAP.join(parts)
+
+
+def _build_term_pattern(term: str):
+    r"""Compile one deny-term into its elastic, boundary-anchored regex.
+
+    Alphabetic single-word and multi-word terms match against leet-folded text;
+    runs of identical letters compile to ``c(?:[\W_]{0,3}c){n-1,}`` rather than
+    adjacent ``c+`` groups so doubled letters stay required ('heeb' needs two
+    e's and never matches "the best"), separators remain allowed inside them
+    ("t-r-a-n-n-y", "bad p-h-r-a-s-e"), and repeated-character terms cannot
+    trigger exponential regex backtracking. Digit-bearing or punctuated terms
+    match against raw folded text so leet-mapping cannot alias innocent words
+    ("viable") or mangle punctuation, while keeping letter runs separator-tolerant.
     Returns (pattern, matches_leet_text).
     """
-    if any(c.isdigit() for c in term):
-        body = _GAP.join(re.escape(c) for c in term)
-        return re.compile(_BOUNDARY_START + body + _BOUNDARY_END), False
+    has_digit = any(c.isdigit() for c in term)
+    is_alpha_phrase = (not has_digit) and any(c.isalpha() for c in term) and all(
+        c.isalpha() or c.isspace() for c in term
+    )
+    if is_alpha_phrase:
+        words = term.split()
+        compiled_words = [_compile_letter_word(w) for w in words]
+        segments = [compiled_words[0]]
+        for prev_word, next_word, compiled in zip(words, words[1:], compiled_words[1:]):
+            # When adjacent words share a boundary letter ('bad dog'), require
+            # at least one separator so the two runs cannot backtrack together.
+            joiner = _WORD_SEP if prev_word[-1] == next_word[0] else _GAP
+            segments.append(joiner)
+            segments.append(compiled)
+        body = ''.join(segments)
+        # Allow a plural/verb 's' tail ("k1kes", "retards") within the boundary.
+        tail = r'(?:' + _GAP + r's+)?'
+        return re.compile(_BOUNDARY_START + body + tail + _BOUNDARY_END), True
 
-    # One 'x+' group per letter (not per run): 'tranny' keeps requiring two
-    # n-groups so 'heeb' can't match the single e in "the best", while
-    # separators are still allowed inside doubled letters ("t-r-a-n-n-y").
-    body = _GAP.join(f'{re.escape(char)}+' for char in term)
-    # Allow a plural/verb 's' tail ("k1kes", "retards") within the boundary.
-    tail = r'(?:' + _GAP + r's+)?'
-    return re.compile(_BOUNDARY_START + body + tail + _BOUNDARY_END), True
+    # Digit-bearing or punctuated terms: raw folded text (no leet folding),
+    # keeping alphabetic and digit runs separator-tolerant without backtracking.
+    chunks = _TERM_CHUNK_RE.findall(term)
+    out = []
+    for idx, chunk in enumerate(chunks):
+        if idx > 0 and chunk.isalnum() and chunks[idx - 1].isalnum():
+            out.append(_GAP)
+        if chunk.isalpha():
+            out.append(_compile_letter_word(chunk))
+        elif chunk.isdigit():
+            out.append(_GAP.join(re.escape(c) for c in chunk))
+        elif chunk.isspace():
+            out.append(_WORD_SEP)
+        else:
+            out.append(re.escape(chunk))
+    body = ''.join(out)
+    return re.compile(_BOUNDARY_START + body + _BOUNDARY_END), False
 
 
 @lru_cache(maxsize=32)
@@ -489,7 +609,9 @@ def find_blocked_terms(text: str, extra_terms: tuple = None) -> list:
     folded = _fold(text)
     leet = folded.translate(_LEET_MAP)
 
-    terms = _DENY_TERMS + (extra_terms if extra_terms is not None else _load_operator_blocklist())
+    if extra_terms is None:
+        extra_terms = _load_operator_blocklist()
+    terms = _DENY_TERMS + extra_terms
     hits = []
     for term, pattern, use_leet in _compiled_terms(terms):
         if pattern.search(leet if use_leet else folded):
@@ -568,7 +690,12 @@ class Guardrails:
             issues.append('empty')
             return False, cleaned, issues
 
-        blocked = find_blocked_terms(cleaned)
+        try:
+            blocked = find_blocked_terms(cleaned)
+        except OperatorListError as e:
+            logger.error(f"Blocked model output: {e}")
+            issues.append('operator-blocklist-error')
+            return False, '', issues
         if blocked:
             # Log the categories, never echo the matched slurs at info level
             logger.warning(f"Blocked model output: deny-list hit ({len(blocked)} term(s))")

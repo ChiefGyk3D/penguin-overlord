@@ -453,15 +453,23 @@ class AIModeration(commands.Cog):
             ModerationResult, classify_ip_context, decide, pre_scan_pii,
         )
         from ai.guardrails import (
-            find_blocked_terms, find_dogwhistles, find_evasion_markers,
-            find_injection_markers,
+            OperatorListError, find_blocked_terms, find_dogwhistles,
+            find_evasion_markers, find_injection_markers,
         )
 
         now = time.monotonic()
 
         pii = pre_scan_pii(content)
-        denylist_hits = find_blocked_terms(content)
-        dogwhistle_hits = find_dogwhistles(content)
+        try:
+            denylist_hits = find_blocked_terms(content)
+        except OperatorListError as e:
+            logger.error('Operator blocklist configuration error (using built-in deny-list only): %s', e)
+            denylist_hits = find_blocked_terms(content, extra_terms=())
+        try:
+            dogwhistle_hits = find_dogwhistles(content)
+        except OperatorListError as e:
+            logger.error('Operator dog-whistle list configuration error (using built-in watchlist only): %s', e)
+            dogwhistle_hits = find_dogwhistles(content, include_operator=False)
         # A message that tries to steer a model does not get the benefit of a
         # model's context call about itself - see _leniency_allowed.
         injection_markers = find_injection_markers(content)

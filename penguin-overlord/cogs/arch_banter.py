@@ -17,6 +17,7 @@ import discord
 from discord.ext import commands
 
 from ai.features.roast_loader import load_roast_data
+from ai.guardrails import OperatorListError, _load_operator_blocklist, find_blocked_terms
 from utils.config import section_config
 from utils.state import load_json_state, save_json_state, state_path
 
@@ -405,8 +406,30 @@ class ArchBanter(commands.Cog):
         # even when the AI path is on and would otherwise always answer.
         joke = None
         used_ai = False
+        unloaded = object()
+        extra_terms = unloaded
+
+        def _get_extra_terms():
+            nonlocal extra_terms
+            if extra_terms is unloaded:
+                try:
+                    extra_terms = _load_operator_blocklist()
+                except OperatorListError as err:
+                    logger.error(f"Operator blocklist error in banter cog: {err}")
+                    extra_terms = None
+            return extra_terms
+
         if distro == "arch" and self.HOUSE_JOKES and random.random() < self.HOUSE_JOKE_CHANCE:
-            joke = random.choice(self.HOUSE_JOKES)
+            loaded_terms = _get_extra_terms()
+            if loaded_terms is None:
+                logger.warning("Operator blocklist unreadable; skipping house joke")
+            else:
+                candidates = list(self.HOUSE_JOKES)
+                random.shuffle(candidates)
+                for candidate in candidates:
+                    if not find_blocked_terms(candidate, extra_terms=loaded_terms):
+                        joke = candidate
+                        break
 
         # Try an AI-generated roast (opt-in); the static list is the fallback
         roaster = None if joke else await self._get_roaster(distro)
@@ -423,6 +446,10 @@ class ArchBanter(commands.Cog):
                 joke = None
 
         if not joke:
+            loaded_terms = _get_extra_terms()
+            if loaded_terms is None:
+                logger.warning("Operator blocklist unreadable; skipping static banter reply")
+                return
             jokes = self.ARCH_JOKES if distro == "arch" else self.NIX_JOKES
             # Pick a random joke that hasn't been used recently
             available_jokes = [j for j in jokes if j not in self.recent_jokes]
@@ -430,9 +457,16 @@ class ArchBanter(commands.Cog):
             # If we've used most jokes recently, reset the recent list
             if len(available_jokes) < 10:
                 self.recent_jokes = []
-                available_jokes = jokes
+                available_jokes = list(jokes)
 
-            joke = random.choice(available_jokes)
+            random.shuffle(available_jokes)
+            for candidate in available_jokes[:16]:
+                if not find_blocked_terms(candidate, extra_terms=loaded_terms):
+                    joke = candidate
+                    break
+            if not joke:
+                logger.warning(f"All static {distro} fallback jokes blocked by deny-list; skipping reply")
+                return
 
             # Track this joke as recently used
             self.recent_jokes.append(joke)

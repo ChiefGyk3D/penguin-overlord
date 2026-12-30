@@ -292,3 +292,20 @@ def test_operator_blocklist_fails_closed_when_term_cap_exceeded(monkeypatch, tmp
     lines = '\n'.join(f'term{i}' for i in range(_MAX_OPERATOR_LIST_TERMS + 1)) + '\n'
     (tmp_path / 'blocklist.txt').write_text(lines, encoding='utf-8')
     assert find_blocked_terms('harmless text') == ['operator-blocklist-unreadable']
+
+
+def test_operator_dogwhistles_fails_closed_on_error_and_overflow(monkeypatch, tmp_path):
+    import os
+    from ai.guardrails import _MAX_OPERATOR_LIST_TERMS, find_dogwhistles
+
+    monkeypatch.setenv('DATA_DIR', str(tmp_path))
+    assert find_dogwhistles('harmless text') == []
+
+    dw = tmp_path / 'dogwhistles.txt'
+    lines = '\n'.join(f'code{i}' for i in range(_MAX_OPERATOR_LIST_TERMS + 1)) + '\n'
+    dw.write_text(lines, encoding='utf-8')
+    assert 'operator-dogwhistles-unreadable' in find_dogwhistles('harmless text')
+
+    dw.unlink()
+    os.mkfifo(dw)
+    assert 'operator-dogwhistles-unreadable' in find_dogwhistles('harmless text')

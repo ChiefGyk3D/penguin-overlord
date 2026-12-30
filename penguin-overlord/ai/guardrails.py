@@ -353,21 +353,27 @@ _compiled_dogwhistles = tuple(
 )
 
 
-def _load_operator_dogwhistles() -> tuple:
+def _load_operator_dogwhistles():
     """Optional operator extension: one term per line in data/dogwhistles.txt,
-    matched with word boundaries; # comments."""
+    matched with word boundaries; # comments.
+
+    Returns a tuple of (name, pattern) pairs (empty when absent), or None when
+    a configured file cannot be safely loaded (callers fail closed).
+    """
     path = Path(resolve_data_dir()) / 'dogwhistles.txt'
     content = _read_regular_text(path)
-    if content in (_LIST_MISSING, _LIST_ERROR):
+    if content is _LIST_MISSING:
         return ()
+    if content is _LIST_ERROR:
+        return None
     try:
         terms = []
         for line in content.splitlines():
             line = line.strip().lower()
             if line and not line.startswith('#'):
                 if len(terms) >= _MAX_OPERATOR_LIST_TERMS:
-                    logger.warning(f"Ignoring operator dog-whistle list {path}: exceeds {_MAX_OPERATOR_LIST_TERMS} terms")
-                    return ()
+                    logger.warning(f"Refusing operator dog-whistle list {path}: exceeds {_MAX_OPERATOR_LIST_TERMS} terms")
+                    return None
                 terms.append((line, re.compile(
                     r'\b' + re.escape(line).replace(r'\ ', r'\s+') + r'\b',
                     re.IGNORECASE)))
@@ -376,7 +382,7 @@ def _load_operator_dogwhistles() -> tuple:
         return tuple(terms)
     except re.error as e:
         logger.error(f"Could not compile operator dog-whistle list {path}: {e}")
-    return ()
+    return None
 
 
 def find_dogwhistles(text: str) -> list:
@@ -387,8 +393,11 @@ def find_dogwhistles(text: str) -> list:
         return []
     text = strip_invisible(text)
     hits = [name for name, pattern in _compiled_dogwhistles if pattern.search(text)]
-    hits += [name for name, pattern in _load_operator_dogwhistles()
-             if pattern.search(text)]
+    operator = _load_operator_dogwhistles()
+    if operator is None:
+        hits.append('operator-dogwhistles-unreadable')
+        return hits
+    hits += [name for name, pattern in operator if pattern.search(text)]
     return hits
 
 

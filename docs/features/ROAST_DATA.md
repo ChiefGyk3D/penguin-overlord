@@ -1,6 +1,6 @@
 # Roast data
 
-The Arch and NixOS roasts used to repeat themselves: one fixed list of
+The Arch, NixOS, and Omarchy roasts used to repeat themselves: one fixed list of
 stereotypes in a prompt written in Python, no memory of recent output, and
 one format. The wording now lives in data files so it can be replaced
 without a code change, and the code rotates and de-duplicates it.
@@ -13,8 +13,10 @@ Ollama still writes every AI roast. The data files only steer it.
 |---|---|
 | `penguin-overlord/ai/features/roast_data/arch.json` | Arch prompt, angles, formats, fallback jokes, house jokes |
 | `penguin-overlord/ai/features/roast_data/nix.json` | The same for NixOS (no house jokes) |
+| `penguin-overlord/ai/features/roast_data/omarchy.json` | Omarchy prompt, angles, formats, fallback jokes, house jokes, rare fallbacks |
 
-The static fallback banks (`ARCH_JOKES`, `NIX_JOKES`, `HOUSE_JOKES` on the
+The static fallback banks (`ARCH_JOKES`, `NIX_JOKES`, `OMARCHY_JOKES`,
+`HOUSE_JOKES`, `OMARCHY_HOUSE_JOKES`, `OMARCHY_RARE_FALLBACKS` on the
 `ArchBanter` cog) are derived from these files, so the `arch_banter_stats`
 count and the no-repeat pick logic keep working unchanged.
 
@@ -36,7 +38,8 @@ entries and files over 256 KiB are rejected with a clear error.
 | `exemplars` | list of strings | no | If non-empty, a few are injected per call as few-shot examples. |
 | `banned_phrases` | list of strings | no | Output containing one (case-insensitive) is rejected. |
 | `fallback_jokes` | list of strings | yes | The static bank used when AI is off or fails. Non-empty, up to 500. |
-| `house_jokes` | object | no | `{"chance": 0.12, "jokes": [...]}`. Arch only today. Chance is 0 to 1. |
+| `house_jokes` | object | no | `{"chance": 0.12, "jokes": [...]}`. Arch and Omarchy today. Chance is 0 to 1. |
+| `rare_fallbacks` | list of strings | no | Optional rare spawn lines fired verbatim (~5% chance) without LLM truncation. Up to 50 entries, 400 chars max per entry. |
 
 Each `formats` entry is `{"name": ..., "instruction": ..., "max_length": ...}`.
 `instruction` is text added to the prompt for that format (empty is fine).
@@ -67,8 +70,8 @@ Model output containing an em dash is rejected.
 
 ## Operator override directory
 
-Set `ARCH_BANTER_DATA_DIR` to a directory containing `arch.json` and/or
-`nix.json`. A valid file there replaces the shipped file wholesale (no
+Set `ARCH_BANTER_DATA_DIR` to a directory containing `arch.json`, `nix.json`,
+and/or `omarchy.json`. A valid file there replaces the shipped file wholesale (no
 merging). If it is missing, the shipped file is used silently. If it is
 invalid, a warning naming the file and the problem is logged and the shipped
 file is used. File contents are never logged.

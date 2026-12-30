@@ -78,6 +78,7 @@ def test_optional_keys_default():
     data = parse_roast_data(dumps(doc))
     assert data.exemplars == () and data.banned_phrases == ()
     assert data.house_jokes is None and data.max_length == 120
+    assert data.rare_fallbacks == ()
 
 
 # -- hostile input ---------------------------------------------------------
@@ -151,7 +152,7 @@ def test_string_fields_must_be_strings(key):
     bad(key, **{key: 5})
 
 
-@pytest.mark.parametrize('key', ['angles', 'exemplars', 'banned_phrases', 'fallback_jokes'])
+@pytest.mark.parametrize('key', ['angles', 'exemplars', 'banned_phrases', 'fallback_jokes', 'rare_fallbacks'])
 def test_string_lists_reject_non_strings_and_non_lists(key):
     bad(f'{key}: must be a list', **{key: 'just a string'})
     bad('must be a string', **{key: ['ok', 7]})
@@ -166,17 +167,17 @@ def test_required_lists_cannot_be_empty(key):
     bad(key, **{key: []})
 
 
-@pytest.mark.parametrize('key', ['angles', 'exemplars', 'banned_phrases', 'fallback_jokes'])
+@pytest.mark.parametrize('key', ['angles', 'exemplars', 'banned_phrases', 'fallback_jokes', 'rare_fallbacks'])
 def test_list_entries_cannot_be_blank(key):
     bad(key, **{key: ['fine', '   ']})
 
 
-@pytest.mark.parametrize('key', ['angles', 'exemplars', 'banned_phrases', 'fallback_jokes'])
+@pytest.mark.parametrize('key', ['angles', 'exemplars', 'banned_phrases', 'fallback_jokes', 'rare_fallbacks'])
 def test_list_entries_are_single_line(key):
     bad(key, **{key: ['two\nlines']})
 
 
-@pytest.mark.parametrize('key', ['angles', 'exemplars', 'banned_phrases', 'fallback_jokes'])
+@pytest.mark.parametrize('key', ['angles', 'exemplars', 'banned_phrases', 'fallback_jokes', 'rare_fallbacks'])
 def test_list_entries_reject_control_characters(key):
     bad(key, **{key: ['bell\x07']})
 
@@ -197,12 +198,14 @@ def test_list_size_caps():
     bad('too many', exemplars=[f'e{i}' for i in range(roast_data.MAX_EXEMPLARS + 1)])
     bad('too many', banned_phrases=[f'b{i}' for i in range(roast_data.MAX_BANNED + 1)])
     bad('too many', fallback_jokes=[f'j{i}' for i in range(roast_data.MAX_FALLBACK + 1)])
+    bad('too many', rare_fallbacks=[f'r{i}' for i in range(roast_data.MAX_HOUSE + 1)])
     bad('too many', formats=[{'name': f'f{i}', 'instruction': ''} for i in range(roast_data.MAX_FORMATS + 1)])
 
 
 def test_duplicate_angles_and_jokes_rejected():
     bad('duplicate entry', angles=['same', 'same'])
     bad('duplicate entry', fallback_jokes=['same', 'same'])
+    bad('duplicate entry', rare_fallbacks=['same', 'same'])
 
 
 @pytest.mark.parametrize('placeholder', ['{angles}', '{format}', '{avoid}', '{exemplars}'])
@@ -261,6 +264,7 @@ def test_em_dash_is_stripped_from_text_that_can_reach_users():
         exemplars=[f'ex {EM_DASH} ample'],
         formats=[{'name': 'x', 'instruction': f'do {EM_DASH} this'}],
         house_jokes={'chance': 0.1, 'jokes': [f'h {EM_DASH} j']},
+        rare_fallbacks=[f'r {EM_DASH} f'],
     )
     data = parse_roast_data(dumps(doc))
     assert data.angles[0] == 'angle: one'
@@ -268,7 +272,8 @@ def test_em_dash_is_stripped_from_text_that_can_reach_users():
     assert data.exemplars == ('ex: ample',)
     assert data.formats[0].instruction == 'do: this'
     assert data.house_jokes.jokes == ('h: j',)
-    everything = ' '.join(data.angles + data.fallback_jokes + data.exemplars)
+    assert data.rare_fallbacks == ('r: f',)
+    everything = ' '.join(data.angles + data.fallback_jokes + data.exemplars + data.rare_fallbacks)
     assert EM_DASH not in everything
 
 
@@ -304,7 +309,7 @@ def test_render_does_not_reexpand_placeholders_inside_inserted_text():
 
 # -- shipped files ---------------------------------------------------------
 
-@pytest.mark.parametrize('distro', ['arch', 'nix'])
+@pytest.mark.parametrize('distro', ['arch', 'nix', 'omarchy'])
 def test_shipped_files_validate(distro):
     data = load_roast_data(distro)
     assert len(data.angles) >= 5 and len(data.fallback_jokes) >= 5
@@ -317,23 +322,28 @@ def test_shipped_files_validate(distro):
 
 
 def test_shipped_house_jokes_stay_in_the_arch_file():
-    arch, nix = load_roast_data('arch'), load_roast_data('nix')
+    arch, nix, omarchy = load_roast_data('arch'), load_roast_data('nix'), load_roast_data('omarchy')
     assert len(arch.house_jokes.jokes) == 3 and 0 < arch.house_jokes.chance <= 0.2
     assert nix.house_jokes is None
+    assert len(omarchy.house_jokes.jokes) == 5 and 0 < omarchy.house_jokes.chance <= 0.2
+    assert arch.rare_fallbacks == () and nix.rare_fallbacks == ()
+    assert len(omarchy.rare_fallbacks) == 4
 
 
 def test_shipped_files_have_upgraded_banks_and_prompts():
-    arch, nix = load_roast_data('arch'), load_roast_data('nix')
-    assert (len(arch.fallback_jokes), len(nix.fallback_jokes)) == (150, 60)
-    assert (len(arch.angles), len(nix.angles)) == (32, 32)
-    assert (len(arch.exemplars), len(nix.exemplars)) == (12, 12)
-    assert len(arch.banned_phrases) >= 40 and len(nix.banned_phrases) >= 40
+    arch, nix, omarchy = load_roast_data('arch'), load_roast_data('nix'), load_roast_data('omarchy')
+    assert (len(arch.fallback_jokes), len(nix.fallback_jokes), len(omarchy.fallback_jokes)) == (150, 60, 85)
+    assert (len(arch.angles), len(nix.angles), len(omarchy.angles)) == (32, 32, 32)
+    assert (len(arch.exemplars), len(nix.exemplars), len(omarchy.exemplars)) == (12, 12, 12)
+    assert len(arch.banned_phrases) >= 40 and len(nix.banned_phrases) >= 40 and len(omarchy.banned_phrases) >= 40
     assert 'no-shower' in arch.system_prompt and 'no-shower' not in nix.system_prompt
+    assert 'no-shower' not in omarchy.system_prompt
 
 
 def test_shipped_files_ship_in_the_package_dir():
     assert (roast_data.SHIPPED_DIR / 'arch.json').is_file()
     assert (roast_data.SHIPPED_DIR / 'nix.json').is_file()
+    assert (roast_data.SHIPPED_DIR / 'omarchy.json').is_file()
 
 
 def test_unknown_distro_rejected():
@@ -427,8 +437,45 @@ def test_shipped_file_that_is_invalid_raises(monkeypatch, tmp_path):
         load_roast_data('arch')
 
 
-@pytest.mark.parametrize('distro', ['arch', 'nix'])
+@pytest.mark.parametrize('distro', ['arch', 'nix', 'omarchy'])
 def test_shipped_files_carry_no_em_dash_outside_the_system_prompt(distro):
     raw = json.loads((roast_data.SHIPPED_DIR / f'{distro}.json').read_text(encoding='utf-8'))
     raw.pop('system_prompt')
     assert EM_DASH not in json.dumps(raw, ensure_ascii=False)
+
+
+def test_shipped_omarchy_passes_guardrails_and_style_checks():
+    from ai.features import roast_text
+    from ai.guardrails import find_blocked_terms
+
+    raw_text = (roast_data.SHIPPED_DIR / 'omarchy.json').read_text(encoding='utf-8')
+    assert EM_DASH not in raw_text
+    assert '\u2013' not in raw_text
+
+    data = load_roast_data('omarchy')
+    banned = [p.casefold() for p in data.banned_phrases]
+    for group in (data.angles, data.exemplars, data.fallback_jokes, data.house_jokes.jokes, data.rare_fallbacks):
+        for entry in group:
+            assert find_blocked_terms(entry, extra_terms=()) == [], f'Blocked term in: {entry!r}'
+    # LLM-facing exemplars and angles must stay free of banned AI-slop phrases
+    for group in (data.angles, data.exemplars):
+        for entry in group:
+            lowered = entry.casefold()
+            for phrase in banned:
+                assert phrase not in lowered, f'Banned phrase {phrase!r} in: {entry!r}'
+    # Zero or one emoji allowed (owner verbatim lines carry none; never > 1)
+    for group in (data.exemplars, data.fallback_jokes, data.house_jokes.jokes, data.rare_fallbacks):
+        for entry in group:
+            assert roast_text.count_emoji(entry) <= 1, f'Too many emoji in: {entry!r}'
+    # Verify owner-approved rare spawns and verbatim lines are intact
+    assert any('defeated the entire purpose of your journey.' in r for r in data.rare_fallbacks)
+    assert any('power a Danish data center.' in r for r in data.rare_fallbacks)
+    assert any('normal people buy a Mac.' in r for r in data.rare_fallbacks)
+    assert any('before the invention of Hyprland.' in r for r in data.rare_fallbacks)
+    assert any('not your fucking probation officer.' in j for j in data.fallback_jokes)
+    assert any('nobody fucking asked for.' in j for j in data.fallback_jokes)
+    assert any("running another man's dotfiles." in j for j in data.fallback_jokes)
+    assert any("I don't give a shit what distro you use" in j for j in data.fallback_jokes)
+    assert any('thirty fucking seconds.' in j for j in data.fallback_jokes)
+    assert any('stayed on fucking Windows.' in j for j in data.fallback_jokes)
+    assert any('respect your right to eat crayons.' in j for j in data.fallback_jokes)

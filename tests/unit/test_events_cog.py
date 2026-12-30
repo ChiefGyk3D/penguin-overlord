@@ -2166,3 +2166,38 @@ async def test_verify_unrelated_extraction_skips_without_stamping_or_closing_pro
     assert summary == {'checked': 1, 'matched': 0, 'proposed': 0, 'errors': 0, 'skipped': 1}
     assert (await cog.store.get(eid))['last_verified_at'] is None
     assert (await cog.store.get_proposal(pid))['status'] == 'open'
+
+
+async def test_proposal_button_rejects_dm_interactions_and_incomplete_title_only_verify(cog, monkeypatch):
+    wire(cog)
+    eid = await cog.store.insert(
+        event(title='GrrCON', fingerprint='grrcon:2026', start_date='2026-10-01',
+              end_date='2026-10-02', url='https://grrcon.example.org', status='approved'),
+        actor_id=0, action='import',
+    )
+    pid = await cog.store.insert_proposal(eid, {'start_date': '2026-10-05', 'end_date': '2026-10-06'})
+    # DM interaction (guild_id=None) must be refused even if permissions object were truthy.
+    dm = interaction(user_id=7, mod=True)
+    dm.guild_id = None
+    dm.guild = None
+    await cog.handle_proposal_button(dm, pid, 'apply')
+    assert 'server' in dm.response.sent[0].content.lower() and dm.response.sent[0].ephemeral
+    assert (await cog.store.get_proposal(pid))['status'] == 'open'
+
+    # Title-only extraction in run_verify skips instead of stamping verified or closing proposals.
+    await cog.store.db.conn.execute(
+        "UPDATE event_proposals SET created_at = '2026-07-01T00:00:00+00:00' WHERE id = ?", (pid,))
+    await cog.store.db.conn.commit()
+
+    async def title_only_extract(url, **kwargs):
+        return ai_extract.ExtractionResult(
+            data={'title': 'GrrCON 2026', 'start_date': None, 'end_date': None, 'city': None,
+                  'region_code': None, 'country_code': None},
+            source='jsonld', used_remote_ai=False, final_url=url,
+        )
+
+    monkeypatch.setattr(ai_extract, 'extract_event_from_url', title_only_extract)
+    summary = await cog.run_verify(today=dt.date(2026, 9, 3), ai_manager=types.SimpleNamespace())
+    assert summary == {'checked': 1, 'matched': 0, 'proposed': 0, 'errors': 0, 'skipped': 1}
+    assert (await cog.store.get(eid))['last_verified_at'] is None
+    assert (await cog.store.get_proposal(pid))['status'] == 'open'

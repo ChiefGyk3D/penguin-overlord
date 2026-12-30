@@ -498,6 +498,21 @@ async def fetch_page(
                 'Accept': 'text/html, application/xhtml+xml, application/json;q=0.9, text/plain;q=0.8',
             },
         )
+    elif isinstance(session, aiohttp.ClientSession):
+        connector = getattr(session, 'connector', None)
+        conn_resolver = getattr(connector, '_resolver', None)
+        use_dns_cache = getattr(connector, '_use_dns_cache', True)
+        if (
+            not isinstance(conn_resolver, _PinnedResolver)
+            or use_dns_cache
+            or not isinstance(session.cookie_jar, aiohttp.DummyCookieJar)
+        ):
+            raise FetchError(
+                'External aiohttp.ClientSession must use _PinnedResolver with '
+                'use_dns_cache=False and DummyCookieJar; omit session for safe fetching'
+            )
+        pinned = conn_resolver
+        pinned.pin(hostname, port, addrs)
 
     visited: set[str] = {current_url}
     try:
@@ -807,16 +822,20 @@ _TITLE_STOPWORDS = frozenset({
 def _titles_compatible(expected_title: Optional[str], candidate_title: Optional[str]) -> bool:
     """Return True when candidate_title is a discriminating match for expected_title.
 
-    Prevents a conference page's unrelated sibling Event JSON-LD node (including
-    same-series siblings like 'BSides Austin' vs 'BSides Boston' or 'DEF CON 34'
-    vs 'DEF CON Training Singapore') from being applied to the wrong event.
+    Prevents a conference page's nameless or unrelated sibling Event JSON-LD node
+    (including same-series siblings like 'BSides Austin' vs 'BSides Boston' or
+    'DEF CON 34' vs 'DEF CON Training Singapore') from being applied to the wrong event.
     """
-    if not expected_title or not candidate_title:
+    if not expected_title:
         return True
+    if not candidate_title:
+        return False
     norm_exp = normalize_title(expected_title)
     norm_got = normalize_title(candidate_title)
-    if not norm_exp or not norm_got:
+    if not norm_exp:
         return True
+    if not norm_got:
+        return False
     if norm_exp == norm_got:
         return True
     exp_tokens = {t for t in norm_exp.split() if len(t) >= 2 and not t.isdigit() and t not in _TITLE_STOPWORDS}
@@ -871,7 +890,7 @@ def extract_jsonld_event(
         if start_date and end_date and end_date < start_date:
             end_date = start_date
         title = clean_single_line(str(node.get('name') or ''))[:MAX_TITLE] or None
-        if expected_title and title and not _titles_compatible(expected_title, title):
+        if expected_title and not _titles_compatible(expected_title, title):
             continue
         city, region_code, country_code = _extract_location_from_jsonld(node, loaded_regions)
         url = clean_http_url(node.get('url') if isinstance(node.get('url'), str) else None)
@@ -896,6 +915,22 @@ def extract_jsonld_event(
         return None
     candidates.sort(key=lambda c: _score_jsonld_candidate(c, expected_title), reverse=True)
     return candidates[0]
+
+
+def _has_actionable_event_fields(data: Optional[Mapping[str, Any]]) -> bool:
+    """Return True when extracted data contains verifiable dates or concrete
+    actionable updates (not just a bare title or homepage URL)."""
+    if not data:
+        return False
+    if data.get('start_date') and data.get('end_date'):
+        return True
+    if data.get('cfp_url') or data.get('cfp_close_date') or data.get('ticket_url'):
+        return True
+    city = (data.get('city') or '').strip()
+    if city and city != LOCATION_UNSET:
+        if city.lower() == 'online' or data.get('region_code') or data.get('country_code'):
+            return True
+    return False
 
 
 def _has_complete_dates_and_location(data: Optional[Mapping[str, Any]]) -> bool:
@@ -1095,7 +1130,9 @@ async def extract_event_from_html(
         )
 
     if ai_manager is None or not visible_text.strip():
-        if jsonld_clean is not None and any(jsonld_clean.values()):
+        if _has_actionable_event_fields(jsonld_clean) and (
+            not expected_title or _titles_compatible(expected_title, jsonld_clean.get('title'))
+        ):
             return ExtractionResult(
                 data=jsonld_clean,
                 source='jsonld',
@@ -1121,7 +1158,9 @@ async def extract_event_from_html(
     )
     parsed = parse_llm_json(raw_response)
     if parsed is None:
-        if jsonld_clean is not None and any(jsonld_clean.values()):
+        if _has_actionable_event_fields(jsonld_clean) and (
+            not expected_title or _titles_compatible(expected_title, jsonld_clean.get('title'))
+        ):
             return ExtractionResult(
                 data=jsonld_clean,
                 source='jsonld',
@@ -1149,9 +1188,9 @@ async def extract_event_from_html(
                 continue
             if value is not None:
                 merged[key] = value
-    if not any(merged.values()):
+    if not _has_actionable_event_fields(merged):
         return None
-    if expected_title and merged.get('title') and not _titles_compatible(expected_title, merged['title']):
+    if expected_title and not _titles_compatible(expected_title, merged.get('title')):
         return None
     return ExtractionResult(
         data=merged,
@@ -1186,7 +1225,9 @@ async def extract_event_from_url(
         )
         if jsonld_raw is not None:
             clean = validate_extracted_event(jsonld_raw, regions=loaded_regions, today=today)
-            if any(clean.values()):
+            if _has_actionable_event_fields(clean) and (
+                not expected_title or _titles_compatible(expected_title, clean.get('title'))
+            ):
                 return ExtractionResult(
                     data=clean,
                     source='jsonld',
@@ -1212,13 +1253,14 @@ def build_proposal_diff(
     """Compare an existing event row against extracted fields.
 
     Returns:
-        - None when the extracted event's title is incompatible with *event*
-          (wrong event on the page; callers must NOT stamp last_verified_at).
-        - {} when the page matches *event* with no changes.
+        - None when the extracted event's title is incompatible/missing or
+          there is not enough verifiable evidence (e.g. no dates extracted
+          and no concrete updates); callers must NOT stamp last_verified_at.
+        - {} when the page matches *event* with verified dates and no changes.
         - non-empty dict of proposed updates when changes were found.
     """
     data = extraction.data
-    if not _titles_compatible(event.get('title'), data.get('title')):
+    if event.get('title') and not _titles_compatible(event.get('title'), data.get('title')):
         return None
     diff: dict[str, Any] = {}
 
@@ -1279,4 +1321,9 @@ def build_proposal_diff(
         diff['_source'] = extraction.source
         if extraction.final_url:
             diff['_source_url'] = extraction.final_url
+        return diff
+    # Empty diff is only a verified match when the page actually provided
+    # verifiable dates (not a title-only or incomplete stub).
+    if not (new_start and new_end):
+        return None
     return diff

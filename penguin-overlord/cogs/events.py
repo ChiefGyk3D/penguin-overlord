@@ -727,6 +727,9 @@ class Events(commands.Cog):
             await interaction.response.send_modal(RejectModal(self, event_id))
 
     async def handle_proposal_button(self, interaction: discord.Interaction, proposal_id: int, verb: str) -> None:
+        if interaction.guild_id is None:
+            await self._reply(interaction, 'Proposals can only be decided inside a server.')
+            return
         if not self._is_proposal_mod(interaction):
             await self._reply(interaction, MOD_ONLY_TEXT)
             return
@@ -736,7 +739,7 @@ class Events(commands.Cog):
             await self._reply(interaction, f'Proposal #{proposal_id} no longer exists.')
             return
         before_event = await self.store.get(existing['event_id'])
-        if before_event is not None and interaction.guild_id and before_event['guild_id'] != interaction.guild_id:
+        if before_event is not None and before_event['guild_id'] != interaction.guild_id:
             await self._reply(interaction, f'Proposal #{proposal_id} does not belong to this server.')
             return
         try:

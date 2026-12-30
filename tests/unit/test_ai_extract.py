@@ -563,3 +563,68 @@ async def test_jsonld_ignores_unrelated_sibling_event_and_atomic_location_merge(
     assert merged.data['region_code'] is None
     # Out-of-range end_date (2099-12-31) is clamped to start_date.
     assert merged.data['end_date'] == '2027-06-10'
+
+
+async def test_fetch_page_rejects_external_unpinned_aiohttp_session():
+    import aiohttp
+
+    async with aiohttp.ClientSession() as unpinned:
+        with pytest.raises(extract.FetchError, match='External aiohttp.ClientSession'):
+            await extract.fetch_page(
+                'https://con.example.org/',
+                session=unpinned,
+                resolver=_public_resolver(),
+            )
+
+
+async def test_nameless_or_title_only_extraction_cannot_falsely_verify(regions):
+    # Nameless JSON-LD Event node is rejected when expected_title is set.
+    nameless_html = """
+    <html><head><script type="application/ld+json">
+    {
+      "@type": "Event",
+      "startDate": "2027-10-07",
+      "endDate": "2027-10-08",
+      "location": {"@type": "Place", "address": {"addressLocality": "Grand Rapids", "addressRegion": "MI", "addressCountry": "US"}}
+    }
+    </script></head><body></body></html>
+    """
+    assert await extract.extract_event_from_html(
+        nameless_html,
+        url='https://grrcon.com',
+        expected_title='GrrCON',
+        regions=regions,
+        ai_manager=None,
+        today=date(2027, 1, 15),
+    ) is None
+    assert extract._titles_compatible('GrrCON', None) is False
+    assert extract._titles_compatible('GrrCON', '') is False
+
+    # Title-only JSON-LD Event node (no dates, no location, no CFP/tickets) returns None.
+    title_only_html = """
+    <html><head><script type="application/ld+json">
+    {"@type": "Event", "name": "GrrCON 2027", "url": "https://grrcon.com"}
+    </script></head><body></body></html>
+    """
+    assert await extract.extract_event_from_html(
+        title_only_html,
+        url='https://grrcon.com',
+        expected_title='GrrCON',
+        regions=regions,
+        ai_manager=None,
+        today=date(2027, 1, 15),
+    ) is None
+
+    # Even if a title-only ExtractionResult reaches build_proposal_diff directly,
+    # it returns None (not {}), preventing false verification.
+    title_only_res = extract.ExtractionResult(
+        data={'title': 'GrrCON 2027', 'start_date': None, 'end_date': None, 'city': None,
+              'region_code': None, 'country_code': None, 'cfp_url': None, 'cfp_close_date': None,
+              'ticket_url': None},
+        source='jsonld',
+        used_remote_ai=False,
+        final_url='https://grrcon.com',
+    )
+    ev = {'title': 'GrrCON', 'start_date': '2027-10-07', 'end_date': '2027-10-08',
+          'date_status': 'confirmed', 'city': 'Grand Rapids', 'region_code': 'US-MI', 'country_code': 'US'}
+    assert extract.build_proposal_diff(ev, title_only_res) is None

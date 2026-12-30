@@ -15,9 +15,9 @@ from typing import Callable, Optional
 
 import discord
 
-from utils.events_ical import discord_timestamp, google_calendar_url
+from utils.events_ical import MAX_GCAL_URL, discord_timestamp, google_calendar_url
 from utils.events_logic import (LOCATION_UNSET, TOPIC_LABELS, TOPICS, clean_http_url,
-                                days_until, role_names_for)
+                                clean_single_line, days_until, role_names_for)
 
 COLOUR = {
     'pending': 0xF1C40F,
@@ -63,7 +63,7 @@ def format_dates(event: dict) -> str:
 
 
 def location(event: dict, regions) -> str:
-    parts = [event['city']]
+    parts = [clean_single_line(event.get('city'))]
     if event.get('region_code'):
         parts.append(regions.name(event['region_code']))
     elif event.get('country_code'):
@@ -182,7 +182,8 @@ def reminder_text(event: dict, role_mentions: list, missing: list) -> str:
 
 
 def _line(event: dict, regions, today: date) -> str:
-    name = f"~~{event['title']}~~" if event['status'] == 'cancelled' else f"**{event['title']}**"
+    title = clean_single_line(event.get('title'))
+    name = f'~~{title}~~' if event['status'] == 'cancelled' else f'**{title}**'
     when = format_dates(event)
     safe_url = clean_http_url(event.get('url'))
     link = f' <{safe_url}>' if safe_url else ''
@@ -258,6 +259,7 @@ def pending_embed(events: list, *, page: int, pages: int, total: int,
     Location TBD badges."""
     lines: list[str] = []
     for row in events:
+        title = clean_single_line(row.get('title'))
         badge = ' [Location TBD]' if row.get('city') == LOCATION_UNSET else ''
         source = (f"from <@{row['submitted_by']}>" if row.get('submitted_by')
                   else row.get('provenance') or 'unknown')
@@ -265,7 +267,7 @@ def pending_embed(events: list, *, page: int, pages: int, total: int,
         if review_channel_id and row.get('review_message_id'):
             url = f"https://discord.com/channels/{guild_id}/{review_channel_id}/{row['review_message_id']}"
             jump = f' | [Review card]({url})'
-        lines.append(f"#{row['id']} **{row['title']}** ({row['start_date']}){badge}, {source}{jump}")
+        lines.append(f"#{row['id']} **{title}** ({row['start_date']}){badge}, {source}{jump}")
     body = _join_bounded(lines, empty='Nothing is waiting for review.',
                          overflow_suffix='...and {remaining} more on this page.')
     embed = discord.Embed(title=f'Pending review ({total})', description=body, colour=COLOUR['pending'])
@@ -302,10 +304,18 @@ def info_embed(event: dict, regions, *, is_mod: bool = False,
     extra = source_link(event)
     if extra:
         link_lines.append(extra)
+    ical_hint = 'iCal export: use `/events ical` to download an .ics file.'
     if event['status'] != 'cancelled':
-        gcal = google_calendar_url(event, regions)
-        link_lines.append(f'[Add to Google Calendar]({gcal})')
-    link_lines.append('iCal export: use `/events ical` to download an .ics file.')
+        # Budget the Google Calendar URL against the remaining space inside
+        # Discord's 1024-char embed field limit so neither the link nor the
+        # /events ical hint is ever sliced mid-URL.
+        fixed_len = sum(len(line) + 1 for line in link_lines) + len(ical_hint) + 1
+        gcal_wrapper = len('[Add to Google Calendar]()')
+        gcal_budget = min(MAX_GCAL_URL, 1024 - fixed_len - gcal_wrapper)
+        if gcal_budget >= 120:
+            gcal = google_calendar_url(event, regions, max_length=gcal_budget)
+            link_lines.append(f'[Add to Google Calendar]({gcal})')
+    link_lines.append(ical_hint)
     embed.add_field(name='Links & Calendar', value='\n'.join(link_lines)[:1024], inline=False)
 
     if event.get('notes'):

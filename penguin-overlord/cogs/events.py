@@ -31,9 +31,10 @@ from utils import events_ical, hackertracker
 from utils.config import section_config
 from utils.database import get_database
 from utils.events_logic import (DATE_STATUSES, LOCATION_UNSET, MAX_URL, RECURRENCES, TOPIC_LABELS, TOPIC_ROLES,
-                                TOPICS, clean_http_url, days_until, due_window, fingerprint, load_regions, local_today,
-                                location_field, next_annual_dates, parse_dates_field, parse_location_field,
-                                region_choices, resolve_place, role_names_for, validate_submission)
+                                TOPICS, clean_http_url, clean_single_line, days_until, due_window, fingerprint,
+                                load_regions, local_today, location_field, next_annual_dates, parse_dates_field,
+                                parse_location_field, region_choices, resolve_place, role_names_for,
+                                validate_submission)
 from utils.events_store import EVENT_COLUMNS, EventsStore
 from utils.http import client_session
 from utils.metrics import (EVENTS_DECISIONS, EVENTS_DISCOVERY, EVENTS_PENDING, EVENTS_POST_ERRORS,
@@ -643,11 +644,11 @@ class Events(commands.Cog):
         await self._reply(interaction, f"#{event_id} {event['title']} {status}.")
 
     def parse_edit(self, *, title: str, dates: str, location: str, url: str, notes: str) -> dict:
-        title = (title or '').strip()
+        title = clean_single_line(title)
         if not title:
             raise ValueError('A title is required.')
         start, end = parse_dates_field(dates)
-        city, region_code, country_code, scope = parse_location_field(location, self.regions)
+        city, region_code, country_code, scope = parse_location_field(clean_single_line(location), self.regions)
         url = (url or '').strip() or None
         if url:
             if len(url) > MAX_URL:
@@ -1274,20 +1275,18 @@ class Events(commands.Cog):
         if row is None or row['guild_id'] != interaction.guild_id:
             await interaction.response.send_message(f'No event #{event_id} here.', ephemeral=True)
             return
-        if row['status'] not in ('pending', 'approved'):
-            await interaction.response.send_message(
-                f"#{event_id} is {row['status']}; only pending or approved events can be confirmed.",
-                ephemeral=True)
-            return
-        if row.get('date_status') == 'confirmed':
-            await interaction.response.send_message(
-                f"#{event_id} {row['title']} already has confirmed dates.", ephemeral=True)
-            return
         await interaction.response.defer(ephemeral=True, thinking=True)
-        after = await self.store.update(event_id, {'date_status': 'confirmed'},
-                                        actor_id=interaction.user.id, action='confirm')
-        if after is None:
+        outcome, after = await self.store.confirm_dates(event_id, moderator_id=interaction.user.id)
+        if outcome == 'missing':
             await self._reply(interaction, f'Event #{event_id} no longer exists.')
+            return
+        if outcome == 'inactive':
+            await self._reply(
+                interaction,
+                f"#{event_id} is {after['status']}; only pending or approved events can be confirmed.")
+            return
+        if outcome == 'already_confirmed':
+            await self._reply(interaction, f"#{event_id} {after['title']} already has confirmed dates.")
             return
         await self.refresh_card(after)
         logger.info('Event #%d dates confirmed by %s', event_id, interaction.user.id)

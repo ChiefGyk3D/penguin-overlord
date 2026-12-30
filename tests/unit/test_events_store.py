@@ -377,3 +377,24 @@ async def test_last_audit_returns_the_newest_row_for_one_action(store):
     await store.audit(event_id, 0, 'hackertracker_mismatch', None, {'start_date': '2026-10-03', 'end_date': '2026-10-04'})
     last = await store.last_audit(event_id, 'hackertracker_mismatch')
     assert last['after'] == {'start_date': '2026-10-03', 'end_date': '2026-10-04'}
+
+
+async def test_confirm_dates_is_atomic_and_rejects_inactive_rows(store):
+    await _seed(store)
+    eid = await store.insert(event(title='Estimated Con', fingerprint='estimated con:2026',
+                                   date_status='estimated', status='pending'),
+                             actor_id=0, action='rollover')
+    outcome, row = await store.confirm_dates(eid, moderator_id=7)
+    assert outcome == 'confirmed' and row['date_status'] == 'confirmed'
+    assert (await store.audit_rows(eid))[-1]['action'] == 'confirm'
+    assert (await store.confirm_dates(eid, moderator_id=7))[0] == 'already_confirmed'
+
+    # Rejected row cannot be confirmed even if estimated.
+    rej_id = await store.insert(event(title='Rejected Est', fingerprint='rejected est:2026',
+                                      date_status='estimated', status='pending'),
+                                actor_id=42, action='submit')
+    await store.decide(rej_id, status='rejected', moderator_id=7, reason='no')
+    outcome, row = await store.confirm_dates(rej_id, moderator_id=8)
+    assert outcome == 'inactive' and row['status'] == 'rejected'
+    assert (await store.get(rej_id))['date_status'] == 'estimated'
+    assert (await store.confirm_dates(99999, moderator_id=7)) == ('missing', None)

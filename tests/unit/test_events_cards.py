@@ -291,7 +291,9 @@ def test_calendar_fields_stay_under_discord_1024_limit_and_strip_unsafe_urls(reg
     big = event(
         title='A' * 110,
         notes='Detailed schedule and CFP info & details?\n' * 12,
-        url='https://example.org/' + 'a' * 250,
+        url='https://example.org/' + 'a' * 270,
+        provenance='hackertracker',
+        source_url='https://hackertracker.app/' + 'B' * 265,
     )
     rem = cards.reminder_embed(big, regions, 7)
     for field in rem.fields:
@@ -299,10 +301,18 @@ def test_calendar_fields_stay_under_discord_1024_limit_and_strip_unsafe_urls(reg
     info = cards.info_embed(big, regions, is_mod=False)
     links = next(f.value for f in info.fields if f.name == 'Links & Calendar')
     assert len(links) <= 1024
-    assert '/events ical' in links
+    assert links.endswith('iCal export: use `/events ical` to download an .ics file.')
+    # Google Calendar markdown link stays well-formed (closed parenthesis, never sliced mid-URL).
+    gcal_line = next(line for line in links.splitlines() if line.startswith('[Add to Google Calendar]('))
+    assert gcal_line.endswith(')')
 
     # Stored malformed URL cannot break out of angle brackets or Embed.url.
     bad = event(url='https://example.com> [spoof](https://evil.example)')
     listed = cards.list_embed([bad], regions, today='2026-09-03', page=1, pages=1, heading='List')
     assert 'spoof' not in listed.description
     assert cards.reminder_embed(bad, regions, 7).url is None
+
+    # Embedded newlines in title cannot forge a fake queue entry in pending_embed.
+    forged = event(id=5, title='Real Con\n#999 **Forged Con** (2026-10-01)', status='pending')
+    pend = cards.pending_embed([forged], page=1, pages=1, total=1, guild_id=1, review_channel_id=6000)
+    assert len(pend.description.splitlines()) == 1

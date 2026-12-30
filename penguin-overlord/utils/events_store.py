@@ -281,6 +281,34 @@ class EventsStore:
             await self._conn.commit()
         return after
 
+    async def confirm_dates(self, event_id: int, *, moderator_id: int) -> tuple[str, dict | None]:
+        """Atomically flip date_status -> 'confirmed' only while the event
+        is still pending or approved. Returns (outcome, row) where outcome
+        is one of 'confirmed', 'already_confirmed', 'inactive', or 'missing'."""
+        async with self.db.lock:
+            before = await self._get_unlocked(event_id)
+            if before is None:
+                return 'missing', None
+            if before['status'] not in ('pending', 'approved'):
+                return 'inactive', before
+            if before.get('date_status') == 'confirmed':
+                return 'already_confirmed', before
+            cursor = await self._conn.execute(
+                """UPDATE events SET date_status = 'confirmed', updated_at = ?
+                   WHERE id = ? AND status IN ('pending', 'approved') AND date_status != 'confirmed'""",
+                (_utcnow(), event_id))
+            if cursor.rowcount == 0:
+                current = await self._get_unlocked(event_id)
+                if current is None:
+                    return 'missing', None
+                if current['status'] not in ('pending', 'approved'):
+                    return 'inactive', current
+                return 'already_confirmed', current
+            after = await self._get_unlocked(event_id)
+            await self._audit_unlocked(event_id, moderator_id, 'confirm', before, after)
+            await self._conn.commit()
+        return 'confirmed', after
+
     async def _get_unlocked(self, event_id: int) -> dict | None:
         cursor = await self._conn.execute('SELECT * FROM events WHERE id = ?', (event_id,))
         row = await cursor.fetchone()

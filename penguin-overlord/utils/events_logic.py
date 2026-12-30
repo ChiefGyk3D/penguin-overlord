@@ -40,6 +40,13 @@ MAX_CITY = 80
 MAX_URL = 300
 MAX_YEARS_AHEAD = 2
 _UNSAFE_URL_RE = re.compile(r'[\x00-\x20\x7f<>]')
+_CONTROL_WS_RE = re.compile(r'[\x00-\x1f\x7f]+')
+
+
+def clean_single_line(text: Optional[str]) -> str:
+    """Collapse control characters and line breaks into single spaces so
+    titles and cities cannot inject forged lines into Markdown embeds."""
+    return _SPACES.sub(' ', _CONTROL_WS_RE.sub(' ', text or '')).strip()
 
 
 def clean_http_url(url: Optional[str]) -> Optional[str]:
@@ -51,9 +58,12 @@ def clean_http_url(url: Optional[str]) -> Optional[str]:
         return None
     try:
         parsed = urlsplit(text)
+        _ = parsed.port
     except ValueError:
         return None
-    if parsed.scheme.lower() not in ('http', 'https') or not parsed.netloc:
+    if parsed.scheme.lower() not in ('http', 'https'):
+        return None
+    if not parsed.hostname or parsed.username is not None or parsed.password is not None:
         return None
     return text
 
@@ -136,7 +146,7 @@ def validate_submission(*, title: str, topic: str, start: str, end: Optional[str
                         today: date) -> tuple[Optional[dict], Optional[str]]:
     """Returns (clean_fields, None) or (None, reason). The reason is member-
     facing, so it says exactly which field and why."""
-    title = (title or '').strip()
+    title = clean_single_line(title)
     if not title:
         return None, 'A title is required.'
     if len(title) > MAX_TITLE:
@@ -159,7 +169,7 @@ def validate_submission(*, title: str, topic: str, start: str, end: Optional[str
         cutoff = today.replace(year=today.year + MAX_YEARS_AHEAD, day=28)
     if start_date > cutoff:
         return None, 'That start is more than two years out.'
-    city = (city or '').strip()
+    city = clean_single_line(city)
     if not city:
         return None, 'A city is required (use Online for virtual events).'
     if len(city) > MAX_CITY:

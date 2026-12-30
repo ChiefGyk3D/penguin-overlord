@@ -426,7 +426,14 @@ def test_csv_row_supports_international_country_column():
 def test_clean_http_url_rejects_malformed_and_markdown_breakout():
     assert el.clean_http_url('https://grrcon.com/2027') == 'https://grrcon.com/2027'
     assert el.clean_http_url('https://') is None
+    assert el.clean_http_url('https://@') is None
+    assert el.clean_http_url('https://user:pass@example.com') is None
+    assert el.clean_http_url('https://example.com:99999') is None
     assert el.clean_http_url('https://example.com> [Click](https://evil.example)') is None
     assert el.clean_http_url('https://example.com/' + 'a' * 300) is None
     clean, problem = _submit(url='https://example.com> [spoof](https://evil.example)')
     assert clean is None and 'http' in problem
+    # Control chars and newlines in title/city are collapsed to single spaces.
+    clean2, problem2 = _submit(title='Good Con\n#999 **Forged**', city='Detroit\r\nMI')
+    assert problem2 is None
+    assert '\n' not in clean2['title'] and '\r' not in clean2['city']

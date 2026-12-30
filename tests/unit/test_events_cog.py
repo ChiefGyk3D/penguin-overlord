@@ -1678,7 +1678,7 @@ async def test_confirm_command_flips_estimated_to_confirmed_with_audit(cog):
     before_audit = len(await cog.store.audit_rows(eid))
     i2 = interaction(user_id=7, mod=True)
     await cog.events_confirm.callback(cog, i2, event_id=eid)
-    assert 'already has confirmed dates' in i2.response.sent[0].content
+    assert 'already has confirmed dates' in i2.response.sent[-1].content
     assert len(await cog.store.audit_rows(eid)) == before_audit
 
 
@@ -1826,7 +1826,7 @@ async def test_confirm_refuses_inactive_status(cog):
                                  actor_id=0, action='import')
     i = interaction(user_id=7, mod=True)
     await cog.events_confirm.callback(cog, i, event_id=eid)
-    assert 'only pending or approved' in i.response.sent[0].content
+    assert 'only pending or approved' in i.response.sent[-1].content
     assert (await cog.store.get(eid))['date_status'] == 'estimated'
 
 

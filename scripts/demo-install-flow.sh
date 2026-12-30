@@ -2,14 +2,18 @@
 # Demo script showing what the new install-systemd.sh prompts look like
 # (This is just for demonstration - doesn't actually install anything)
 
+SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
+PROJECT_DIR="$(cd -- "$SCRIPT_DIR/.." && pwd)"
+ACTUAL_USER="${USER:-$(id -un)}"
+
 GREEN='\033[0;32m'
 BLUE='\033[0;34m'
 YELLOW='\033[1;33m'
 NC='\033[0m'
 
 echo -e "${GREEN}Penguin Overlord - systemd Installer${NC}"
-echo "Project: /home/chiefgyk3d/src/penguin-overlord"
-echo "User: chiefgyk3d"
+echo "Project: $PROJECT_DIR"
+echo "User: $ACTUAL_USER"
 echo ""
 echo "Choose deployment mode:"
 echo "  1) Python (virtual environment)"

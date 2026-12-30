@@ -674,3 +674,54 @@ def test_mod_context_max_age_seconds_parses_and_validates():
     for bad in ('0', '-10', '999999', 'nan', 'soon'):
         message = _problems(MOD_CONTEXT_MAX_AGE_SECONDS=bad)
         assert 'MOD_CONTEXT_MAX_AGE_SECONDS' in message
+
+
+# -- Gemini keypool and events AI feature config ----------------------------
+
+def test_gemini_keypool_config_parses_dedupes_and_redacts_repr():
+    k1 = 'test-keypool-secret-one'
+    k2 = 'test-keypool-secret-two'
+    config = _load(
+        GEMINI_API_KEYS=f' {k1} , your_key_here , {k2} , {k1} , ',
+        GEMINI_KEY_DAILY_QUOTA='150',
+        AI_EVENTS_ENABLED='true',
+        AI_EVENTS_MODEL='gemma4:12b',
+    )
+    assert [s.reveal() for s in config.ai.gemini_api_keys] == [k1, k2]
+    assert config.ai.gemini_key_daily_quota == 150
+    assert config.ai.features['events'].enabled is True
+    assert config.ai.features['events'].model == 'gemma4:12b'
+    text = repr(config)
+    assert k1 not in text and k2 not in text
+
+
+def test_gemini_key_daily_quota_defaults_and_rejects_invalid():
+    assert _load().ai.gemini_api_keys == ()
+    assert _load().ai.gemini_key_daily_quota == 200
+    assert 'GEMINI_KEY_DAILY_QUOTA' in _problems(GEMINI_KEY_DAILY_QUOTA='0')
+    assert 'GEMINI_KEY_DAILY_QUOTA' in _problems(GEMINI_KEY_DAILY_QUOTA='-5')
+    assert 'GEMINI_KEY_DAILY_QUOTA' in _problems(GEMINI_KEY_DAILY_QUOTA='many')
+
+
+def test_gemini_metrics_exist():
+    from utils import metrics
+    assert hasattr(metrics, 'GEMINI_REQUESTS')
+    assert hasattr(metrics, 'GEMINI_QUOTA_REMAINING')
+    metrics.GEMINI_REQUESTS.labels(key_id='12345678', outcome='ok').inc()
+    metrics.GEMINI_QUOTA_REMAINING.labels(key_id='12345678').set(199)
+
+
+def test_gemini_api_keys_resolves_through_secrets_manager():
+    def fake_secrets(platform, key):
+        if (platform, key) == ('GEMINI', 'API_KEYS'):
+            return 'doppler-key-one, doppler-key-two'
+        return None
+
+    cfg = load_config(
+        {'DISCORD_BOT_TOKEN': TOKEN, 'GEMINI_API_KEYS': 'env-key-ignored'},
+        secrets=fake_secrets,
+    )
+    assert [s.reveal() for s in cfg.ai.gemini_api_keys] == [
+        'doppler-key-one',
+        'doppler-key-two',
+    ]

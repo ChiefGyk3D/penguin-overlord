@@ -29,11 +29,11 @@ from typing import Optional
 
 from utils.config import AiConfig, AiFeatureConfig, load_ai_config
 
-KNOWN_FEATURES = ('roasting', 'moderation', 'news', 'cve', 'legislation')
+KNOWN_FEATURES = ('roasting', 'moderation', 'news', 'cve', 'legislation', 'events')
 
-# Features whose inputs are other people's messages: content must never be
-# sent to a remote provider, whatever the fallback flags say.
-LOCAL_ONLY_FEATURES = frozenset({'moderation'})
+# Features whose inputs are other people's messages or member-submitted text:
+# content must never be sent to a remote provider, whatever the fallback flags say.
+LOCAL_ONLY_FEATURES = frozenset({'moderation', 'events'})
 
 _NO_OVERRIDES = AiFeatureConfig()
 
@@ -58,6 +58,29 @@ def gemini_api_key(ai: Optional[AiConfig] = None) -> Optional[str]:
     return key.reveal() if key else None
 
 
+def gemini_api_keys(ai: Optional[AiConfig] = None) -> tuple[str, ...]:
+    """Deduplicated pool keys from GEMINI_API_KEYS with GEMINI_API_KEY appended if set."""
+    settings = _settings(ai)
+    seen: set[str] = set()
+    keys: list[str] = []
+    for secret in settings.gemini_api_keys:
+        raw = secret.reveal().strip()
+        if raw and raw not in seen:
+            seen.add(raw)
+            keys.append(raw)
+    if settings.gemini_api_key:
+        raw = settings.gemini_api_key.reveal().strip()
+        if raw and raw not in seen:
+            seen.add(raw)
+            keys.append(raw)
+    return tuple(keys)
+
+
+def gemini_key_daily_quota(ai: Optional[AiConfig] = None) -> int:
+    """Configured per-key daily request quota (Pacific day)."""
+    return _settings(ai).gemini_key_daily_quota
+
+
 @dataclass
 class FeatureConfig:
     feature: str
@@ -75,21 +98,22 @@ class FeatureConfig:
 
 def get_feature_config(feature: str, ai: Optional[AiConfig] = None) -> FeatureConfig:
     """Resolve the effective config for one feature. Always a fresh object."""
+    normalized = feature.strip().lower() if isinstance(feature, str) else ''
     settings = _settings(ai)
-    override = settings.features.get(feature, _NO_OVERRIDES)
+    override = settings.features.get(normalized, _NO_OVERRIDES)
 
     gemini_fallback = override.gemini_fallback
     if gemini_fallback is None:
         gemini_fallback = settings.gemini_fallback
-    if feature in LOCAL_ONLY_FEATURES:
-        # Moderation scans other people's messages: local inference only.
+    if normalized in LOCAL_ONLY_FEATURES:
+        # Moderation and events scan member-submitted content: local inference only.
         gemini_fallback = False
 
     def inherited(value, default):
         return default if value is None else value
 
     return FeatureConfig(
-        feature=feature,
+        feature=normalized,
         enabled=settings.enabled and override.enabled,
         model=override.model or settings.default_model,
         host=override.ollama_host or settings.ollama_host,
@@ -145,6 +169,7 @@ class RuntimeConfig:
     retry_delay_base: float
     reconnect_interval: float
     gemini_model: str
+    gemini_key_daily_quota: int = 200
 
 
 def get_runtime_config(ai: Optional[AiConfig] = None) -> RuntimeConfig:
@@ -157,4 +182,5 @@ def get_runtime_config(ai: Optional[AiConfig] = None) -> RuntimeConfig:
         retry_delay_base=settings.retry_delay_base,
         reconnect_interval=settings.reconnect_interval,
         gemini_model=settings.gemini_model,
+        gemini_key_daily_quota=settings.gemini_key_daily_quota,
     )

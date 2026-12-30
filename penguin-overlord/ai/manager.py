@@ -23,6 +23,7 @@ import time
 
 from ai import config as ai_config
 from ai.guardrails import Guardrails
+from ai.keypool import KeyPool
 from ai.providers import GeminiProvider, OllamaProvider
 from ai.queue import BoundedRequestQueue
 from utils import metrics
@@ -32,9 +33,18 @@ logger = logging.getLogger(__name__)
 
 _INHERIT = object()   # "use the feature's own value" (None means "send nothing")
 
+# Strict allowlist of non-member public-web extraction features permitted to
+# call AIManager.generate_remote(). Moderation, member chat, and member-submitted
+# events are never allowed here.
+REMOTE_EXTRACT_FEATURES = frozenset({
+    'remote_extract',
+    'events_discovery',
+    'events_verify',
+})
+
 
 class AIManager:
-    def __init__(self, ai_settings=None):
+    def __init__(self, ai_settings=None, *, db=None, keypool: KeyPool = None):
         """*ai_settings* is a `utils.config.AiConfig`. The cogs pass
         `self.bot.config.ai`; None means a lenient read of the environment,
         for tests and tooling that have no Config."""
@@ -42,8 +52,8 @@ class AIManager:
         runtime = ai_config.get_runtime_config(ai_settings)
         self._runtime = runtime
         self._ollama_providers = {}  # host -> OllamaProvider
-        self._gemini = GeminiProvider(ai_config.gemini_api_key(ai_settings),
-                                      runtime.gemini_model)
+        self._keypool = keypool if keypool is not None else KeyPool.from_config(ai_settings, db=db)
+        self._gemini = GeminiProvider(model=runtime.gemini_model, keypool=self._keypool)
         self._queue = BoundedRequestQueue(
             max_concurrent=runtime.max_concurrent,
             max_pending=runtime.max_pending,
@@ -51,6 +61,14 @@ class AIManager:
         )
         self._guardrails = Guardrails()
         self._provider_lock = asyncio.Lock()
+
+    def attach_database(self, db) -> None:
+        """Attach the shared ModerationDatabase for keypool quota persistence."""
+        self._keypool.attach_database(db)
+
+    @property
+    def keypool(self) -> KeyPool:
+        return self._keypool
 
     # -- provider plumbing --------------------------------------------------
 
@@ -74,6 +92,7 @@ class AIManager:
         return {
             'enabled': ai_config.ai_enabled(self.ai_settings),
             'gemini_available': self._gemini.available,
+            'gemini_pool_size': len(self._keypool),
             'queue_pending': self._queue.pending,
             'queue_rejected': self._queue.rejected_count,
             'ollama_hosts': {
@@ -142,6 +161,57 @@ class AIManager:
         metrics.AI_REQUESTS.labels(feature=feature, outcome='ok').inc()
         return cleaned
 
+    async def generate_remote(
+        self,
+        prompt: str,
+        system_prompt: str = None,
+        *,
+        model: str = None,
+        temperature: float = 0.1,
+        max_tokens: int = 1024,
+        timeout: float = 30.0,
+        feature: str = 'remote_extract',
+    ):
+        """Call the remote provider directly for scheduled public-web extraction.
+
+        Strictly for public scraped content; fail-closed against any feature
+        outside REMOTE_EXTRACT_FEATURES (moderation, member chat, and
+        member-submitted events are never allowed). Returns raw extracted text
+        or None when no usable key is available.
+        """
+        normalized_feature = feature.strip().lower() if isinstance(feature, str) else ''
+        if normalized_feature in ai_config.LOCAL_ONLY_FEATURES:
+            raise ValueError(
+                f"Feature '{normalized_feature}' is local-only and cannot use generate_remote()"
+            )
+        if normalized_feature not in REMOTE_EXTRACT_FEATURES:
+            raise ValueError(
+                f"Feature '{normalized_feature}' is not permitted for generate_remote()"
+            )
+        if isinstance(prompt, str) and prompt.strip().lower() in ai_config.LOCAL_ONLY_FEATURES:
+            raise ValueError(
+                'Refusing generate_remote(): first positional argument looks like a '
+                'local-only feature name rather than a public extraction prompt'
+            )
+        if not self._gemini.available:
+            return None
+
+        started = time.monotonic()
+        result = await self._gemini.generate(
+            model=model,
+            prompt=prompt,
+            system_prompt=system_prompt,
+            temperature=temperature,
+            max_tokens=max_tokens,
+            timeout=timeout,
+        )
+        metrics.AI_LATENCY.labels(feature=normalized_feature).observe(time.monotonic() - started)
+        if result is None:
+            metrics.AI_REQUESTS.labels(feature=normalized_feature, outcome='unavailable').inc()
+            return None
+        metrics.AI_REQUESTS.labels(feature=normalized_feature, outcome='ok').inc()
+        return result
+
     async def _generate_with_fallback(self, cfg, prompt, system_prompt,
                                       temperature, max_tokens, timeout):
         provider = await self._provider_for(cfg.host)
@@ -175,18 +245,25 @@ _manager = None
 _manager_lock = asyncio.Lock()
 
 
-async def get_ai_manager(ai_settings=None) -> AIManager:
+async def get_ai_manager(ai_settings=None, *, db=None) -> AIManager:
     """Process-wide AIManager singleton (lock-guarded).
 
     The first caller's *ai_settings* build it and every later caller shares
     it, which is what the bot wants: one queue and one connection pool for
-    all features, configured from the one Config loaded at startup.
+    all features, configured from the one Config loaded at startup. When
+    remote pool keys are configured and no explicit *db* was supplied, the
+    shared ModerationDatabase is attached automatically so daily quota usage
+    persists across restarts.
     """
     global _manager
-    if _manager is None:
-        async with _manager_lock:
-            if _manager is None:
-                _manager = AIManager(ai_settings)
+    async with _manager_lock:
+        if _manager is None:
+            _manager = AIManager(ai_settings, db=db)
+        elif db is not None:
+            _manager.attach_database(db)
+        if _manager.keypool.has_keys and not _manager.keypool.has_database:
+            from utils.database import get_database
+            _manager.attach_database(await get_database())
     return _manager
 
 

@@ -933,12 +933,29 @@ async def test_context_ring_ignores_dms_and_resolves_unresolved_mentions(banter)
     assert 55 not in banter._context
 
     await banter.on_message(
-        make_message("ping <@999999999999999999> check <#888888888888888888>", user_id=1, channel_id=56)
+        make_message(
+            "ping <@999999999999999999> role <@&777777777777777777> check <#888888888888888888>",
+            user_id=1,
+            channel_id=56,
+        )
     )
     entry = banter._context[56][-1]
     assert "<@999999999999999999>" not in entry.text
+    assert "<@&777777777777777777>" not in entry.text
     assert "<#888888888888888888>" not in entry.text
-    assert "[user]" in entry.text and "[channel]" in entry.text
+    assert "[user]" in entry.text and "[role]" in entry.text and "[channel]" in entry.text
+
+    # _resolve_mentions itself replaces unresolved mention tokens before downstream sanitization
+    raw_msg = make_message("", user_id=1, channel_id=56)
+    resolved = banter._resolve_mentions(raw_msg, "<@123> <@&456> <#789>")
+    assert resolved == "[user] [role] [channel]"
+
+    # Bot display_name PII is redacted in _record_bot_sent_context
+    banter.bot.user = types.SimpleNamespace(display_name="bot@example.com 93.184.216.34", name="bot")
+    banter._record_bot_sent_context(56, types.SimpleNamespace(id=56001), "burn", 100.0)
+    bot_entry = banter._context[56][-1]
+    assert "bot@example.com" not in bot_entry.display_name
+    assert "93.184.216.34" not in bot_entry.display_name
 
 
 # -- reply-to-bot comebacks (issue #426) ------------------------------------

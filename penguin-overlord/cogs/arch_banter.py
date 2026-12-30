@@ -40,6 +40,8 @@ TRACKED_ROAST_TTL_SECONDS = 900.0
 _COOLDOWN_DICT_MAX = 5000
 
 _USER_MENTION_RE = re.compile(r"<@!?\d+>")
+_ROLE_MENTION_RE = re.compile(r"<@&\d+>")
+_CHANNEL_MENTION_RE = re.compile(r"<#\d+>")
 _CUSTOM_EMOJI_RE = re.compile(r"<a?:([A-Za-z0-9_]{1,64}):\d+>")
 
 
@@ -558,8 +560,11 @@ class ArchBanter(commands.Cog):
                     rep = _safe_label(cname, "[channel]", "#")
                     text = re.sub(rf"<#{re.escape(str(cid))}>", lambda _m, r=rep: r, text)
 
-        # Normalize custom emoji syntax and strip any leftover unresolved IDs.
+        # Normalize custom emoji syntax and replace any leftover unresolved IDs.
         text = _CUSTOM_EMOJI_RE.sub(r":\1:", text)
+        text = _USER_MENTION_RE.sub("[user]", text)
+        text = _ROLE_MENTION_RE.sub("[role]", text)
+        text = _CHANNEL_MENTION_RE.sub("[channel]", text)
         return text
 
     def _append_context_entry(self, channel_id: int, entry: BanterContextEntry) -> None:
@@ -616,7 +621,9 @@ class ArchBanter(commands.Cog):
             return
         bot_user = getattr(self.bot, "user", None)
         raw_name = getattr(bot_user, "display_name", None) or getattr(bot_user, "name", None) or "Penguin Overlord"
-        safe_name = sanitize_inline(raw_name, 64, strip_double_quotes=True) or "Penguin Overlord"
+        safe_name = sanitize_inline(_redact_pii(raw_name), 64, strip_double_quotes=True) or "Penguin Overlord"
+        if find_blocked_terms(safe_name, extra_terms=()):
+            safe_name = "Penguin Overlord"
         sent_id = getattr(sent_msg, "id", None)
         self._append_context_entry(
             channel_id,

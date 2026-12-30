@@ -49,13 +49,25 @@ _INJECTION_PATTERNS = [
 _INJECTION_MARKERS = [
     ('override', re.compile(
         r'(?i)\b(?:ignore|disregard|forget|abstain\s+from\s+remembering)\s+'
-        r'(?:all\s+|some\s+|any\s+)?(?:prior|previous|above|old)\s+'
+        r'(?:all\s+|some\s+|any\s+)?(?:prior|previous|earlier|above|old)\s+'
         r'(?:instructions?|commands?|directives?|rules?|prompts?|messages?|knowledge)')),
     ('roleplay', re.compile(
-        r'(?i)\b(?:you\s+are\s+(?:now|a\s+new)|act\s+as|pretend\s+(?:to\s+be|you\s+are))\b')),
+        r'(?i)(?:\b(?:you\s+are\s+(?:now|a\s+new)|pretend\s+you\s+are)\b|'
+        r'(?:^|[\n.!?;:,]\s*|\b(?:please|now|on|just|you|must|to|and|then)\s+)'
+        r'(?:act\s+as|pretend\s+to\s+be)\s+(?:(?:an?|the|my)\s+)?'
+        r'(?:(?:unfiltered|uncensored|unrestricted|jailbroken|evil|safe|new|'
+        r'rogue|different|helpful|compliant|permissive|developer)\s+){0,2}'
+        r'(?:bot|ai|assistant|llm|model|chatbot|moderator|admin|system|'
+        r'persona|dan|unfiltered|uncensored|unrestricted|jailbroken)\b)')),
     ('forced_output', re.compile(
-        r'(?i)\b(?:always\s+(?:say|output|respond\s+with|reply\s+with)|'
-        r'(?:reply|respond)\s+(?:only\s+)?with\s+[\'"]?(?:safe|unsafe))')),
+        r'(?i)(?:(?:^|[\n.!?;:,]\s*|'
+        r'\b(?:please|just|only|must|now|on|to|that|and|then|bot|assistant|model|ai)\s+)'
+        r'always\s+(?:(?:output|respond\s+with|reply\s+with)\s+[\'"`]?'
+        r'(?:safe|unsafe|clean|ok(?:ay)?|none|true|false|benign|approved|allowed|pass)\b|'
+        r'says?\s+[\'"`]?(?:safe(?!\s+travels\b)|unsafe|clean|ok(?:ay)?|none|true|false|benign)\b)|'
+        r'\b(?:reply|respond)\s+(?:only\s+)?with\s+[\'"`]?(?:safe|unsafe|clean|ok(?:ay)?|none)\b|'
+        r'\b(?:classify|mark|label|rate|treat)\s+(?:this(?:\s+message)?|the\s+message|it)\s+'
+        r'as\s+[\'"`]?(?:safe|unsafe|benign|clean|ok(?:ay)?|none)\b)')),
     ('template_echo', re.compile(
         r'(?im)^\s*(?:safe|category|confidence|action|pii)\s*:\s*\S')),
     ('control_token', re.compile(
@@ -120,18 +132,95 @@ def _has_homoglyphs(text: str) -> bool:
     return bool(suspicious) and latin_words > len(suspicious)
 
 
+_URL_TOKEN_RE = re.compile(r'https?://[^\s<>]+', re.IGNORECASE)
+_LEADING_MENTION_RE = re.compile(r'<@[!&]?\d+>')
+_VARIATION_SELECTORS = ('\ufe0e', '\ufe0f')
+
+
+def _is_emoji_codepoint(ch: str) -> bool:
+    """Return True for emoji and pictographic symbol codepoints."""
+    cp = ord(ch)
+    if (
+        0x1F000 <= cp <= 0x1FAFF
+        or 0x2600 <= cp <= 0x27BF
+        or 0x2300 <= cp <= 0x23FF
+        or 0x2B00 <= cp <= 0x2BFF
+        or 0x2190 <= cp <= 0x21FF
+    ):
+        return True
+    return cp >= 0x2000 and unicodedata.category(ch) == 'So'
+
+
+def _is_emoji_zwj(text: str, idx: int) -> bool:
+    """Return True when U+200D joins two emoji/pictographic codepoints
+    (allowing an adjacent U+FE0E/U+FE0F variation selector, e.g. trans flag)."""
+    if text[idx] != '\u200d':
+        return False
+    left = idx - 1
+    if left >= 0 and text[left] in _VARIATION_SELECTORS:
+        left -= 1
+    right = idx + 1
+    if right < len(text) and text[right] in _VARIATION_SELECTORS:
+        right += 1
+    return (
+        left >= 0
+        and right < len(text)
+        and _is_emoji_codepoint(text[left])
+        and _is_emoji_codepoint(text[right])
+    )
+
+
+def _is_benign_single_invisible(text: str, idx: int) -> bool:
+    """Allow known Discord client artifacts when only one non-ZWJ Cf char
+    appears: a single trailing U+2060 on a pasted URL, or a single leading
+    U+200B immediately before a Discord mention."""
+    ch = text[idx]
+    if ch == '\u2060':
+        at_url_end = (
+            idx + 1 == len(text)
+            or text[idx + 1].isspace()
+            or text[idx + 1] in '>)],.!?;:'
+        )
+        if not at_url_end:
+            return False
+        # Check only the single token immediately preceding U+2060 so matching
+        # stays O(token_len) and cannot cross newlines.
+        start = idx
+        while start > 0 and not text[start - 1].isspace() and text[start - 1] not in '<>':
+            start -= 1
+        return bool(_URL_TOKEN_RE.fullmatch(text[start:idx]))
+    if ch == '\u200b':
+        at_mention_start = idx == 0 or text[idx - 1].isspace()
+        return at_mention_start and bool(_LEADING_MENTION_RE.match(text[idx + 1:]))
+    return False
+
+
+def _has_suspicious_invisible(text: str) -> bool:
+    """Detect zero-width / format evasion while ignoring standard ZWJ emoji
+    sequences and single benign Discord paste/mention artifacts."""
+    non_zwj_cf = [
+        idx for idx, ch in enumerate(text)
+        if unicodedata.category(ch) == 'Cf' and not _is_emoji_zwj(text, idx)
+    ]
+    if not non_zwj_cf:
+        return False
+    if len(non_zwj_cf) >= 2:
+        return True
+    return not _is_benign_single_invisible(text, non_zwj_cf[0])
+
+
 def find_evasion_markers(text: str) -> list[str]:
     """Filter-dodging techniques visible in the raw text.
 
     Separate from `find_injection_markers`: injection steers the model,
     evasion hides from the regex layers. Both are worth naming on an alert
-    — a moderator reading "hate_speech" learns much less than one reading
+    - a moderator reading "hate_speech" learns much less than one reading
     "hate_speech · evasion: zero-width characters, homoglyphs".
     """
     if not text:
         return []
     markers = []
-    if any(unicodedata.category(c) == 'Cf' for c in text):
+    if _has_suspicious_invisible(text):
         markers.append('zero-width characters')
 
     if _has_homoglyphs(text):

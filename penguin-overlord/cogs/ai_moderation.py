@@ -17,6 +17,7 @@ Configuration (env / secrets):
     MOD_CHANNELS=                REQUIRED: comma-separated channel IDs to
                                  watch (allowlist — empty watches nothing)
     MOD_IGNORED_ROLES=           comma-separated role IDs exempt from scans
+    MOD_IGNORE_MODERATORS=true   exempt Discord moderators/admins from scans
     MOD_MIN_CONFIDENCE=0.75      floor for any (future) automatic action
     MOD_ALERT_MIN_CONFIDENCE=0.0 suppress non-forced alerts below this
                                  confidence (hate_speech/doxxing/self_harm/
@@ -192,6 +193,7 @@ class AIModeration(commands.Cog):
         self.ping_role_id = settings.ping_role_id
         self.watched_channels = set(settings.channels)
         self.ignored_roles = set(settings.ignored_roles)
+        self.ignore_moderators = settings.ignore_moderators
 
         # Trust tiers: tenure-based (new -> member -> veteran) plus explicit
         # role-based classes for trusted staff and content creators.
@@ -265,9 +267,9 @@ class AIModeration(commands.Cog):
 
     def _trust_tier(self, member) -> str:
         """new -> member -> veteran by tenure; trusted/creator by role.
-        Fully exempt users (mods) never reach here — MOD_IGNORED_ROLES
-        gates them out in _eligible(). Shared with the newcomer helper,
-        which asks the same question for a friendlier reason."""
+        Fully exempt users (mods) never reach here - MOD_IGNORE_MODERATORS
+        and MOD_IGNORED_ROLES gate them out in _eligible(). Shared with the
+        newcomer helper, which asks the same question for a friendlier reason."""
         from utils.trust import trust_tier
         return trust_tier(
             member,
@@ -286,6 +288,10 @@ class AIModeration(commands.Cog):
         if isinstance(message.author, discord.Member):
             if any(role.id in self.ignored_roles for role in message.author.roles):
                 return False
+            if self.ignore_moderators:
+                perms = message.author.guild_permissions
+                if perms.moderate_members or perms.administrator:
+                    return False
         return True
 
     @commands.Cog.listener()

@@ -1075,6 +1075,24 @@ class AIModeration(commands.Cog):
                     return
             return
 
+        # Preserve oldest-first chronological order even when concurrent scans
+        # complete out of arrival order (e.g. a fast message finishing before
+        # a slower LLM-scanned message).
+        if (
+            context
+            and isinstance(context[-1], ContextEntry)
+            and context[-1].monotonic_ts > entry.monotonic_ts
+        ):
+            existing_items = list(context)
+            plain_str = [e for e in existing_items if isinstance(e, str)]
+            structured = [e for e in existing_items if isinstance(e, ContextEntry)]
+            structured.append(entry)
+            structured.sort(key=lambda e: e.monotonic_ts)
+            merged = (plain_str + structured)[-MOD_CONTEXT_RING_SIZE:]
+            context.clear()
+            context.extend(merged)
+            return
+
         context.append(entry)
 
     async def _maybe_backfill_context(self, message, now: float) -> None:

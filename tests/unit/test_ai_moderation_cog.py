@@ -2116,3 +2116,58 @@ async def test_daybreak_r2_regressions_repeated_attacks_after_mention_and_evicti
     assert gated_chan not in tier_cog._backfill_waiters
     for kw in tier_cog.analyzer.call_kwargs[-2:]:
         assert any('backfilled line under eviction pressure' in line for line in kw['context_messages'])
+
+
+async def test_concurrent_out_of_order_completion_preserves_chronological_ring(cog, monkeypatch):
+    import asyncio
+
+    clock = [11000.0]
+    monkeypatch.setattr('cogs.ai_moderation.time.monotonic', lambda: clock[0])
+
+    slow_started = asyncio.Event()
+    slow_release = asyncio.Event()
+
+    class GatedAnalyzer:
+        def __init__(self):
+            self.call_kwargs = []
+
+        async def analyze(self, content, username, **kw):
+            self.call_kwargs.append(kw)
+            if 'older slow message' in content:
+                slow_started.set()
+                await slow_release.wait()
+            return SAFE_RESULT
+
+    cog.analyzer = GatedAnalyzer()
+    cog.db = FakeDB()
+    cog.user_cooldown = 0.0
+
+    # Message 1 arrives at t=11000 and blocks inside analyze().
+    m_old = _make_rich_message(
+        'older slow message arrives first', msg_id=1401, author_id=801, display_name='alice',
+    )
+    task_old = asyncio.create_task(cog._scan_message(m_old, m_old.content))
+    await slow_started.wait()
+
+    # Message 2 arrives later at t=11015 and finishes immediately before Message 1.
+    clock[0] = 11015.0
+    m_new = _make_rich_message(
+        'newer fast message finishes first', msg_id=1402, author_id=802, display_name='bob',
+    )
+    await cog._scan_message(m_new, m_new.content)
+
+    # Release Message 1; ring must stay oldest-first (m_old before m_new).
+    slow_release.set()
+    await task_old
+
+    clock[0] = 11020.0
+    m_probe = _make_rich_message(
+        'probe checking chronological order', msg_id=1403, author_id=803, display_name='carol',
+    )
+    await cog._scan_message(m_probe, m_probe.content)
+
+    ctx = cog.analyzer.call_kwargs[-1]['context_messages']
+    assert len(ctx) == 2
+    assert 'older slow message arrives first' in ctx[0]
+    assert 'newer fast message finishes first' in ctx[1]
+    assert ctx[0].startswith('[-20s]') and ctx[1].startswith('[-5s]')

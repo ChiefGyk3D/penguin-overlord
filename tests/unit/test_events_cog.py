@@ -2279,7 +2279,7 @@ async def test_run_verify_discovers_newly_announced_known_events_seed(cog, monke
 async def test_run_discovery_aggregators_cap_dedupe_offtopic_and_metrics(cog, monkeypatch):
     from utils import events_discovery as ed
     from utils.config import load_ai_config
-    guild, channels = wire(cog)
+    wire(cog)
     cog.cfg = cog.cfg.__class__(**{**cog.cfg.__dict__, 'discovery_max_queue': 2})
 
     # Pre-seed one rejected event (180-day rejected memory) so discovery skips it as dup.

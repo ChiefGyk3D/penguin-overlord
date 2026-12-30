@@ -1166,7 +1166,7 @@ def _score_near_duplicate(cand: Mapping, existing: Mapping) -> Optional[tuple[fl
 
     # Subset of discriminating tokens (catches 'BSides RDU (Raleigh-Durham)' vs
     # 'BSides RDU', 'GrrCON' vs 'GrrCON Grand Rapids', 'Dayton Hamvention' vs 'Hamvention').
-    if set_a <= set_b or set_b <= set_a:
+    if set_a.issubset(set_b) or set_b.issubset(set_a):
         smaller = min(len(set_a), len(set_b))
         larger = max(len(set_a), len(set_b))
         score = 0.85 + 0.14 * (smaller / larger)

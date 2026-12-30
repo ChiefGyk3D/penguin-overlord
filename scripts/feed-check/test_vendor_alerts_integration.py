@@ -5,6 +5,10 @@ Comprehensive test for vendor_alerts integration
 
 import sys
 import os
+from pathlib import Path
+
+REPO_ROOT = Path(__file__).resolve().parents[2]
+BOT_ROOT = REPO_ROOT / 'penguin-overlord'
 
 print("=" * 80)
 print("VENDOR ALERTS INTEGRATION TEST")
@@ -13,8 +17,8 @@ print()
 
 # Test 1: Check if vendor_alerts.py exists and has correct structure
 print("1. Checking vendor_alerts.py structure...")
-vendor_alerts_path = "penguin-overlord/cogs/vendor_alerts.py"
-if not os.path.exists(vendor_alerts_path):
+vendor_alerts_path = BOT_ROOT / 'cogs' / 'vendor_alerts.py'
+if not vendor_alerts_path.is_file():
     print("   ✗ File not found!")
     sys.exit(1)
 
@@ -42,7 +46,7 @@ print(f"   ✓ Found {sources_count} vendor alert sources")
 
 # Test 3: Verify news_manager.py integration
 print("\n3. Checking news_manager.py integration...")
-news_manager_path = "penguin-overlord/cogs/news_manager.py"
+news_manager_path = BOT_ROOT / 'cogs' / 'news_manager.py'
 with open(news_manager_path) as f:
     nm_content = f.read()
     
@@ -58,25 +62,27 @@ with open(news_manager_path) as f:
         print("   ✗ vendor_alerts not in Literal types")
         sys.exit(1)
 
-# Test 4: Check deploy-news-timers.sh
-print("\n4. Checking deploy-news-timers.sh...")
-timer_script_path = "scripts/deploy-news-timers.sh"
+# Test 4: Check the current systemd installer. The old deploy-news-timers.sh
+# entry point is no longer used.
+print("\n4. Checking install-systemd.sh...")
+timer_script_path = REPO_ROOT / 'scripts' / 'install-systemd.sh'
 with open(timer_script_path) as f:
     timer_content = f.read()
     
-    if 'create_service "vendor_alerts"' in timer_content:
+    if 'create_news_service "vendor_alerts"' in timer_content:
         print("   ✓ vendor_alerts service creation added")
     else:
         print("   ✗ vendor_alerts service not added")
         sys.exit(1)
     
-    if 'create_timer "vendor_alerts"' in timer_content:
+    if 'create_news_timer "vendor_alerts"' in timer_content:
         print("   ✓ vendor_alerts timer creation added")
     else:
         print("   ✗ vendor_alerts timer not added")
         sys.exit(1)
     
-    if 'vendor_alerts' in re.search(r'for category in ([^;]+);', timer_content).group(1):
+    category_loop = re.search(r'for category in ([^;]+); do', timer_content)
+    if category_loop and 'vendor_alerts' in category_loop.group(1):
         print("   ✓ vendor_alerts in enable/start loop")
     else:
         print("   ✗ vendor_alerts not in enable/start loop")
@@ -114,8 +120,8 @@ print("Next steps:")
 print("1. Restart the bot to load the vendor_alerts cog")
 print("2. Configure vendor_alerts channel: /news set_channel category:vendor_alerts")
 print("3. Enable vendor_alerts: /news enable category:vendor_alerts")
-print("4. Deploy systemd timer: sudo ./scripts/deploy-news-timers.sh")
+print("4. Deploy systemd timers: ./scripts/install-systemd.sh")
 print()
 print(f"Total vendor alert sources: {len(sources)}")
-print("Update interval: Every 4 hours at :25")
+print("Update interval: Every 30 minutes at :25 and :55")
 print()

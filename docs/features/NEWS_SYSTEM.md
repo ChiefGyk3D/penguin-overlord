@@ -140,8 +140,9 @@ vendor alerts keeps its last 500 item IDs.
 ## State files
 
 All under the data directory resolved by `utils/state.py`: `DATA_DIR` if
-set, else `/app/data` when it exists (the Docker volume), else the repo's
-`data/`. `news_runner.py` writes its feed cache to `/app/data` directly.
+set, else `/app/data` when it exists (the Docker volume), else `data/`
+relative to the process working directory. `news_runner.py` uses `state_path()`
+for both `news_config.json` and its per-category feed cache.
 
 | File | Owner |
 |---|---|

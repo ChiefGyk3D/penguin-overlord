@@ -331,10 +331,12 @@ Last-Modified values and the recent GUIDs:
   the installer uses `kev_runner.py`, which keeps `data/kev_state.json`
   (relative to its working directory) instead.
 
-Location: `news_runner.py` writes its caches under `/app/data`, the volume
-the Docker image and the installer's `docker run` mount from the project's
-`data/` directory. In Python (venv) mode that path must exist and be
-writable by the service user, or the run fails before fetching anything.
+Location: `news_runner.py` resolves both `news_config.json` and its
+`feed_cache_<category>.json` files through `utils.state.state_path()`, the
+same configurable data-directory resolver used by the rest of the bot.
+`DATA_DIR` takes precedence; otherwise `/app/data` is used when the Docker
+volume is mounted, and `data/` relative to the process working directory is
+the fallback. The runner creates the resolved cache directory if needed.
 
 **Automatic cleanup**: Keeps last 50 GUIDs per feed
 

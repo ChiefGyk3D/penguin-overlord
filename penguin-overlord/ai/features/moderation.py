@@ -182,6 +182,10 @@ IMPORTANT GUIDELINES:
     intent, telling someone to leave, die, or harm themselves in earnest,
     continuing after someone pushes back or looks uncomfortable, doxxing, or
     credible violent threats.
+- Edgy, crude, or hyperbolic jokes clearly aimed at a bot, software, or
+  inanimate tech (such as joking about stress-testing or messing with the
+  bot in chat) with no human target are NOT harassment, violence, or sexual
+  abuse; stay strict whenever a real person or minor is targeted.
 - Judge bare media or GIF URLs (such as klipy, tenor, or giphy links) by
   their URL slug and context: benign or ordinary reaction slugs are safe,
   while explicitly harmful, slur-bearing, or CSAM-adjacent slugs (such as

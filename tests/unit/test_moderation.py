@@ -1367,3 +1367,40 @@ async def test_confirmed_only_infraction_count_excludes_unlabeled_and_fp(db):
     assert await db.get_user_infraction_count(1, 44, confirmed_only=True) == 1
     # Raw mode counts everything.
     assert await db.get_user_infraction_count(1, 44, exclude_false_positives=False) == 3
+
+
+async def test_bot_target_joke_guidance_and_reply_context_forwarded(monkeypatch):
+    from ai.features.moderation import MODERATION_SYSTEM_PROMPT, ReplyContext
+
+    assert 'aimed at a bot, software, or' in MODERATION_SYSTEM_PROMPT
+    assert 'real person or minor is targeted' in MODERATION_SYSTEM_PROMPT
+
+    monkeypatch.setenv('AI_MODERATION_MODEL', 'llama-guard3:8b')
+    monkeypatch.setenv('AI_MODERATION_SECOND_MODEL', 'gemma4:12b')
+    manager = TwoStageManager('unsafe\nS5', SECOND_SAFE)
+    analyzer = ModerationAnalyzer(manager)
+
+    r = await analyzer.analyze(
+        'time to stress-test this bot until its circuits melt lol',
+        'tux_tester',
+        channel_name='bot-playground',
+        context_messages=['[-5s] TestBot [bot]: try me, my uptime is unbeaten'],
+        reply_to=ReplyContext(
+            author='TestBot',
+            excerpt='try me, my uptime is unbeaten',
+            role_tag='[bot]',
+        ),
+        conversation_note=(
+            'Mutual exchange: tux_tester is replying to bot TestBot [bot] '
+            '(1 recent bot message(s) in the last 1m).'
+        ),
+    )
+
+    assert r.is_safe
+    assert len(manager.calls) == 2
+    assert manager.calls[0]['system_prompt'] is None
+    assert 'REPLYING TO' not in manager.calls[0]['prompt']
+    second_prompt = manager.calls[1]['prompt']
+    assert "REPLYING TO 'TestBot [bot]': \"try me, my uptime is unbeaten\"" in second_prompt
+    assert 'replying to bot TestBot [bot]' in second_prompt
+    assert 'aimed at a bot, software, or' in manager.calls[1]['system_prompt']

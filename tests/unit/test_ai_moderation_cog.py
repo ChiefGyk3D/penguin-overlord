@@ -2027,3 +2027,106 @@ async def test_daybreak_regressions_cross_channel_unrelated_bot_human_and_concur
     last_two_ctx = [kw['context_messages'] for kw in tier_cog.analyzer.call_kwargs[-2:]]
     for ctx in last_two_ctx:
         assert any('backfilled setup line from mod' in line for line in ctx)
+
+
+async def test_daybreak_r2_regressions_repeated_attacks_after_mention_and_eviction_lock(
+    tier_cog, monkeypatch,
+):
+    import asyncio
+    import cogs.ai_moderation as module
+
+    clock = [10000.0]
+    monkeypatch.setattr(module.time, 'monotonic', lambda: clock[0])
+
+    tier_cog.analyzer = RecordingAnalyzer(SAFE_RESULT)
+    tier_cog.db = FakeDB()
+    tier_cog.user_cooldown = 0.0
+
+    # R2-1: Target mentions author once, then author sends two attacks with no
+    # further response from target -> 2nd attack is One-sided targeting, NOT Mutual exchange.
+    author_a = types.SimpleNamespace(
+        id=701, display_name='bully_x', bot=False,
+        joined_at=datetime.now(timezone.utc) - timedelta(days=400), roles=[],
+    )
+    target_b = types.SimpleNamespace(
+        id=702, display_name='victim_y', bot=False,
+        joined_at=datetime.now(timezone.utc) - timedelta(days=400), roles=[],
+    )
+
+    m_initial = _make_rich_message(
+        'hey <@701> quick question about nginx config',
+        msg_id=1200, author_id=702, display_name='victim_y', joined_days=400,
+        mentions=[author_a],
+    )
+    await tier_cog._scan_message(m_initial, m_initial.content)
+
+    clock[0] = 10010.0
+    m_atk1 = _make_rich_message(
+        '<@702> figure it out yourself loser',
+        msg_id=1201, author_id=701, display_name='bully_x', joined_days=400,
+        mentions=[target_b],
+    )
+    await tier_cog._scan_message(m_atk1, m_atk1.content)
+
+    clock[0] = 10020.0
+    m_atk2 = _make_rich_message(
+        '<@702> seriously get out of this channel already',
+        msg_id=1202, author_id=701, display_name='bully_x', joined_days=400,
+        mentions=[target_b],
+    )
+    await tier_cog._scan_message(m_atk2, m_atk2.content)
+    note_r2_1 = tier_cog.analyzer.call_kwargs[-1]['conversation_note']
+    assert 'Mutual exchange' not in note_r2_1
+    assert 'One-sided targeting' in note_r2_1
+    assert '2 times' in note_r2_1
+
+    # R2-2: Channel eviction while a cold backfill is pending must NOT drop
+    # the active lock or trigger a duplicate history() call.
+    gated_chan = 404040404040404040
+    tier_cog.watched_channels.add(gated_chan)
+    gate = asyncio.Event()
+    started = asyncio.Event()
+    history_calls = []
+    now_utc = datetime.now(timezone.utc)
+    hist_item = _make_rich_message(
+        'backfilled line under eviction pressure', msg_id=1300, author_id=201,
+        display_name='mod_alice', moderate_members=True, channel_id=gated_chan,
+        created_at=now_utc - timedelta(seconds=10),
+    )
+
+    async def gated_history(*, limit, before):
+        history_calls.append(before.id)
+        started.set()
+        await gate.wait()
+        yield hist_item
+
+    # Ensure gated_chan is the oldest entry in _context before triggering eviction.
+    tier_cog._context.clear()
+    tier_cog._context_for(gated_chan)
+
+    msg_a = _make_rich_message(
+        'first message holding backfill lock', msg_id=1301, author_id=711,
+        display_name='u1', channel_id=gated_chan, history=gated_history,
+    )
+    task_a = asyncio.create_task(tier_cog._scan_message(msg_a, msg_a.content))
+    await started.wait()
+
+    # Create > 100 other channels to trigger eviction while gated_chan holds lock.
+    for extra_cid in range(500000, 500110):
+        tier_cog._context_for(extra_cid)
+
+    # Now Scan B arrives on gated_chan while Scan A's history() is still pending.
+    msg_b = _make_rich_message(
+        'second message arriving after eviction attempt', msg_id=1302, author_id=712,
+        display_name='u2', channel_id=gated_chan, history=gated_history,
+    )
+    task_b = asyncio.create_task(tier_cog._scan_message(msg_b, msg_b.content))
+    await asyncio.sleep(0)
+    gate.set()
+    await asyncio.gather(task_a, task_b)
+
+    assert history_calls == [1301]
+    assert gated_chan not in tier_cog._backfill_locks
+    assert gated_chan not in tier_cog._backfill_waiters
+    for kw in tier_cog.analyzer.call_kwargs[-2:]:
+        assert any('backfilled line under eviction pressure' in line for line in kw['context_messages'])

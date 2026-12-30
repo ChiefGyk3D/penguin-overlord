@@ -232,8 +232,8 @@ async def main():
     )
     ap.add_argument("--only", help='replay a single row id, or "labeled"')
     args = ap.parse_args()
-    args.reclaimed_tiers = set(args.reclaimed_tiers.split(","))
-    args.ignored_categories = {c.strip() for c in args.ignored_categories.split(",") if c.strip()}
+    args.reclaimed_tiers = {t.strip().lower() for t in args.reclaimed_tiers.split(",") if t.strip()}
+    args.ignored_categories = {c.strip().lower() for c in args.ignored_categories.split(",") if c.strip()}
     args.profile_obj = get_profile(args.profile)
 
     os.environ["AI_MODERATION_MODEL"] = args.model

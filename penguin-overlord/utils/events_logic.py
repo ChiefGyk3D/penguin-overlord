@@ -668,19 +668,22 @@ _CONTINENT_COUNTRIES: Mapping[str, frozenset[str]] = {
     'Africa': frozenset(('ZA', 'NG', 'KE', 'EG', 'MA', 'GH')),
 }
 
-# City names shared across continents, disambiguated by IANA timezone continent.
+# City names shared across regions, disambiguated strictly by exact IANA
+# timezone (never by broad continent). When the timezone does not match a
+# specific entry, leave the location unset rather than guessing wrong.
 _AMBIGUOUS_CITIES: Mapping[str, Mapping[str, tuple[str, Optional[str], str]]] = {
     'birmingham': {
-        'America': ('Birmingham', 'US-AL', 'US'),
-        'Europe': ('Birmingham', None, 'GB'),
+        'America/Chicago': ('Birmingham', 'US-AL', 'US'),
+        'Europe/London': ('Birmingham', None, 'GB'),
     },
     'london': {
-        'Europe': ('London', None, 'GB'),
-        'America': ('London', 'CA-ON', 'CA'),
+        'Europe/London': ('London', None, 'GB'),
+        'America/Toronto': ('London', 'CA-ON', 'CA'),
+        'America/Detroit': ('London', 'CA-ON', 'CA'),
     },
     'victoria': {
-        'America': ('Victoria', 'CA-BC', 'CA'),
-        'Australia': ('Melbourne', None, 'AU'),
+        'America/Vancouver': ('Victoria', 'CA-BC', 'CA'),
+        'Australia/Melbourne': ('Melbourne', None, 'AU'),
     },
 }
 
@@ -714,7 +717,6 @@ def infer_location(
     Location TBD. Returns None when no reliable match exists."""
     loaded = regions or load_regions()
     tz_key = (timezone_name or '').strip()
-    tz_continent = tz_key.split('/', 1)[0] if '/' in tz_key else None
     folded = _fold_ascii(title or '')
     if folded:
         tokens = folded.split()
@@ -730,8 +732,11 @@ def infer_location(
                     return city, None, country_code, 'national'
         for key in _SORTED_CITY_KEYS:
             if f' {key} ' in padded:
-                if key in _AMBIGUOUS_CITIES and tz_continent in _AMBIGUOUS_CITIES[key]:
-                    city, region_code, country_code = _AMBIGUOUS_CITIES[key][tz_continent]
+                if key in _AMBIGUOUS_CITIES:
+                    matched = _AMBIGUOUS_CITIES[key].get(tz_key)
+                    if matched is None:
+                        continue
+                    city, region_code, country_code = matched
                 else:
                     city, region_code, country_code = _CITY_HINTS[key]
                 if not _tz_compatible(tz_key, country_code):

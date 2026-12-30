@@ -469,14 +469,21 @@ class EventsStore:
         cursor = await self._conn.execute(sql, params)
         return [dict(r) for r in await cursor.fetchall()]
 
-    async def mark_verified(self, event_id: int, *, actor_id: int = 0) -> dict | None:
-        """Stamp last_verified_at on an event whose source page agrees,
-        supersede any obsolete open proposals for that event, and write a
-        verify_match audit row atomically."""
+    async def mark_verified_and_close(
+        self,
+        event_id: int,
+        *,
+        actor_id: int = 0,
+    ) -> tuple[dict | None, list[dict]]:
+        """Atomically stamp last_verified_at, close any obsolete open proposals
+        for *event_id*, and write the verify_match audit row in one transaction.
+
+        Returns (updated_event, closed_proposals) so the caller can refresh
+        Discord proposal cards after the single commit succeeds."""
         async with self.db.lock:
             before = await self._get_unlocked(event_id)
             if before is None:
-                return None
+                return None, []
             now = _utcnow()
             try:
                 open_cur = await self._conn.execute(
@@ -498,31 +505,15 @@ class EventsStore:
             except BaseException:
                 await self._conn.rollback()
                 raise
-        return after
+        closed = [{**r, 'status': 'ignored', 'decided_by': actor_id, 'decided_at': now} for r in superseded]
+        return after, closed
 
-    async def close_open_proposals_for(self, event_id: int, *, actor_id: int = 0) -> list[dict]:
-        """Close any remaining open proposals for *event_id* (for example when
-        a verified page reverted back to the calendar row) and return the
-        closed proposal dicts so the cog can strip buttons from their cards."""
-        async with self.db.lock:
-            now = _utcnow()
-            try:
-                cur = await self._conn.execute(
-                    "SELECT * FROM event_proposals WHERE event_id = ? AND status = 'open'",
-                    (event_id,))
-                rows = [self._decode_proposal(r) for r in await cur.fetchall()]
-                if not rows:
-                    return []
-                await self._conn.execute(
-                    """UPDATE event_proposals
-                       SET status = 'ignored', decided_by = ?, decided_at = ?
-                       WHERE event_id = ? AND status = 'open'""",
-                    (actor_id, now, event_id))
-                await self._conn.commit()
-            except BaseException:
-                await self._conn.rollback()
-                raise
-        return [{**r, 'status': 'ignored', 'decided_by': actor_id, 'decided_at': now} for r in rows]
+    async def mark_verified(self, event_id: int, *, actor_id: int = 0) -> dict | None:
+        """Stamp last_verified_at on an event whose source page agrees,
+        supersede any obsolete open proposals for that event, and write a
+        verify_match audit row atomically."""
+        after, _ = await self.mark_verified_and_close(event_id, actor_id=actor_id)
+        return after
 
     async def touch_verified(self, event_id: int) -> None:
         """Stamp last_verified_at without modifying updated_at or closing open

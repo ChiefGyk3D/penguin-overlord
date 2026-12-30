@@ -798,14 +798,18 @@ def _extract_ticket_url_from_jsonld(node: Mapping[str, Any]) -> Optional[str]:
 _TITLE_STOPWORDS = frozenset({
     'the', 'and', 'for', 'with', 'conference', 'con', 'summit', 'event', 'events',
     'expo', 'annual', 'security', 'cybersecurity', 'info', 'infosec', 'fest',
+    'bsides', 'def', 'defcon', 'owasp', 'sans', 'black', 'hat', 'blackhat',
+    'rsa', 'linuxfest', 'hamfest', 'ham', 'radio', 'foss', 'open', 'source',
+    'day', 'days', 'training', 'cyber', 'sec', 'workshop', 'meetup', 'chapter',
 })
 
 
 def _titles_compatible(expected_title: Optional[str], candidate_title: Optional[str]) -> bool:
-    """Return True when candidate_title is plausible for expected_title.
+    """Return True when candidate_title is a discriminating match for expected_title.
 
-    Prevents a conference page's unrelated sibling Event JSON-LD node from
-    being proposed as date/location updates for a different target event.
+    Prevents a conference page's unrelated sibling Event JSON-LD node (including
+    same-series siblings like 'BSides Austin' vs 'BSides Boston' or 'DEF CON 34'
+    vs 'DEF CON Training Singapore') from being applied to the wrong event.
     """
     if not expected_title or not candidate_title:
         return True
@@ -813,14 +817,17 @@ def _titles_compatible(expected_title: Optional[str], candidate_title: Optional[
     norm_got = normalize_title(candidate_title)
     if not norm_exp or not norm_got:
         return True
-    if norm_exp == norm_got or norm_exp in norm_got or norm_got in norm_exp:
+    if norm_exp == norm_got:
         return True
     exp_tokens = {t for t in norm_exp.split() if len(t) >= 2 and t not in _TITLE_STOPWORDS}
     got_tokens = {t for t in norm_got.split() if len(t) >= 2 and t not in _TITLE_STOPWORDS}
-    if not exp_tokens or not got_tokens:
-        exp_tokens = set(norm_exp.split())
-        got_tokens = set(norm_got.split())
-    return bool(exp_tokens & got_tokens)
+    if exp_tokens and got_tokens:
+        return bool(exp_tokens & got_tokens)
+    # If one side has discriminating tokens (e.g. 'singapore') and the other
+    # has only series stopwords (e.g. 'def con'), they are distinct events.
+    if exp_tokens or got_tokens:
+        return False
+    return norm_exp in norm_got or norm_got in norm_exp
 
 
 def _score_jsonld_candidate(candidate: Mapping[str, Any], expected_title: Optional[str]) -> tuple[int, int]:
@@ -1144,6 +1151,8 @@ async def extract_event_from_html(
                 merged[key] = value
     if not any(merged.values()):
         return None
+    if expected_title and merged.get('title') and not _titles_compatible(expected_title, merged['title']):
+        return None
     return ExtractionResult(
         data=merged,
         source='remote_ai',
@@ -1199,13 +1208,18 @@ async def extract_event_from_url(
 def build_proposal_diff(
     event: Mapping[str, Any],
     extraction: ExtractionResult,
-) -> dict[str, Any]:
-    """Compare an existing event row against extracted fields and return only
-    meaningful proposed updates (empty dict when the page agrees or describes
-    a different event)."""
+) -> Optional[dict[str, Any]]:
+    """Compare an existing event row against extracted fields.
+
+    Returns:
+        - None when the extracted event's title is incompatible with *event*
+          (wrong event on the page; callers must NOT stamp last_verified_at).
+        - {} when the page matches *event* with no changes.
+        - non-empty dict of proposed updates when changes were found.
+    """
     data = extraction.data
     if not _titles_compatible(event.get('title'), data.get('title')):
-        return {}
+        return None
     diff: dict[str, Any] = {}
 
     new_start = data.get('start_date')

@@ -470,14 +470,26 @@ def test_build_proposal_diff_only_includes_genuine_changes(regions):
     )
     assert extract.build_proposal_diff(base, no_region) == {}
 
-    # Unrelated event title on the page must not propose its dates onto the target event.
+    # Unrelated event title on the page returns None (distinct from {} match) so
+    # callers never stamp last_verified_at or close open proposals.
     other_event = extract.ExtractionResult(
         data={**same.data, 'title': 'Totally Unrelated Expo 2027', 'start_date': '2027-12-01', 'end_date': '2027-12-02'},
         source='jsonld',
         used_remote_ai=False,
         final_url='https://grrcon.com',
     )
-    assert extract.build_proposal_diff(base, other_event) == {}
+    assert extract.build_proposal_diff(base, other_event) is None
+
+    # Same-series sibling (BSides Austin vs BSides Boston) is also incompatible.
+    sibling_event = extract.ExtractionResult(
+        data={**same.data, 'title': 'BSides Boston 2027'},
+        source='jsonld',
+        used_remote_ai=False,
+        final_url='https://bsidesaustin.example.org',
+    )
+    assert extract.build_proposal_diff({**base, 'title': 'BSides Austin'}, sibling_event) is None
+    assert extract._titles_compatible('DEF CON 34', 'DEF CON Training Singapore') is False
+    assert extract._titles_compatible('BSides Austin', 'BSides Austin 2027') is True
 
 
 async def test_jsonld_ignores_unrelated_sibling_event_and_atomic_location_merge(regions):
@@ -501,6 +513,27 @@ async def test_jsonld_ignores_unrelated_sibling_event_and_atomic_location_merge(
         today=date(2027, 1, 15),
     )
     assert res is None
+
+    # Sibling BSides event sharing only the 'bsides' series token is also rejected.
+    bsides_sibling_html = """
+    <html><head><script type="application/ld+json">
+    {
+      "@type": "Event",
+      "name": "BSides Boston 2027",
+      "startDate": "2027-09-10",
+      "endDate": "2027-09-11",
+      "location": {"@type": "Place", "address": {"addressLocality": "Boston", "addressRegion": "MA", "addressCountry": "US"}}
+    }
+    </script></head><body></body></html>
+    """
+    assert await extract.extract_event_from_html(
+        bsides_sibling_html,
+        url='https://bsidesaustin.example.org',
+        expected_title='BSides Austin',
+        regions=regions,
+        ai_manager=None,
+        today=date(2027, 1, 15),
+    ) is None
 
     # Partial JSON-LD location (Berlin, DE, no dates) + AI returning (Detroit, US-MI, US)
     # must overlay location atomically so region_code is never mixed across sources.

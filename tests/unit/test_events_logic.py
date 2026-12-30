@@ -481,3 +481,7 @@ def test_infer_location_disambiguates_shared_city_names_by_timezone():
     assert el.infer_location('BSides London 2027', 'Europe/London', regions=regions) == (
         'London', None, 'GB', 'national'
     )
+    # Incompatible or missing timezone for an ambiguous city leaves location unset.
+    assert el.infer_location('BSides London 2027', 'America/Los_Angeles', regions=regions) is None
+    assert el.infer_location('BSides Birmingham 2027', 'America/New_York', regions=regions) is None
+    assert el.infer_location('BSides London 2027', None, regions=regions) is None

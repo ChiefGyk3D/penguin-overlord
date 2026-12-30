@@ -2139,3 +2139,30 @@ async def test_verify_closes_obsolete_open_proposal_when_page_reverts(cog, monke
     assert summary['matched'] == 1
     assert (await cog.store.get_proposal(pid))['status'] == 'ignored'
     assert channels[6000].messages[msg_id].edits[-1].view is None
+    assert (await cog.store.audit_rows(eid))[-1]['action'] == 'verify_match'
+
+
+async def test_verify_unrelated_extraction_skips_without_stamping_or_closing_proposal(cog, monkeypatch):
+    wire(cog)
+    eid = await cog.store.insert(
+        event(title='GrrCON', fingerprint='grrcon:2026', start_date='2026-10-01',
+              end_date='2026-10-02', url='https://grrcon.example.org', status='approved'),
+        actor_id=0, action='import',
+    )
+    pid = await cog.store.insert_proposal(eid, {'start_date': '2026-10-05', 'end_date': '2026-10-06'})
+    await cog.store.db.conn.execute(
+        "UPDATE event_proposals SET created_at = '2026-07-01T00:00:00+00:00' WHERE id = ?", (pid,))
+    await cog.store.db.conn.commit()
+
+    async def wrong_event_extract(url, **kwargs):
+        return ai_extract.ExtractionResult(
+            data={'title': 'Totally Unrelated Expo', 'start_date': '2026-11-01', 'end_date': '2026-11-02',
+                  'city': 'Miami', 'region_code': 'US-FL', 'country_code': 'US'},
+            source='remote_ai', used_remote_ai=True, final_url=url,
+        )
+
+    monkeypatch.setattr(ai_extract, 'extract_event_from_url', wrong_event_extract)
+    summary = await cog.run_verify(today=dt.date(2026, 9, 3), ai_manager=types.SimpleNamespace())
+    assert summary == {'checked': 1, 'matched': 0, 'proposed': 0, 'errors': 0, 'skipped': 1}
+    assert (await cog.store.get(eid))['last_verified_at'] is None
+    assert (await cog.store.get_proposal(pid))['status'] == 'open'

@@ -1255,9 +1255,13 @@ class Events(commands.Cog):
                 result['skipped'] += 1
                 continue
             diff = ai_extract.build_proposal_diff(event, extraction)
+            if diff is None:
+                logger.info('Verify event #%d (%s): extracted unrelated event %r; skipping',
+                            event['id'], event['title'], extraction.data.get('title'))
+                result['skipped'] += 1
+                continue
             if not diff:
-                closed = await self.store.close_open_proposals_for(event['id'])
-                await self.store.mark_verified(event['id'])
+                _, closed = await self.store.mark_verified_and_close(event['id'])
                 for obsolete in closed:
                     await self.refresh_proposal_card(event, obsolete)
                 result['matched'] += 1

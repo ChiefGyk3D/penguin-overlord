@@ -56,17 +56,23 @@ chmod 600 ~/penguin-overlord/.env
 cp -a ~/penguin-overlord/data ~/penguin-overlord/data.pre-podman.bak
 
 # Option B: if your Docker setup uses a named volume (verify exact name first;
-# stream tar to stdout under host umask 077 so the archive is 0600 and owned by
-# your user without mounting a writable host directory into the container):
+# stream tar into a new 0600 temp file and atomically replace on success so an
+# existing backup is never truncated on error or left with permissive mode):
 docker volume ls --filter name=penguin
 VOLUME_NAME=penguin-overlord_penguin-data
 (
   umask 077 &&
     docker volume inspect "$VOLUME_NAME" >/dev/null &&
-    docker run --rm \
+    TMP_ARCHIVE=$(mktemp ~/penguin-overlord/data.pre-podman.tar.gz.XXXXXX) &&
+    if docker run --rm \
       --mount "type=volume,source=${VOLUME_NAME},target=/src,readonly" \
       docker.io/library/alpine:latest \
-      tar -czf - -C /src . > ~/penguin-overlord/data.pre-podman.tar.gz
+      tar -czf - -C /src . > "$TMP_ARCHIVE"; then
+      mv -f "$TMP_ARCHIVE" ~/penguin-overlord/data.pre-podman.tar.gz
+    else
+      rm -f "$TMP_ARCHIVE"
+      false
+    fi
 )
 ```
 

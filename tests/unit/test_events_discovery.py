@@ -417,6 +417,28 @@ def test_html_parser_handles_deep_nesting_linearly_and_nested_event_divs():
     assert cands[0].start_date == '2027-10-15'
     assert cands[0].city == 'Columbus' and cands[0].region_code == 'US-OH'
 
+    # R2-1: <article> with title in outer link and date/location in nested <li><time>
+    # must propagate bounded child content up to the parent block.
+    nested_article_html = (
+        '<article>'
+        '<h3><a href="https://olfconference.org">Ohio LinuxFest 2027</a></h3>'
+        '<ul>'
+        '<li><time datetime="2027-11-05">Nov 5</time> to <time datetime="2027-11-06">Nov 6, 2027</time></li>'
+        '<li>Columbus, OH</li>'
+        '</ul>'
+        '</article>'
+    )
+    foss_src = ed.DiscoverySource(
+        key='foss_events', name='FOSS Events', url='https://foss.events/',
+        topic='foss', countries=('US', 'CA'), parser='foss_events', extract='parser', enabled=True,
+    )
+    raw_art = ed.parse_foss_events(nested_article_html, foss_src, el.load_regions())
+    cands_art, _, _ = ed.normalize_candidates(raw_art, foss_src, regions=el.load_regions(), today=date(2027, 1, 15))
+    assert len(cands_art) == 1
+    assert cands_art[0].title == 'Ohio LinuxFest 2027'
+    assert cands_art[0].start_date == '2027-11-05' and cands_art[0].end_date == '2027-11-06'
+    assert cands_art[0].city == 'Columbus' and cands_art[0].region_code == 'US-OH'
+
 
 def test_ambiguous_two_letter_place_tokens_are_not_misassigned():
     # R1-2: unfamiliar cities with ambiguous 2-letter codes (CA=California vs Canada,

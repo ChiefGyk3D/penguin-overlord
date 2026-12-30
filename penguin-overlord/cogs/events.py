@@ -1786,8 +1786,7 @@ class Events(commands.Cog):
         if guild_id is None:
             logger.warning('Discovery: no events channel guild resolved; discovery skipped')
             EVENTS_DISCOVERY.labels(source=source or 'hackertracker', outcome='no_guild').inc()
-            if source:
-                result['error'] = 'No events channel guild resolved; discovery skipped.'
+            result['error'] = 'No events channel guild resolved; discovery skipped.'
             return result
 
         selected = (source or '').strip().lower() or None

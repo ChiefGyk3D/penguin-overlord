@@ -2606,9 +2606,14 @@ async def test_run_discovery_isolates_ht_crash_and_stops_fetching_after_queue_ca
     assert 'ValueError' in (by_src['hackertracker']['error'] or '')
     assert by_src['infosecmap']['queued'] == 1
 
-    # /events discover <source> with no guild reports an error rather than 'Discovery complete.'
+    # /events discover (both named-source and all-source) with no guild reports an error.
     wire(cog, channels={})
     cog._discovery_sources = lambda: (s1,)
     mod = interaction(user_id=7, mod=True, guild=guild)
     await cog.events_discover.callback(cog, mod, source='infosecmap')
     assert 'no events channel guild resolved' in mod.response.sent[-1].content.lower()
+
+    cog._discover_last_run.clear()
+    mod_all = interaction(user_id=7, mod=True, guild=guild)
+    await cog.events_discover.callback(cog, mod_all)
+    assert 'no events channel guild resolved' in mod_all.response.sent[-1].content.lower()

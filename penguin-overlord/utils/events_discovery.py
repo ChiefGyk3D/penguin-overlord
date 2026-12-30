@@ -539,6 +539,23 @@ class _TableAndBlockParser(HTMLParser):
                 blk['text_joined'] = clean_single_line(' '.join(blk['text']))
                 if blk['text_joined'] and len(self.blocks) < _MAX_HTML_BLOCKS:
                     self.blocks.append(blk)
+                if self._block_stack:
+                    parent = self._block_stack[-1]
+                    if blk['text_joined'] and parent['text_len'] < _MAX_BLOCK_TEXT_CHARS:
+                        sep = ' | ' if parent['text'] else ''
+                        rem = _MAX_BLOCK_TEXT_CHARS - parent['text_len']
+                        piece = (sep + blk['text_joined'])[:rem]
+                        if piece:
+                            parent['text'].append(piece)
+                            parent['text_len'] += len(piece)
+                    for lnk in blk['links']:
+                        if len(parent['links']) >= 10:
+                            break
+                        parent['links'].append(lnk)
+                    for tm in blk['times']:
+                        if len(parent['times']) >= 8:
+                            break
+                        parent['times'].append(tm)
 
     def handle_data(self, data: str) -> None:
         if not data or self._ignore_depth > 0:

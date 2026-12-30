@@ -20,7 +20,7 @@ boto3==1.45.7  # For AWS Secrets Manager
 hvac==2.4.0  # For HashiCorp Vault
 
 # Optional: For better date/time handling
-python-dateutil==2.9.0.post0
+python-dateutil==4.0.0
 
 # Async HTTP client (all feed fetching and API calls)
 aiohttp==3.14.5

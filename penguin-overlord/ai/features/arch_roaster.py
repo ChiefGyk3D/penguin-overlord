@@ -2,7 +2,7 @@
 # License, v. 2.0. If a copy of the MPL was not distributed with this
 # file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
-"""Distro roasters - AI-powered Arch and NixOS roasting.
+"""Distro roasters - AI-powered Arch, NixOS, and Omarchy roasting.
 
 Generates contextual, witty roasts based on what the user said. The caller
 (arch_banter cog) always keeps the static joke lists as the fallback, so a
@@ -32,8 +32,9 @@ logger = logging.getLogger(__name__)
 # that only want the shipped persona text.
 ARCH_ROAST_SYSTEM_PROMPT = load_roast_data('arch').system_prompt
 NIX_ROAST_SYSTEM_PROMPT = load_roast_data('nix').system_prompt
+OMARCHY_ROAST_SYSTEM_PROMPT = load_roast_data('omarchy').system_prompt
 
-_DISTRO_NAMES = {'arch': 'Arch Linux', 'nix': 'NixOS'}
+_DISTRO_NAMES = {'arch': 'Arch Linux', 'nix': 'NixOS', 'omarchy': 'Omarchy'}
 
 RETRY_TEMPERATURE_CAP = 1.3
 _AVOID_ENTRY_CHARS = 200
@@ -78,7 +79,7 @@ class RoastResult:
 
 
 class ArchRoaster:
-    """AI-powered distro roaster. Arch by default; `distro='nix'` for NixOS."""
+    """AI-powered distro roaster. Arch by default; supports 'arch', 'nix', and 'omarchy'."""
 
     def __init__(self, manager, distro: str = 'arch', *, data: Optional[RoastData] = None,
                  settings: Optional[RoastSettings] = None, rng: Optional[random.Random] = None):

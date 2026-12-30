@@ -16,7 +16,7 @@ from typing import Optional
 import discord
 from discord.ext import commands
 
-from ai.features.roast_loader import load_roast_data
+from ai.features.roast_loader import DISTROS, load_roast_data
 from ai.guardrails import OperatorListError, _load_operator_blocklist, find_blocked_terms
 from utils.config import section_config
 from utils.state import load_json_state, save_json_state, state_path
@@ -25,7 +25,7 @@ logger = logging.getLogger(__name__)
 
 # Shipped roast data (jokes, house jokes). A malformed shipped file is a
 # packaging bug and fails the import, which tests/unit/test_cog_loading.py catches.
-_SHIPPED = {distro: load_roast_data(distro) for distro in ("arch", "nix")}
+_SHIPPED = {distro: load_roast_data(distro) for distro in DISTROS}
 
 # Strip URLs (scheme-qualified and bare domain links) and Discord markup
 # before trigger matching so links, mentions, channel refs, slash-command
@@ -191,6 +191,8 @@ _ARCH_PATTERNS = tuple(
     )
 )
 
+_OMARCHY_PATTERNS = (re.compile(r"\bomarchy\b"),)
+
 _NIX_PATTERNS = tuple(
     re.compile(pattern)
     for pattern in (
@@ -223,12 +225,13 @@ def _matches_arch_is(cleaned: str) -> bool:
 
 
 def detect_distro(content: str) -> Optional[str]:
-    """Detect whether a message mentions Arch Linux or NixOS.
+    """Detect whether a message mentions Omarchy, Arch Linux, or NixOS.
 
     Strips URLs (scheme-qualified and bare domains) and Discord markup
     (mentions, channels, timestamps, custom emoji) before pattern matching
-    while keeping backticked CLI commands intact. Returns ``'arch'``,
-    ``'nix'``, or ``None``. Arch wins ties.
+    while keeping backticked CLI commands intact. Returns ``'omarchy'``,
+    ``'arch'``, ``'nix'``, or ``None``. Omarchy takes priority over Arch,
+    and Arch wins ties over NixOS.
     """
     if not content:
         return None
@@ -239,11 +242,17 @@ def detect_distro(content: str) -> Optional[str]:
     # Normalize mobile curly apostrophes so contractions like "I'm" / "We're" match.
     stripped = stripped.replace("\u2019", "'")
 
+    cleaned = stripped.lower()
+
+    # Check Omarchy before Arch (and before package-manager CLI flags) so
+    # messages like "Omarchy Arch Linux" or "pacman -Syu on Omarchy" get the
+    # dedicated Omarchy roasts rather than generic Arch ones.
+    if any(pattern.search(cleaned) for pattern in _OMARCHY_PATTERNS):
+        return "omarchy"
+
     # Check case-sensitive pacman/yay/paru operation flags before lowercasing.
     if _PKG_CLI_CASE_SENSITIVE_RE.search(stripped):
         return "arch"
-
-    cleaned = stripped.lower()
 
     # Arch wins a tie ("migrating from Arch to NixOS") purely for seniority;
     # one message never earns two roasts.
@@ -276,9 +285,11 @@ class ArchBanter(commands.Cog):
         # Roast data: shipped files, each replaced wholesale by a valid
         # override file in ARCH_BANTER_DATA_DIR (invalid ones are logged and
         # ignored). Joke banks and the AI roaster both read from this.
-        self._roast_data = {d: load_roast_data(d, banter.roast_data_dir) for d in ("arch", "nix")}
+        self._roast_data = {d: load_roast_data(d, banter.roast_data_dir) for d in DISTROS}
         self.ARCH_JOKES = list(self._roast_data["arch"].fallback_jokes)
         self.NIX_JOKES = list(self._roast_data["nix"].fallback_jokes)
+        self.OMARCHY_JOKES = list(self._roast_data["omarchy"].fallback_jokes)
+        self.OMARCHY_RARE_FALLBACKS = list(self._roast_data["omarchy"].rare_fallbacks)
         house = self._roast_data["arch"].house_jokes
         if house:
             self.HOUSE_JOKES = list(house.jokes)
@@ -286,6 +297,13 @@ class ArchBanter(commands.Cog):
         else:  # an override without a house section turns the gag off
             self.HOUSE_JOKES = []
             self.HOUSE_JOKE_CHANCE = 0.0
+        omarchy_house = self._roast_data["omarchy"].house_jokes
+        if omarchy_house:
+            self.OMARCHY_HOUSE_JOKES = list(omarchy_house.jokes)
+            self.OMARCHY_HOUSE_JOKE_CHANCE = omarchy_house.chance
+        else:
+            self.OMARCHY_HOUSE_JOKES = []
+            self.OMARCHY_HOUSE_JOKE_CHANCE = 0.0
 
         # Persistent statistics file
         self.stats_file = state_path("arch_banter_stats.json")
@@ -326,8 +344,13 @@ class ArchBanter(commands.Cog):
     # lands "once in a while" even with the AI on.
     HOUSE_JOKES = list(_SHIPPED["arch"].house_jokes.jokes)
     HOUSE_JOKE_CHANCE = _SHIPPED["arch"].house_jokes.chance
+    OMARCHY_HOUSE_JOKES = list(_SHIPPED["omarchy"].house_jokes.jokes)
+    OMARCHY_HOUSE_JOKE_CHANCE = _SHIPPED["omarchy"].house_jokes.chance
+    OMARCHY_RARE_FALLBACKS = list(_SHIPPED["omarchy"].rare_fallbacks)
+    RARE_FALLBACK_CHANCE = 0.05
     ARCH_JOKES = list(_SHIPPED["arch"].fallback_jokes)
     NIX_JOKES = list(_SHIPPED["nix"].fallback_jokes)
+    OMARCHY_JOKES = list(_SHIPPED["omarchy"].fallback_jokes)
 
     def _load_stats(self) -> dict:
         """Load statistics from JSON file."""
@@ -419,17 +442,43 @@ class ArchBanter(commands.Cog):
                     extra_terms = None
             return extra_terms
 
-        if distro == "arch" and self.HOUSE_JOKES and random.random() < self.HOUSE_JOKE_CHANCE:
+        # Rare spawns fire verbatim on a low chance (without LLM truncation),
+        # falling through cleanly when absent (e.g. arch.json / nix.json).
+        rare_fallbacks = list(self._roast_data[distro].rare_fallbacks)
+        if rare_fallbacks and random.random() < self.RARE_FALLBACK_CHANCE:
             loaded_terms = _get_extra_terms()
             if loaded_terms is None:
-                logger.warning("Operator blocklist unreadable; skipping house joke")
+                logger.warning("Operator blocklist unreadable; skipping rare fallback")
             else:
-                candidates = list(self.HOUSE_JOKES)
+                candidates = list(rare_fallbacks)
                 random.shuffle(candidates)
                 for candidate in candidates:
                     if not find_blocked_terms(candidate, extra_terms=loaded_terms):
                         joke = candidate
                         break
+
+        if not joke:
+            if distro == "arch":
+                house_jokes = self.HOUSE_JOKES
+                house_chance = self.HOUSE_JOKE_CHANCE
+            elif distro == "omarchy":
+                house_jokes = self.OMARCHY_HOUSE_JOKES
+                house_chance = self.OMARCHY_HOUSE_JOKE_CHANCE
+            else:
+                house_jokes = []
+                house_chance = 0.0
+
+            if house_jokes and random.random() < house_chance:
+                loaded_terms = _get_extra_terms()
+                if loaded_terms is None:
+                    logger.warning("Operator blocklist unreadable; skipping house joke")
+                else:
+                    candidates = list(house_jokes)
+                    random.shuffle(candidates)
+                    for candidate in candidates:
+                        if not find_blocked_terms(candidate, extra_terms=loaded_terms):
+                            joke = candidate
+                            break
 
         # Try an AI-generated roast (opt-in); the static list is the fallback
         roaster = None if joke else await self._get_roaster(distro)
@@ -450,7 +499,12 @@ class ArchBanter(commands.Cog):
             if loaded_terms is None:
                 logger.warning("Operator blocklist unreadable; skipping static banter reply")
                 return
-            jokes = self.ARCH_JOKES if distro == "arch" else self.NIX_JOKES
+            joke_banks = {
+                "arch": self.ARCH_JOKES,
+                "nix": self.NIX_JOKES,
+                "omarchy": self.OMARCHY_JOKES,
+            }
+            jokes = joke_banks[distro]
             # Pick a random joke that hasn't been used recently
             available_jokes = [j for j in jokes if j not in self.recent_jokes]
 
@@ -507,7 +561,7 @@ class ArchBanter(commands.Cog):
 
         embed.add_field(name="🔥 Total Roasts Delivered", value=f"{self.stats['total_roasts']} times", inline=True)
 
-        embed.add_field(name="🎯 Triggers", value="Arch Linux mentions, BTW", inline=False)
+        embed.add_field(name="🎯 Triggers", value="Arch Linux, NixOS, and Omarchy mentions, BTW", inline=False)
 
         # Show first and last roast if available
         if self.stats["first_roast"]:

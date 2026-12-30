@@ -37,7 +37,7 @@ logger = logging.getLogger(__name__)
 
 SCHEMA_VERSION = 1
 SHIPPED_DIR = Path(__file__).resolve().parent / 'roast_data'
-DISTROS = ('arch', 'nix')
+DISTROS = ('arch', 'nix', 'omarchy')
 
 MAX_FILE_BYTES = 256 * 1024
 MAX_PROMPT_CHARS = 8000
@@ -62,7 +62,7 @@ _PLACEHOLDER_RE = re.compile('|'.join(re.escape(p) for p in PLACEHOLDERS))
 _TOP_KEYS = {
     'schema_version', 'system_prompt', 'user_prompt_tail', 'max_length', 'avoid_header',
     'exemplar_header', 'angles', 'formats', 'exemplars', 'banned_phrases',
-    'fallback_jokes', 'house_jokes',
+    'fallback_jokes', 'house_jokes', 'rare_fallbacks',
 }
 _REQUIRED = ('schema_version', 'system_prompt', 'user_prompt_tail', 'angles', 'formats', 'fallback_jokes')
 
@@ -97,6 +97,7 @@ class RoastData:
     banned_phrases: tuple
     fallback_jokes: tuple
     house_jokes: Optional[HouseJokes]
+    rare_fallbacks: tuple = ()
 
 
 # ---------------------------------------------------------------------------
@@ -175,6 +176,7 @@ def _parse(raw: bytes) -> RoastData:
         banned_phrases=_lines(doc.get('banned_phrases', []), 'banned_phrases', MAX_BANNED),
         fallback_jokes=_lines(doc['fallback_jokes'], 'fallback_jokes', MAX_FALLBACK, required=True),
         house_jokes=_house(doc.get('house_jokes')),
+        rare_fallbacks=_lines(doc.get('rare_fallbacks', []), 'rare_fallbacks', MAX_HOUSE),
     )
 
 

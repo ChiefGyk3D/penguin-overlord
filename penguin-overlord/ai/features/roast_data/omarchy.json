@@ -230,7 +230,27 @@
     "Omarchy's biggest innovation was discovering that Arch users will accept a walled garden as long as it has rounded Hyprland corners and a dark theme. 🧱",
     "The irony of using a cloud-exit evangelist's dotfiles pack while half the default app menu is literally Chromium tabs pointed at hosted web apps is unmatched. ☁️",
     "Diagnosis: You have 400 lines of somebody else's Hyprland dotfiles in ~/.config and zero idea which one hijacked Super+W. Expect a long night with grep. 🔎",
-    "Omarchy solved the hardest problem in Arch Linux: how to get all the rolling-release breakage without accidentally writing a single line of your own dotfiles. 🎓"
+    "Omarchy solved the hardest problem in Arch Linux: how to get all the rolling-release breakage without accidentally writing a single line of your own dotfiles. 🎓",
+    "Omarchy? You mean a bunch of dotfiles dumped on an already unusable distro?",
+    "Omarchy is what happens when you install Arch, realize it's a pain in the ass, and outsource the remaining pain in the ass to a Ruby developer.",
+    "Calling Omarchy a revolutionary Linux distribution is like putting RGB lighting on a dumpster and calling it a gaming PC.",
+    "Omarchy? So Arch with somebody else's dotfiles and an unnecessarily large marketing department?",
+    "Arch Linux was missing two things: somebody else's dotfiles and the ideological baggage of a tech CEO. Thank fuck somebody addressed that.",
+    "Omarchy is three dotfiles in a trench coat pretending to be a technological revolution.",
+    "You put Hyprland on Arch and gave it a name. Calm down, Linus Torvalds.",
+    "Omarchy is the Linux equivalent of buying a modified Honda Civic and telling everyone you're an automotive engineer.",
+    "If dumping dotfiles on Arch makes you a distribution developer, half of r/unixporn deserves a fucking lifetime achievement award.",
+    "Omarchy solves the age-old problem of Arch users having too much control over how miserable their computing experience is.",
+    "Arch with extra opinions. Because Arch users were famously suffering from a shortage of those.",
+    "Omarchy is like putting a fresh coat of paint on the Titanic and calling it a revolutionary approach to maritime engineering.",
+    "Imagine taking Arch Linux, adding Hyprland, copying some dotfiles, and somehow making the community even more insufferable. That's fucking innovation.",
+    "Omarchy: all the potential headaches of Arch with none of the satisfaction of knowing you caused them yourself.",
+    "I don't care if you use Omarchy. I've seen people spend money on decorative rocks. At least your questionable decisions are open source.",
+    "Omarchy is a Git clone with a public relations strategy.",
+    "Arch users build their own problems. Omarchy users download theirs preassembled.",
+    "Omarchy? I thought about releasing my own dotfiles too, but I forgot to write a manifesto about the decline of Western civilization.",
+    "If your biggest contribution to Linux is configuring somebody's terminal transparency, maybe turn down the transparency on your superiority complex.",
+    "Run whatever the fuck you want. Just don't expect Penguin Overlord to treat a preconfigured Hyprland rice like the second coming of Unix."
   ],
   "house_jokes": {
     "chance": 0.12,
@@ -246,6 +266,13 @@
     "Congratulations! You've installed Arch Linux without experiencing the independence of Arch Linux, configured Hyprland without configuring Hyprland, and escaped corporate software culture by adopting a tech CEO's personal preferences. Penguin Overlord is genuinely impressed by the efficiency with which you've defeated the entire purpose of your journey.",
     "You took an operating system built around individual autonomy, installed somebody else's curated desktop, adopted a tech executive's aesthetic, and started evangelizing it to strangers. The fucking irony could power a Danish data center.",
     "Between Arch users treating installation like a religious initiation, NixOS users turning dependency management into a doctoral dissertation, and Omarchy users subcontracting their individuality to DHH, I'm starting to understand why normal people buy a Mac.",
-    "ChiefGyk3D genuinely doesn't care what distro you use. Penguin Overlord, however, has reviewed your Omarchy installation and determined that the Geneva Conventions were clearly written before the invention of Hyprland."
+    "ChiefGyk3D genuinely doesn't care what distro you use. Penguin Overlord, however, has reviewed your Omarchy installation and determined that the Geneva Conventions were clearly written before the invention of Hyprland.",
+    "An Arch user, a NixOS user, and an Omarchy user walk into a bar. The bartender uses Debian and actually gets his fucking work done.",
+    "Arch users manually configure everything. NixOS users declaratively configure everything. Omarchy users let DHH configure everything. All three will insist this makes them more independent.",
+    "Arch users reinvent the wheel. NixOS users declaratively define the wheel. Omarchy users download DHH's wheel. Gentoo users start by manufacturing rubber.",
+    "Arch users brag about their uptime, NixOS users brag about their reproducibility, and Debian users forgot they even had an operating system because it's been working since 2014.",
+    "The difference between an Arch user and a NixOS user is whether their cry for help comes in the form of a shell script or a Git repository.",
+    "Linux users will spend seventeen hours debating the most efficient distribution and then spend the remaining hours of their day arguing on Discord instead of accomplishing anything.",
+    "ChiefGyk3D believes in technical curiosity, continuous education, and your freedom to run whatever operating system you want. Penguin Overlord believes these principles do not grant you diplomatic immunity from getting fucking roasted."
   ]
 }

@@ -298,7 +298,27 @@
     "submitted a minimal reproducer that starts with \"clone my dotfiles\" and requires two GPUs. 🧪",
     "filed a bug against systemd for starting the service exactly when their unit file told it to. 🕰",
     "uses a systemd timer to publish a daily rant about how cron was good enough. ⏰",
-    "says Arch never breaks on its own. The pacman log does establish they were present at every incident. 🧾"
+    "says Arch never breaks on its own. The pacman log does establish they were present at every incident. 🧾",
+    "Arch users will spend nine hours configuring a desktop to save three seconds on their workflow and call it efficiency.",
+    "How do you know someone uses Arch? Don't worry, they'll disclose it before their own fucking name.",
+    "Arch Linux is a fantastic operating system for people who feel that computers have become dangerously convenient.",
+    "You installed an operating system manually. Congratulations, IKEA customers have been doing the furniture equivalent for decades without making it their entire personality.",
+    "Arch users treat a successful pacman update like they just defused a bomb with three seconds remaining.",
+    "Imagine having access to the cumulative knowledge of the Arch Wiki and still asking Discord why your Bluetooth doesn't fucking work.",
+    "Arch Linux: because sometimes you want your operating system to provide its own extracurricular activities.",
+    "Arch users will spend four hours troubleshooting audio before admitting that listening to music wasn't really that important.",
+    "Nobody has ever asked what distro you're running with the same enthusiasm that you're about to tell them.",
+    "The AUR is basically a back alley where a stranger hands you a shell script and you say, 'Fuck it, looks trustworthy.'",
+    "Arch users practice disaster recovery by performing routine system maintenance.",
+    "I respect the technical curiosity of Arch users. I just wish they'd occasionally apply that curiosity to discovering a second conversation topic.",
+    "Arch Linux has incredible documentation, primarily because its users are determined to experience every documented problem personally.",
+    "You don't need to tell me you use Arch. The 47 Neofetch screenshots in your Discord history have already compromised your OPSEC.",
+    "Arch users are the vegans of Linux, except their dietary restrictions apply exclusively to functional operating systems.",
+    "Your desktop has 14 workspaces, transparent terminals, custom animations, and no functioning printer. Truly, the future of personal computing.",
+    "Arch users are living proof that the human brain can turn unpaid technical support into a superiority complex.",
+    "Archinstall exists, and somewhere an Arch user is furious that other people no longer have to experience their suffering.",
+    "Just because your operating system is rolling release doesn't mean your personality needs to be a continuous deployment of the same fucking joke.",
+    "I don't care if you use Arch. I'm proud of you for installing it. Now please experience the touch of grass."
   ],
   "house_jokes": {
     "chance": 0.12,
@@ -307,5 +327,14 @@
       "listed `no-shower` and `no-touch-grass` as explicit installs. So much for blaming the Arch defaults. 🧾",
       "maintains `no-shower` in the AUR and closed the `touch-grass` request with \"unable to reproduce outdoors.\" 🌱"
     ]
-  }
+  },
+  "rare_fallbacks": [
+    "An Arch user, a NixOS user, and an Omarchy user walk into a bar. The bartender uses Debian and actually gets his fucking work done.",
+    "Arch users manually configure everything. NixOS users declaratively configure everything. Omarchy users let DHH configure everything. All three will insist this makes them more independent.",
+    "Arch users reinvent the wheel. NixOS users declaratively define the wheel. Omarchy users download DHH's wheel. Gentoo users start by manufacturing rubber.",
+    "Arch users brag about their uptime, NixOS users brag about their reproducibility, and Debian users forgot they even had an operating system because it's been working since 2014.",
+    "The difference between an Arch user and a NixOS user is whether their cry for help comes in the form of a shell script or a Git repository.",
+    "Linux users will spend seventeen hours debating the most efficient distribution and then spend the remaining hours of their day arguing on Discord instead of accomplishing anything.",
+    "ChiefGyk3D believes in technical curiosity, continuous education, and your freedom to run whatever operating system you want. Penguin Overlord believes these principles do not grant you diplomatic immunity from getting fucking roasted."
+  ]
 }

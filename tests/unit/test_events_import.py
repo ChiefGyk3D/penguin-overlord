@@ -75,3 +75,31 @@ async def test_import_reuses_the_bots_database_singleton(store):
     script = _load_script()
     await script.import_csv(1, CSV)
     assert Path(store.db.path).parent.name == 'data'
+
+
+CSV_2027 = REPO / 'events' / 'security_and_ham_events_2027_with_types.csv'
+
+
+async def test_import_2027_seed_cleanly_covers_cyber_ham_foss_and_international(store):
+    script = _load_script()
+    inserted, skipped = await script.import_csv(1, CSV_2027)
+    assert inserted >= 30 and skipped == 0
+    assert await script.import_csv(1, CSV_2027) == (0, inserted)
+    rows = await store.list_upcoming(1, today='2027-01-01', days=400)
+    assert len(rows) == inserted
+    topics = {r['topic'] for r in rows}
+    assert {'cyber', 'ham', 'foss'} <= topics
+    by_title = {r['title']: r for r in rows}
+    assert by_title['FOSDEM 2027']['country_code'] == 'BE'
+    assert by_title['FOSDEM 2027']['region_code'] is None
+    assert by_title['FOSDEM 2027']['scope'] == 'national'
+    assert by_title['DEF CON 35']['scope'] == 'national'
+    assert by_title['DEF CON 35']['region_code'] == 'US-NV'
+    assert 'Black Hat USA 2027' in by_title
+    assert 'Dayton Hamvention 2027' in by_title
+    assert 'HamCation 2027' in by_title
+    assert 'SCaLE 24x (Southern California Linux Expo)' in by_title
+    assert 'LinuxFest Northwest 2027' in by_title
+    assert 'All Things Open 2027' in by_title
+    assert 'Ohio LinuxFest 2027' in by_title
+    assert all(r['date_status'] == 'estimated' for r in rows)

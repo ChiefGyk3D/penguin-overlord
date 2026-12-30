@@ -348,8 +348,10 @@ class Admin(commands.Cog):
             name="📅 Event Commands",
             value=(
                 "`/events list` - Upcoming events, filter by topic or place\n"
-                "`/events next` - The next 30 days\n"
+                "`/events next` - The next 30 days (optional topic filter)\n"
                 "`/events search` - Find an event by name or city\n"
+                "`/events info` - Full details and calendar links for one event\n"
+                "`/events ical` - Download matching upcoming events as an .ics file\n"
                 "`/events submit` - Suggest an event for moderator review\n"
                 "`/events mine` - Your submissions"
             ),

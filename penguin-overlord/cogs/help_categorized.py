@@ -458,8 +458,10 @@ def get_category_embed(category: str) -> discord.Embed:
             name="📋 Commands",
             value=(
                 "`/events list` - Upcoming events; filter by topic or place, page through\n"
-                "`/events next` - Everything in the next 30 days\n"
+                "`/events next` - Everything in the next 30 days (optional topic filter)\n"
                 "`/events search` - Find an event by name or city\n"
+                "`/events info` - Full details and calendar links for one event\n"
+                "`/events ical` - Download matching upcoming events as an .ics file\n"
                 "`/events submit` - Suggest an event; a moderator reviews it\n"
                 "`/events mine` - Your submissions and what happened to them"
             ),

@@ -9,7 +9,9 @@ interaction fakes record what was sent. Nothing here may call a bot
 entrypoint or load dotenv.
 """
 
+import re
 import types
+from urllib.parse import urlsplit
 
 import discord
 import pytest
@@ -52,10 +54,14 @@ class FakeResponse:
         return bool(self.sent)
 
     async def send_message(self, content=None, *, embed=None, embeds=None, ephemeral=False,
-                           allowed_mentions=None, view=None):
+                           allowed_mentions=None, view=None, file=None):
         self.sent.append(types.SimpleNamespace(content=content, embed=embed, embeds=embeds,
                                                ephemeral=ephemeral, allowed_mentions=allowed_mentions,
-                                               view=view, modal=None))
+                                               view=view, file=file, modal=None))
+
+    async def edit_message(self, content=None, *, embed=None, view=None):
+        self.sent.append(types.SimpleNamespace(content=content, embed=embed, view=view,
+                                               edited=True, ephemeral=False, modal=None))
 
     async def send_modal(self, modal):
         self.sent.append(types.SimpleNamespace(content=None, embed=None, ephemeral=True, modal=modal))
@@ -646,7 +652,8 @@ async def test_notify_dry_run_logs_and_records_nothing(cog, caplog):
 # -- mod commands -------------------------------------------------------------
 
 def test_mod_commands_require_moderate_members(cog):
-    for cmd in (cog.events_pending, cog.events_approve, cog.events_reject, cog.events_edit, cog.events_cancel):
+    for cmd in (cog.events_pending, cog.events_approve, cog.events_reject,
+                cog.events_edit, cog.events_confirm, cog.events_cancel):
         assert cmd.checks, cmd.name
 
 
@@ -657,8 +664,10 @@ async def test_pending_lists_and_reposts_lost_cards(cog):
     channels[6000].messages.clear()                        # both cards deleted by hand
     i = interaction(user_id=7, mod=True)
     await cog.events_pending.callback(cog, i, repost=True)
-    text = i.response.sent[0].content
-    assert '#1' in text and '#2' in text and i.response.sent[0].ephemeral
+    sent = i.response.sent[0]
+    assert sent.ephemeral and sent.embed is not None
+    assert '#1' in sent.embed.description and '#2' in sent.embed.description
+    assert 'https://discord.com/channels/1/6000/' in sent.embed.description
     assert len(channels[6000].sent) == 4                   # two originals, two reposts
     assert (await cog.store.get(1))['review_message_id'] == channels[6000].sent[2].id
 
@@ -856,8 +865,8 @@ async def test_status_reports_flags_counts_and_missing_roles(cog):
     text = i.response.sent[-1].content                     # sent[0] is the defer
     assert 'dry run: off' in text and 'approved: 1' in text and 'pending: 1' in text
     assert '09:00 America/New_York' in text and '30, 7, 1' in text
-    # needed = 3 topic roles + 64 regions + 24 countries = 91; the guild has 2
-    assert 'missing roles: 89' in text
+    # needed = 3 topic roles + 64 regions + 32 countries + 1 International fallback = 100; the guild has 2
+    assert 'missing roles: 98' in text
     assert 'role mentions: allowed' in text
     assert i.response.sent[-1].ephemeral
 
@@ -1126,13 +1135,17 @@ DISABLED_CALLS = (
     ('events_list', (), {}),
     ('events_next', (), {}),
     ('events_search', ('grrcon',), {}),
+    ('events_info', (), {'event_id': 1}),
+    ('events_ical', (), {}),
     ('events_submit', ('GrrCON', 'cyber', '2026-09-24', 'Grand Rapids', 'US-MI'), {}),
     ('events_mine', (), {}),
     ('events_pending', (), {}),
     ('events_status', (), {}),
+    ('events_discover', (), {}),
     ('events_approve', (), {'event_id': 1}),
     ('events_reject', (), {'event_id': 1, 'reason': 'no'}),
     ('events_edit', (), {'event_id': 1}),
+    ('events_confirm', (), {'event_id': 1}),
     ('events_cancel', (), {'event_id': 1, 'reason': 'no'}),
 )
 
@@ -1549,11 +1562,33 @@ async def test_discover_command_is_mod_only_and_reports_counts(cog, monkeypatch)
     assert 'new: 1' in text and 'live' in text
 
 
-async def test_discover_command_refuses_when_discovery_is_off(cog):
+async def test_discover_command_runs_when_auto_schedule_off_and_enforces_cooldown(cog, monkeypatch):
     wire(cog)
+    now = [1000.0]
+    cog._monotonic = lambda: now[0]
+    monkeypatch.setattr(ht, 'fetch_or_cache', fake_fetch([conf('X', 'X Con', '2026-11-01', '2026-11-02')]))
+    # Even with EVENTS_DISCOVERY_ENABLED=false, mods can run manual discovery.
+    assert cog.cfg.discovery_enabled is False
     mod = interaction(mod=True)
     await cog.events_discover.callback(cog, mod)
-    assert 'EVENTS_DISCOVERY_ENABLED' in mod.response.sent[-1].content
+    assert 'new: 1' in mod.response.sent[-1].content
+
+    # Second run within the 1-hour window is rate-limited.
+    now[0] += 300.0
+    mod2 = interaction(mod=True)
+    await cog.events_discover.callback(cog, mod2)
+    assert 'recently' in mod2.response.sent[-1].content and mod2.response.sent[-1].ephemeral
+
+    # Another guild is independent of guild 1's cooldown.
+    other = interaction(guild_id=2, mod=True)
+    await cog.events_discover.callback(cog, other)
+    assert getattr(other.response.sent[0], 'deferred', False) is True
+
+    # After 1 hour, guild 1 may run again.
+    now[0] += 3600.0
+    mod3 = interaction(mod=True)
+    await cog.events_discover.callback(cog, mod3)
+    assert 'fetched 1' in mod3.response.sent[-1].content
 
 
 async def test_discover_command_reports_a_crash_instead_of_raising(cog, monkeypatch):
@@ -1601,3 +1636,237 @@ def test_events_reads_the_bots_typed_config_first(tmp_data_dir, monkeypatch):
     # a lenient environment load instead of trusting whatever it answers.
     from unittest.mock import MagicMock
     assert Events(MagicMock()).cfg.dry_run is True
+
+
+# -- Tier 1: mod field controls, confirm, pagination, info, ical, bug fixes ---
+
+async def test_edit_direct_fields_updates_topic_recurrence_and_date_status(cog):
+    guild, channels = wire(cog)
+    await submit(cog)
+    i = interaction(user_id=7, mod=True)
+    await cog.events_edit.callback(cog, i, event_id=1, topic='foss', recurrence='annual',
+                                   date_status='estimated')
+    assert 'updated' in i.response.sent[-1].content.lower()
+    row = await cog.store.get(1)
+    assert row['topic'] == 'foss' and row['recurrence'] == 'annual' and row['date_status'] == 'estimated'
+    edit = channels[6000].messages[channels[6000].sent[0].id].edits[-1]
+    assert '(estimated)' in next(f.value for f in edit.embed.fields if f.name == 'When')
+    assert (await cog.store.audit_rows(1))[-1]['action'] == 'edit'
+
+    # Non-mod is refused cleanly.
+    bad = interaction(user_id=99, mod=False)
+    await cog.events_edit.callback(cog, bad, event_id=1, topic='ham')
+    assert bad.response.sent[0].content == MOD_ONLY_TEXT
+    assert (await cog.store.get(1))['topic'] == 'foss'
+
+
+async def test_confirm_command_flips_estimated_to_confirmed_with_audit(cog):
+    guild, channels = wire(cog)
+    eid = await cog.store.insert(event(date_status='estimated', status='pending'),
+                                 actor_id=0, action='rollover')
+    msg_id = await cog.post_review_card(await cog.store.get(eid))
+    await cog.store.set_review_message(eid, msg_id)
+
+    i = interaction(user_id=7, mod=True)
+    await cog.events_confirm.callback(cog, i, event_id=eid)
+    assert 'confirmed' in i.response.sent[-1].content.lower()
+    row = await cog.store.get(eid)
+    assert row['date_status'] == 'confirmed'
+    assert (await cog.store.audit_rows(eid))[-1]['action'] == 'confirm'
+    edit = channels[6000].messages[msg_id].edits[-1]
+    assert '(estimated)' not in next(f.value for f in edit.embed.fields if f.name == 'When')
+
+    # Calling confirm again reports already confirmed without another audit row.
+    before_audit = len(await cog.store.audit_rows(eid))
+    i2 = interaction(user_id=7, mod=True)
+    await cog.events_confirm.callback(cog, i2, event_id=eid)
+    assert 'already has confirmed dates' in i2.response.sent[-1].content
+    assert len(await cog.store.audit_rows(eid)) == before_audit
+
+
+async def test_interactive_pagination_on_list_next_search_and_pending(cog):
+    wire(cog)
+    # 12 events within 30 days -> 3 pages on /events list, /events next, /events search
+    for idx in range(12):
+        topic = 'ham' if idx % 2 == 0 else 'cyber'
+        await cog.store.insert(
+            event(title=f'Alpha {idx:02d}', fingerprint=f'alpha {idx:02d}:2026', topic=topic,
+                  start_date=f'2026-09-{5 + idx:02d}', end_date=f'2026-09-{5 + idx:02d}'),
+            actor_id=0, action='import',
+        )
+    # /events next with topic filter + pagination
+    i_next = interaction(user_id=42)
+    await cog.events_next.callback(cog, i_next, topic='ham')
+    sent = i_next.response.sent[0]
+    assert sent.embed.title == 'Next 30 days: Ham Radio'
+    assert sent.embed.footer.text == 'Page 1 of 2'
+    assert sent.view is not None
+    assert sent.view.prev_button.disabled is True and sent.view.next_button.disabled is False
+
+    # Stranger cannot flip another user's pager view.
+    stranger = interaction(user_id=99)
+    await sent.view.next_button.callback(stranger)
+    assert stranger.response.sent[0].ephemeral and 'Only the person' in stranger.response.sent[0].content
+
+    # Original author flips to page 2 and back.
+    click_next = interaction(user_id=42)
+    await sent.view.next_button.callback(click_next)
+    assert click_next.response.sent[0].embed.footer.text == 'Page 2 of 2'
+    assert sent.view.prev_button.disabled is False and sent.view.next_button.disabled is True
+
+    click_prev = interaction(user_id=42)
+    await sent.view.prev_button.callback(click_prev)
+    assert click_prev.response.sent[0].embed.footer.text == 'Page 1 of 2'
+
+    # /events search paginates beyond 10 results
+    i_search = interaction(user_id=42)
+    await cog.events_search.callback(cog, i_search, query='alpha')
+    assert i_search.response.sent[0].ephemeral is True
+    assert i_search.response.sent[0].embed.footer.text == 'Page 1 of 3'
+    assert i_search.response.sent[0].view is not None
+
+    # /events pending paginates > 15 rows inside embeds with Location TBD badge
+    for idx in range(18):
+        await cog.store.insert(
+            event(title=f'Queued {idx:02d}', fingerprint=f'queued {idx:02d}:2026',
+                  status='pending', city='Location TBD', provenance='hackertracker',
+                  submitted_by=None, review_message_id=9000 + idx),
+            actor_id=0, action='discover',
+        )
+    i_pend = interaction(user_id=7, mod=True)
+    await cog.events_pending.callback(cog, i_pend)
+    psent = i_pend.response.sent[0]
+    assert psent.ephemeral and psent.embed.title == 'Pending review (18)'
+    assert psent.embed.footer.text == 'Page 1 of 3'
+    assert '[Location TBD]' in psent.embed.description
+    assert 'https://discord.com/channels/1/6000/9000' in psent.embed.description
+    assert psent.view is not None
+
+
+async def test_info_command_visibility_and_mod_audit(cog):
+    wire(cog)
+    pub_id = await cog.store.insert(event(notes='Bring your own badge'), actor_id=0, action='import')
+    pend_id = await cog.store.insert(event(title='Pending Secret', fingerprint='pending secret:2026',
+                                           status='pending', submitted_by=42), actor_id=42, action='submit')
+
+    # Regular member sees approved event with Google Calendar link and no audit trail.
+    m = interaction(user_id=99, mod=False)
+    await cog.events_info.callback(cog, m, event_id=pub_id)
+    sent = m.response.sent[0]
+    assert sent.ephemeral and sent.embed.title == f'Event #{pub_id}: GrrCON'
+    fields = {f.name: f.value for f in sent.embed.fields}
+    match = re.search(r'\[Add to Google Calendar\]\(([^)]+)\)', fields['Links & Calendar'])
+    assert match is not None
+    parsed = urlsplit(match.group(1))
+    assert parsed.scheme == 'https' and parsed.hostname == 'calendar.google.com'
+    assert parsed.path == '/calendar/render'
+    assert 'Recent audit' not in fields
+
+    # Unrelated member cannot view someone else's pending event.
+    m2 = interaction(user_id=99, mod=False)
+    await cog.events_info.callback(cog, m2, event_id=pend_id)
+    assert f'No event #{pend_id}' in m2.response.sent[0].content
+
+    # Submitter can view their own pending event (without mod audit).
+    sub = interaction(user_id=42, mod=False)
+    await cog.events_info.callback(cog, sub, event_id=pend_id)
+    assert sub.response.sent[0].embed.title == f'Event #{pend_id}: Pending Secret'
+
+    # Moderator sees recent audit history.
+    mod = interaction(user_id=7, mod=True)
+    await cog.events_info.callback(cog, mod, event_id=pub_id)
+    mod_fields = {f.name: f.value for f in mod.response.sent[0].embed.fields}
+    assert 'Recent audit' in mod_fields and '`import`' in mod_fields['Recent audit']
+
+
+async def test_ical_command_returns_valid_ics_attachment_for_approved_events(cog):
+    wire(cog)
+    await cog.store.insert(event(title='GrrCON', fingerprint='grrcon:2026', topic='cyber'),
+                           actor_id=0, action='import')
+    await cog.store.insert(event(title='Cancelled Con', fingerprint='cancelled con:2026',
+                                 status='cancelled', topic='cyber'), actor_id=0, action='import')
+    await cog.store.insert(event(title='Hamfest', fingerprint='hamfest:2026', topic='ham',
+                                 region_code='CA-ON', country_code='CA'), actor_id=0, action='import')
+
+    i = interaction(user_id=42)
+    await cog.events_ical.callback(cog, i, topic='cyber')
+    sent = i.response.sent[0]
+    assert sent.ephemeral and sent.file is not None
+    assert sent.file.filename == 'con-recon-events.ics'
+    body = sent.file.fp.read().decode('utf-8')
+    assert 'BEGIN:VCALENDAR\r\n' in body and 'SUMMARY:GrrCON\r\n' in body
+    assert 'Cancelled Con' not in body and 'Hamfest' not in body
+
+    empty = interaction(user_id=42)
+    await cog.events_ical.callback(cog, empty, topic='foss')
+    assert 'No upcoming approved events' in empty.response.sent[0].content
+
+
+async def test_custom_reminder_windows_still_trigger_change_and_cancel_notices(cog):
+    guild, channels = wire(cog)
+    cog.cfg = cog.cfg.__class__(**{**cog.cfg.__dict__, 'reminder_days': (14, 3)})
+    eid = await cog.store.insert(event(), actor_id=0, action='import')
+    await cog.notify(await cog.store.get(eid), '14')
+    i = interaction(user_id=7, mod=True)
+    await cog.apply_edit(i, eid, {'start_date': '2026-09-25', 'end_date': '2026-09-26'})
+    assert len(channels[5000].sent) == 2
+    assert channels[5000].sent[1].embed.title.startswith('Updated: GrrCON')
+
+
+async def test_discovery_sets_pending_gauge_globally_across_guilds(cog, monkeypatch):
+    enable_discovery(cog)
+    wire(cog)
+    gauge = FakeGauge()
+    monkeypatch.setitem(cog.run_discovery.__globals__, 'EVENTS_PENDING', gauge)
+    await cog.store.insert(event(title='Other Guild Pending', fingerprint='other guild:2026',
+                                 guild_id=99, status='pending', submitted_by=7), actor_id=7, action='submit')
+    monkeypatch.setattr(ht, 'fetch_or_cache', fake_fetch([conf('NEWCON', 'New Con', '2026-11-01', '2026-11-02')]))
+    await cog.run_discovery()
+    assert await cog.store.pending_count(GUILD) == 1
+    assert gauge.value == 2
+
+
+async def test_confirm_refuses_inactive_status(cog):
+    wire(cog)
+    eid = await cog.store.insert(event(status='cancelled', date_status='estimated'),
+                                 actor_id=0, action='import')
+    i = interaction(user_id=7, mod=True)
+    await cog.events_confirm.callback(cog, i, event_id=eid)
+    assert 'only pending or approved' in i.response.sent[-1].content
+    assert (await cog.store.get(eid))['date_status'] == 'estimated'
+
+
+async def test_pending_repost_skips_non_404_http_errors_and_missing_channel(cog):
+    guild, channels = wire(cog)
+    await submit(cog)
+    # 500 error from fetch_message must NOT post a duplicate review card.
+    async def fail_500(mid):
+        raise discord.HTTPException(types.SimpleNamespace(status=500, reason='err'), 'err')
+    channels[6000].fetch_message = fail_500
+    i = interaction(user_id=7, mod=True)
+    await cog.events_pending.callback(cog, i, repost=True)
+    assert len(channels[6000].sent) == 1
+    assert 'Reposted 0' in i.response.sent[-1].content
+
+    # Missing review channel returns early with a clear message.
+    cog.cfg = cog.cfg.__class__(**{**cog.cfg.__dict__, 'review_channel_id': None})
+    i2 = interaction(user_id=7, mod=True)
+    await cog.events_pending.callback(cog, i2, repost=True)
+    assert 'No review channel' in i2.response.sent[-1].content
+
+
+async def test_pager_view_on_timeout_disables_buttons_on_original_response(cog):
+    wire(cog)
+    await seed(cog, 7)
+    edited = []
+    i = interaction(user_id=42)
+
+    async def edit_original_response(*, view=None):
+        edited.append(view)
+    i.edit_original_response = edit_original_response
+    await cog.events_list.callback(cog, i)
+    view = i.response.sent[0].view
+    assert view is not None
+    await view.on_timeout()
+    assert len(edited) == 1
+    assert view.prev_button.disabled is True and view.next_button.disabled is True

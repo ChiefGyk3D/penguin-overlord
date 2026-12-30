@@ -367,3 +367,73 @@ def test_provenances_include_hackertracker_and_unset_location_constant():
     from utils.events_logic import LOCATION_UNSET, PROVENANCES
     assert 'hackertracker' in PROVENANCES
     assert LOCATION_UNSET == 'Location TBD'
+
+
+# -- international coverage & ISO-2 fallback (#270) ----------------------------
+
+@pytest.mark.parametrize('code, expected_name', [
+    ('AE', 'United Arab Emirates'),
+    ('SG', 'Singapore'),
+    ('BE', 'Belgium'),
+    ('CH', 'Switzerland'),
+    ('AT', 'Austria'),
+    ('KR', 'South Korea'),
+    ('TW', 'Taiwan'),
+    ('SA', 'Saudi Arabia'),
+])
+def test_dedicated_international_hubs_ping_their_own_role(code, expected_name):
+    regions = el.load_regions()
+    assert regions.countries[code] == expected_name
+    assert el.resolve_place(code, False, regions) == (None, code, 'national')
+    ev = _ev(region_code=None, country_code=code, scope='national')
+    assert el.role_names_for(ev, regions) == ['Cybersecurity Events', expected_name]
+
+
+@pytest.mark.parametrize('code, city, expected_name', [
+    ('QA', 'Doha', 'Qatar'),
+    ('EE', 'Tallinn', 'Estonia'),
+    ('CO', 'Bogota', 'Colombia'),
+    ('PT', 'Lisbon', 'Portugal'),
+    ('CL', 'Santiago', 'Chile'),
+    ('UA', 'Kyiv', 'Ukraine'),
+])
+def test_iso_fallback_countries_keep_real_name_and_route_to_international(code, city, expected_name):
+    regions = el.load_regions()
+    assert regions.fallback_role == 'International'
+    assert code not in regions.countries
+    assert regions.name(code) == expected_name
+    assert el.resolve_place(code, False, regions) == (None, code, 'national')
+    assert el.parse_location_field(f'{city}, {code}', regions) == (city, None, code, 'national')
+    row = {'city': city, 'region_code': None, 'country_code': code, 'scope': 'national'}
+    assert el.location_field(row) == f'{city}, {code}'
+    assert el.role_names_for(_ev(**row), regions) == ['Cybersecurity Events', 'International']
+    assert (f'{expected_name} ({code})', code) in el.region_choices(regions, expected_name.lower())
+
+
+def test_csv_row_supports_international_country_column():
+    row = {'Event': 'FOSDEM 2027', 'Start Date': '2027-02-06', 'End Date': '2027-02-07',
+           'City': 'Brussels', 'State': '', 'Country': 'BE', 'URL': 'https://fosdem.org',
+           'Source': 'official site', 'Type': 'FOSS', 'Date Status': 'Estimated'}
+    ev = el.csv_row_to_event(row, guild_id=1)
+    assert ev['region_code'] is None and ev['country_code'] == 'BE'
+    assert ev['scope'] == 'national' and ev['topic'] == 'foss'
+    with pytest.raises(ValueError):
+        el.csv_row_to_event({**row, 'Country': 'ZZ'}, guild_id=1)
+    with pytest.raises(ValueError):
+        el.csv_row_to_event({**row, 'Country': 'US', 'State': 'CA-ON'}, guild_id=1)
+
+
+def test_clean_http_url_rejects_malformed_and_markdown_breakout():
+    assert el.clean_http_url('https://grrcon.com/2027') == 'https://grrcon.com/2027'
+    assert el.clean_http_url('https://') is None
+    assert el.clean_http_url('https://@') is None
+    assert el.clean_http_url('https://user:pass@example.com') is None
+    assert el.clean_http_url('https://example.com:99999') is None
+    assert el.clean_http_url('https://example.com> [Click](https://evil.example)') is None
+    assert el.clean_http_url('https://example.com/' + 'a' * 300) is None
+    clean, problem = _submit(url='https://example.com> [spoof](https://evil.example)')
+    assert clean is None and 'http' in problem
+    # Control chars and newlines in title/city are collapsed to single spaces.
+    clean2, problem2 = _submit(title='Good Con\n#999 **Forged**', city='Detroit\r\nMI')
+    assert problem2 is None
+    assert '\n' not in clean2['title'] and '\r' not in clean2['city']

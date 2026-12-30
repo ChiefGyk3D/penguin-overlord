@@ -5,7 +5,9 @@
 """Events embeds: what members and moderators see, and the one mention
 policy every post goes through."""
 
+import re
 import types
+from urllib.parse import urlsplit
 
 import pytest
 
@@ -212,3 +214,118 @@ def test_list_embed_line_carries_the_hacker_tracker_link(regions):
 def test_list_embed_line_omits_the_link_for_non_hackertracker_rows(regions):
     embed = cards.list_embed([event()], regions, today='2026-09-03', page=1, pages=1, heading='Next 90 days')
     assert 'Hacker Tracker' not in embed.description
+
+
+# -- Tier 1 upgrades: timestamps, grouped digest, pending, info, calendar -----
+
+def test_format_dates_renders_discord_timestamp_when_time_and_tz_valid():
+    ev = event(start_date='2026-09-24', end_date='2026-09-24', start_time='09:00', timezone='America/Detroit')
+    formatted = cards.format_dates(ev)
+    assert formatted.startswith('Sep 24, 2026 (<t:') and formatted.endswith(':F>)')
+    bad = event(start_date='2026-09-24', end_date='2026-09-24', start_time='09:00', timezone='Mars/Olympus')
+    assert cards.format_dates(bad) == 'Sep 24, 2026'
+
+
+def test_location_renders_fallback_iso_country_name(regions):
+    ev = event(city='Doha', region_code=None, country_code='QA', scope='national')
+    assert cards.location(ev, regions) == 'Doha, Qatar (national)'
+
+
+def _extract_gcal_url(text: str) -> str:
+    match = re.search(r'\[Add to Google Calendar\]\(([^)]+)\)', text)
+    assert match is not None, f'missing Google Calendar link in {text!r}'
+    return match.group(1)
+
+
+def test_reminder_embed_includes_google_calendar_field_for_active_only(regions):
+    active = cards.reminder_embed(event(), regions, 7)
+    cal = next((f for f in active.fields if f.name == 'Calendar'), None)
+    assert cal is not None
+    parsed = urlsplit(_extract_gcal_url(cal.value))
+    assert parsed.scheme == 'https' and parsed.hostname == 'calendar.google.com'
+    assert parsed.path == '/calendar/render'
+    cancelled = cards.reminder_embed(event(status='cancelled', reject_reason='nope'), regions, 0)
+    assert not any(f.name == 'Calendar' for f in cancelled.fields)
+
+
+def test_digest_embed_groups_by_topic_and_bounds_length(regions):
+    rows = [
+        event(id=1, title='FOSDEM', topic='foss', start_date='2026-09-10', end_date='2026-09-11'),
+        event(id=2, title='Hamfest', topic='ham', start_date='2026-09-12', end_date='2026-09-12'),
+        event(id=3, title='GrrCON', topic='cyber', start_date='2026-09-24', end_date='2026-09-25'),
+    ]
+    embed = cards.digest_embed(rows, regions, today='2026-09-07')
+    desc = embed.description
+    assert '**Cybersecurity**' in desc and '**Ham Radio**' in desc and '**FOSS**' in desc
+    assert desc.index('**Cybersecurity**') < desc.index('**Ham Radio**') < desc.index('**FOSS**')
+
+    many = [event(id=i, title=f'Long Conference Name Number {i:03d} ' + 'X' * 40,
+                  start_date='2026-09-10', end_date='2026-09-11') for i in range(60)]
+    big = cards.digest_embed(many, regions, today='2026-09-07')
+    assert len(big.description) <= 4096
+    assert 'more event(s)' in big.description
+
+
+def test_pending_embed_shows_location_tbd_and_jump_links():
+    rows = [
+        event(id=5, title='HT Con', city='Location TBD', provenance='hackertracker',
+              submitted_by=None, review_message_id=999, status='pending'),
+        event(id=6, title='Member Con', city='Detroit', provenance='member',
+              submitted_by=42, review_message_id=None, status='pending'),
+    ]
+    embed = cards.pending_embed(rows, page=1, pages=2, total=10, guild_id=1, review_channel_id=6000)
+    assert embed.title == 'Pending review (10)'
+    assert embed.footer.text == 'Page 1 of 2'
+    assert '[Location TBD]' in embed.description
+    assert 'https://discord.com/channels/1/6000/999' in embed.description
+    assert 'from <@42>' in embed.description
+
+
+def test_info_embed_member_vs_mod(regions):
+    ev = event(recurrence='annual', notes='Bring badges', date_status='estimated')
+    member_embed = cards.info_embed(ev, regions, is_mod=False)
+    member_fields = {f.name: f.value for f in member_embed.fields}
+    assert 'Links & Calendar' in member_fields
+    parsed = urlsplit(_extract_gcal_url(member_fields['Links & Calendar']))
+    assert parsed.scheme == 'https' and parsed.hostname == 'calendar.google.com'
+    assert parsed.path == '/calendar/render'
+    assert '/events ical' in member_fields['Links & Calendar']
+    assert 'Recent audit' not in member_fields
+    assert 'Reminder tags' not in member_fields
+
+    audit = [{'action': 'submit', 'actor_id': 42, 'created_at': '2026-09-01T12:00:00+00:00'}]
+    mod_embed = cards.info_embed(ev, regions, is_mod=True, audit_rows=audit)
+    mod_fields = {f.name: f.value for f in mod_embed.fields}
+    assert 'Recent audit' in mod_fields and '`submit`' in mod_fields['Recent audit']
+    assert 'Reminder tags' in mod_fields
+
+
+def test_calendar_fields_stay_under_discord_1024_limit_and_strip_unsafe_urls(regions):
+    big = event(
+        title='A' * 110,
+        notes='Detailed schedule and CFP info & details?\n' * 12,
+        url='https://example.org/' + 'a' * 270,
+        provenance='hackertracker',
+        source_url='https://hackertracker.app/' + 'B' * 265,
+    )
+    rem = cards.reminder_embed(big, regions, 7)
+    for field in rem.fields:
+        assert len(field.value) <= 1024
+    info = cards.info_embed(big, regions, is_mod=False)
+    links = next(f.value for f in info.fields if f.name == 'Links & Calendar')
+    assert len(links) <= 1024
+    assert links.endswith('iCal export: use `/events ical` to download an .ics file.')
+    # Google Calendar markdown link stays well-formed (closed parenthesis, never sliced mid-URL).
+    gcal_line = next(line for line in links.splitlines() if line.startswith('[Add to Google Calendar]('))
+    assert gcal_line.endswith(')')
+
+    # Stored malformed URL cannot break out of angle brackets or Embed.url.
+    bad = event(url='https://example.com> [spoof](https://evil.example)')
+    listed = cards.list_embed([bad], regions, today='2026-09-03', page=1, pages=1, heading='List')
+    assert 'spoof' not in listed.description
+    assert cards.reminder_embed(bad, regions, 7).url is None
+
+    # Embedded newlines in title cannot forge a fake queue entry in pending_embed.
+    forged = event(id=5, title='Real Con\n#999 **Forged Con** (2026-10-01)', status='pending')
+    pend = cards.pending_embed([forged], page=1, pages=1, total=1, guild_id=1, review_channel_id=6000)
+    assert len(pend.description.splitlines()) == 1

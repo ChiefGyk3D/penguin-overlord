@@ -10,12 +10,14 @@ docs/superpowers/specs/2026-09-03-conference-database-design.md.
 """
 
 import asyncio
+import io
 import logging
 import re
+import time
 from datetime import date, datetime, timedelta
 from datetime import time as datetime_time
 from pathlib import Path
-from typing import Optional
+from typing import Callable, Optional
 from zoneinfo import ZoneInfo
 
 import aiohttp
@@ -25,10 +27,11 @@ from discord.ext import commands, tasks
 
 from utils import database
 from utils import events_cards as cards
-from utils import hackertracker
+from utils import events_ical, hackertracker
 from utils.config import section_config
 from utils.database import get_database
-from utils.events_logic import (LOCATION_UNSET, TOPIC_LABELS, TOPIC_ROLES, days_until, due_window, fingerprint,
+from utils.events_logic import (DATE_STATUSES, LOCATION_UNSET, MAX_URL, RECURRENCES, TOPIC_LABELS, TOPIC_ROLES,
+                                TOPICS, clean_http_url, clean_single_line, days_until, due_window, fingerprint,
                                 load_regions, local_today, location_field, next_annual_dates, parse_dates_field,
                                 parse_location_field, region_choices, resolve_place, role_names_for,
                                 validate_submission)
@@ -41,10 +44,22 @@ from utils.state import resolve_data_dir
 logger = logging.getLogger('penguin.events')
 
 PAGE_SIZE = 5
+PENDING_PAGE_SIZE = 8
+PAGER_TIMEOUT = 180
+ICAL_MAX_EVENTS = 200
+DISCOVER_COOLDOWN_SECONDS = 3600
 LIST_DAYS = 365
 NEXT_DAYS = 30
 DISABLED_TEXT = 'Con Recon is not enabled on this server.'
 TOPIC_CHOICES = [app_commands.Choice(name=label, value=key) for key, label in TOPIC_LABELS.items()]
+RECURRENCE_CHOICES = [
+    app_commands.Choice(name='None (one-off)', value='none'),
+    app_commands.Choice(name='Annual', value='annual'),
+]
+DATE_STATUS_CHOICES = [
+    app_commands.Choice(name='Confirmed', value='confirmed'),
+    app_commands.Choice(name='Estimated', value='estimated'),
+]
 SWEEP_AT = (3, 0)
 DIGEST_DAYS = 30
 REJECTED_KEEP_DAYS = 180
@@ -91,6 +106,58 @@ def review_view(event_id: int) -> discord.ui.View:
     for verb in ('approve', 'reject', 'edit'):
         view.add_item(EventButton(event_id, verb))
     return view
+
+
+class EventPagerView(discord.ui.View):
+    """Interactive Prev/Next pager with bounded timeout and author check so
+    other users cannot flip someone else's results."""
+
+    def __init__(self, *, author_id: int, page: int, pages: int,
+                 render: Callable[[int], discord.Embed], timeout: float = PAGER_TIMEOUT):
+        super().__init__(timeout=timeout)
+        self.author_id = author_id
+        self.page = page
+        self.pages = pages
+        self.render = render
+        self.interaction: Optional[discord.Interaction] = None
+        self._sync_buttons()
+
+    def _sync_buttons(self) -> None:
+        self.prev_button.disabled = self.page <= 1
+        self.next_button.disabled = self.page >= self.pages
+
+    async def _guard_author(self, interaction: discord.Interaction) -> bool:
+        if interaction.user.id != self.author_id:
+            await interaction.response.send_message(
+                'Only the person who ran this command can change pages.', ephemeral=True)
+            return False
+        return True
+
+    @discord.ui.button(label='Previous', style=discord.ButtonStyle.secondary)
+    async def prev_button(self, interaction: discord.Interaction, button: discord.ui.Button):
+        if not await self._guard_author(interaction):
+            return
+        self.page = max(1, self.page - 1)
+        self._sync_buttons()
+        await interaction.response.edit_message(embed=self.render(self.page), view=self)
+
+    @discord.ui.button(label='Next', style=discord.ButtonStyle.secondary)
+    async def next_button(self, interaction: discord.Interaction, button: discord.ui.Button):
+        if not await self._guard_author(interaction):
+            return
+        self.page = min(self.pages, self.page + 1)
+        self._sync_buttons()
+        await interaction.response.edit_message(embed=self.render(self.page), view=self)
+
+    async def on_timeout(self) -> None:
+        for child in self.children:
+            if isinstance(child, discord.ui.Button):
+                child.disabled = True
+        if self.interaction is not None:
+            try:
+                await self.interaction.edit_original_response(view=self)
+            except (discord.HTTPException, AttributeError) as exc:
+                logger.debug('EventPagerView timeout edit skipped: %s', exc)
 
 
 class RejectModal(discord.ui.Modal, title='Reject event'):
@@ -147,6 +214,8 @@ class Events(commands.Cog):
         self.store: Optional[EventsStore] = None
         self.regions = load_regions()
         self._warned_roles: dict = {}    # role name -> local date it was last warned about
+        self._discover_last_run: dict[int, float] = {}    # guild_id -> monotonic timestamp
+        self._monotonic = time.monotonic
         tz = ZoneInfo(self.cfg.timezone)
         self.poster = tasks.loop(time=datetime_time(*self.cfg.post_at, tzinfo=tz))(self._poster_tick)
         self.sweeper = tasks.loop(time=datetime_time(*SWEEP_AT, tzinfo=tz))(self._sweep_tick)
@@ -228,6 +297,21 @@ class Events(commands.Cog):
     events = app_commands.Group(name='events', description='Con Recon: the community conference calendar',
                                 guild_only=True)
 
+    def _pager_view(self, author_id: int, page: int, pages: int,
+                    render: Callable[[int], discord.Embed]) -> Optional[EventPagerView]:
+        if pages <= 1:
+            return None
+        return EventPagerView(author_id=author_id, page=page, pages=pages, render=render)
+
+    def _resolve_where_filter(self, where: Optional[str]) -> tuple[Optional[str], Optional[str], bool]:
+        region_code = country_code = None
+        online = bool(where) and where.strip().lower() == 'online'
+        if where and not online:
+            region_code, country_code, _ = resolve_place(where, False, self.regions)
+            if region_code:
+                country_code = None                      # filter on the region alone
+        return region_code, country_code, online
+
     @events.command(name='list', description='Upcoming events, soonest first')
     @app_commands.describe(topic='Only this topic', where='Only this state, province or country',
                            page='Page number')
@@ -237,40 +321,59 @@ class Events(commands.Cog):
                           where: Optional[str] = None, page: app_commands.Range[int, 1, 50] = 1):
         if await self._refuse_if_off(interaction):
             return
-        region_code = country_code = None
-        online = bool(where) and where.strip().lower() == 'online'
-        if where and not online:
-            try:
-                region_code, country_code, _ = resolve_place(where, False, self.regions)
-            except ValueError as e:
-                await interaction.response.send_message(str(e), ephemeral=True)
-                return
-            if region_code:
-                country_code = None                      # filter on the region alone
+        try:
+            region_code, country_code, online = self._resolve_where_filter(where)
+        except ValueError as e:
+            await interaction.response.send_message(str(e), ephemeral=True)
+            return
         today = self.today().isoformat()
         rows = await self.store.list_upcoming(interaction.guild_id, today=today, days=LIST_DAYS,
                                               topic=topic, region_code=region_code, country_code=country_code,
                                               online=online)
         pages = max(1, (len(rows) + PAGE_SIZE - 1) // PAGE_SIZE)
         page = min(page, pages)
-        chunk = rows[(page - 1) * PAGE_SIZE:page * PAGE_SIZE]
         heading = 'Upcoming events'
         if topic:
             heading += f': {TOPIC_LABELS[topic]}'
         if where:
             heading += f' in {self.regions.name(region_code or country_code) or "Online"}'
-        embed = cards.list_embed(chunk, self.regions, today=today, page=page, pages=pages, heading=heading)
-        await interaction.response.send_message(embed=embed, allowed_mentions=cards.allowed_mentions([]))
+
+        def render(p: int) -> discord.Embed:
+            chunk = rows[(p - 1) * PAGE_SIZE:p * PAGE_SIZE]
+            return cards.list_embed(chunk, self.regions, today=today, page=p, pages=pages, heading=heading)
+
+        view = self._pager_view(interaction.user.id, page, pages, render)
+        kwargs = {'embed': render(page), 'allowed_mentions': cards.allowed_mentions([])}
+        if view is not None:
+            kwargs['view'] = view
+        await interaction.response.send_message(**kwargs)
+        if view is not None:
+            view.interaction = interaction
 
     @events.command(name='next', description=f'Everything in the next {NEXT_DAYS} days')
-    async def events_next(self, interaction: discord.Interaction):
+    @app_commands.describe(topic='Only this topic')
+    @app_commands.choices(topic=TOPIC_CHOICES)
+    async def events_next(self, interaction: discord.Interaction, topic: Optional[str] = None):
         if await self._refuse_if_off(interaction):
             return
         today = self.today().isoformat()
-        rows = await self.store.list_upcoming(interaction.guild_id, today=today, days=NEXT_DAYS)
-        embed = cards.list_embed(rows[:10], self.regions, today=today, page=1, pages=1,
-                                 heading=f'Next {NEXT_DAYS} days')
-        await interaction.response.send_message(embed=embed, allowed_mentions=cards.allowed_mentions([]))
+        rows = await self.store.list_upcoming(interaction.guild_id, today=today, days=NEXT_DAYS, topic=topic)
+        pages = max(1, (len(rows) + PAGE_SIZE - 1) // PAGE_SIZE)
+        heading = f'Next {NEXT_DAYS} days'
+        if topic:
+            heading += f': {TOPIC_LABELS[topic]}'
+
+        def render(p: int) -> discord.Embed:
+            chunk = rows[(p - 1) * PAGE_SIZE:p * PAGE_SIZE]
+            return cards.list_embed(chunk, self.regions, today=today, page=p, pages=pages, heading=heading)
+
+        view = self._pager_view(interaction.user.id, 1, pages, render)
+        kwargs = {'embed': render(1), 'allowed_mentions': cards.allowed_mentions([])}
+        if view is not None:
+            kwargs['view'] = view
+        await interaction.response.send_message(**kwargs)
+        if view is not None:
+            view.interaction = interaction
 
     @events.command(name='search', description='Find an event by name or city')
     @app_commands.describe(query='Part of the name or city')
@@ -279,9 +382,68 @@ class Events(commands.Cog):
             return
         today = self.today().isoformat()
         rows = await self.store.search(interaction.guild_id, query, today=today)
-        embed = cards.list_embed(rows, self.regions, today=today, page=1, pages=1,
-                                 heading=f'Events matching "{query}"')
-        await interaction.response.send_message(embed=embed, ephemeral=True)
+        pages = max(1, (len(rows) + PAGE_SIZE - 1) // PAGE_SIZE)
+        heading = f'Events matching "{query}"'
+
+        def render(p: int) -> discord.Embed:
+            chunk = rows[(p - 1) * PAGE_SIZE:p * PAGE_SIZE]
+            return cards.list_embed(chunk, self.regions, today=today, page=p, pages=pages, heading=heading)
+
+        view = self._pager_view(interaction.user.id, 1, pages, render)
+        kwargs = {'embed': render(1), 'ephemeral': True}
+        if view is not None:
+            kwargs['view'] = view
+        await interaction.response.send_message(**kwargs)
+        if view is not None:
+            view.interaction = interaction
+
+    @events.command(name='info', description='Full details for one event')
+    @app_commands.describe(event_id='Event id')
+    async def events_info(self, interaction: discord.Interaction, event_id: int):
+        if await self._refuse_if_off(interaction):
+            return
+        row = await self.store.get(event_id)
+        if row is None or row['guild_id'] != interaction.guild_id:
+            await interaction.response.send_message(f'No event #{event_id} here.', ephemeral=True)
+            return
+        is_mod = self._is_mod(interaction)
+        if row['status'] not in ('approved', 'cancelled') and not is_mod and row.get('submitted_by') != interaction.user.id:
+            await interaction.response.send_message(f'No event #{event_id} here.', ephemeral=True)
+            return
+        audit_rows = await self.store.audit_rows(event_id) if is_mod else None
+        embed = cards.info_embed(row, self.regions, is_mod=is_mod, audit_rows=audit_rows, format_time=self._local)
+        await interaction.response.send_message(embed=embed, ephemeral=True,
+                                                allowed_mentions=cards.allowed_mentions([]))
+
+    @events.command(name='ical', description='Export matching upcoming events as an .ics calendar file')
+    @app_commands.describe(topic='Only this topic', where='Only this state, province or country')
+    @app_commands.choices(topic=TOPIC_CHOICES)
+    @app_commands.autocomplete(where=_where_autocomplete)
+    async def events_ical(self, interaction: discord.Interaction, topic: Optional[str] = None,
+                          where: Optional[str] = None):
+        if await self._refuse_if_off(interaction):
+            return
+        try:
+            region_code, country_code, online = self._resolve_where_filter(where)
+        except ValueError as e:
+            await interaction.response.send_message(str(e), ephemeral=True)
+            return
+        today = self.today().isoformat()
+        rows = await self.store.list_upcoming(interaction.guild_id, today=today, days=LIST_DAYS,
+                                              topic=topic, region_code=region_code, country_code=country_code,
+                                              online=online)
+        approved = [r for r in rows if r['status'] == 'approved']
+        if not approved:
+            await interaction.response.send_message('No upcoming approved events match those filters.',
+                                                    ephemeral=True)
+            return
+        exported = approved[:ICAL_MAX_EVENTS]
+        ics_bytes = events_ical.build_calendar(exported, self.regions)
+        attachment = discord.File(io.BytesIO(ics_bytes), filename='con-recon-events.ics')
+        note = f'Exported {len(exported)} upcoming event(s).'
+        if len(approved) > ICAL_MAX_EVENTS:
+            note += f' (capped at {ICAL_MAX_EVENTS} of {len(approved)} matching events)'
+        await interaction.response.send_message(note, file=attachment, ephemeral=True)
 
     @events.command(name='submit', description='Suggest an event for the calendar')
     @app_commands.describe(title='Event name', topic='What kind of event', start='Start date, YYYY-MM-DD',
@@ -482,14 +644,17 @@ class Events(commands.Cog):
         await self._reply(interaction, f"#{event_id} {event['title']} {status}.")
 
     def parse_edit(self, *, title: str, dates: str, location: str, url: str, notes: str) -> dict:
-        title = (title or '').strip()
+        title = clean_single_line(title)
         if not title:
             raise ValueError('A title is required.')
         start, end = parse_dates_field(dates)
-        city, region_code, country_code, scope = parse_location_field(location, self.regions)
+        city, region_code, country_code, scope = parse_location_field(clean_single_line(location), self.regions)
         url = (url or '').strip() or None
-        if url and not url.lower().startswith(('http://', 'https://')):
-            raise ValueError('The url must start with http:// or https://.')
+        if url:
+            if len(url) > MAX_URL:
+                raise ValueError(f'The url is over {MAX_URL} characters.')
+            if clean_http_url(url) is None:
+                raise ValueError('The url must be a valid http:// or https:// web address with no spaces.')
         return {
             'title': title, 'start_date': start.isoformat(), 'end_date': end.isoformat(),
             # The modal always carries the whole title and date pair, so
@@ -814,7 +979,7 @@ class Events(commands.Cog):
                 continue
             outcome = await self._reconcile_conference(conf, guild_id, today)
             result[outcome] += 1
-        EVENTS_PENDING.set(await self.store.pending_count(guild_id))
+        EVENTS_PENDING.set(await self.store.pending_count())
         logger.info('Hacker Tracker discovery for %s: %s', today, result)
         return result
 
@@ -888,27 +1053,49 @@ class Events(commands.Cog):
     async def events_pending(self, interaction: discord.Interaction, repost: bool = False):
         if await self._refuse_if_off(interaction):
             return
+        if not self._is_mod(interaction):
+            await self._reply(interaction, MOD_ONLY_TEXT)
+            return
         rows = await self.store.list_pending(interaction.guild_id)
         if not rows:
             await interaction.response.send_message('Nothing is waiting for review.', ephemeral=True)
             return
-        lines = [f"#{r['id']} {r['title']} ({r['start_date']}) from <@{r['submitted_by']}>"
-                 if r['submitted_by'] else f"#{r['id']} {r['title']} ({r['start_date']}), {r['provenance']}"
-                 for r in rows]
-        await interaction.response.send_message('\n'.join(lines), ephemeral=True,
-                                                allowed_mentions=cards.allowed_mentions([]))
+        pages = max(1, (len(rows) + PENDING_PAGE_SIZE - 1) // PENDING_PAGE_SIZE)
+        guild_id = interaction.guild_id
+        review_channel_id = self.cfg.review_channel_id
+
+        def render(p: int) -> discord.Embed:
+            chunk = rows[(p - 1) * PENDING_PAGE_SIZE:p * PENDING_PAGE_SIZE]
+            return cards.pending_embed(chunk, page=p, pages=pages, total=len(rows),
+                                       guild_id=guild_id, review_channel_id=review_channel_id)
+
+        view = self._pager_view(interaction.user.id, 1, pages, render)
+        kwargs = {'embed': render(1), 'ephemeral': True, 'allowed_mentions': cards.allowed_mentions([])}
+        if view is not None:
+            kwargs['view'] = view
+        await interaction.response.send_message(**kwargs)
+        if view is not None:
+            view.interaction = interaction
         if not repost:
             return
         channel = await self._channel(self.cfg.review_channel_id)
+        if channel is None:
+            await interaction.followup.send('No review channel is configured; cannot repost review cards.',
+                                            ephemeral=True)
+            return
         reposted = 0
         for row in rows:
             present = False
-            if channel is not None and row.get('review_message_id'):
+            if row.get('review_message_id'):
                 try:
                     await channel.fetch_message(row['review_message_id'])
                     present = True
-                except discord.HTTPException:
+                except discord.NotFound:
                     present = False
+                except discord.HTTPException as e:
+                    logger.warning('Event #%d: could not check review card %s (%s); skipping repost',
+                                   row['id'], row['review_message_id'], e)
+                    continue
             if present:
                 continue
             message_id = await self.post_review_card(row)
@@ -942,6 +1129,8 @@ class Events(commands.Cog):
         await interaction.response.defer(ephemeral=True, thinking=True)
         counts = await self.store.counts(interaction.guild_id)
         needed = set(TOPIC_ROLES.values()) | set(self.regions.regions.values()) | set(self.regions.countries.values())
+        if self.regions.fallback_role:
+            needed.add(self.regions.fallback_role)
         have = {r.name for r in interaction.guild.roles}
         missing = sorted(needed - have)
         next_post = self.poster.next_iteration
@@ -980,9 +1169,18 @@ class Events(commands.Cog):
         if not self._is_mod(interaction):
             await self._reply(interaction, MOD_ONLY_TEXT)
             return
-        if not self.cfg.discovery_enabled:
-            await self._reply(interaction, 'Discovery is off. Set EVENTS_DISCOVERY_ENABLED=true and restart the bot.')
-            return
+        now_mono = self._monotonic()
+        last = self._discover_last_run.get(interaction.guild_id)
+        if last is not None:
+            remaining = int(DISCOVER_COOLDOWN_SECONDS - (now_mono - last))
+            if remaining > 0:
+                mins = (remaining + 59) // 60
+                await self._reply(
+                    interaction,
+                    f'Hacker Tracker discovery was run recently. Try again in about {mins} minute(s).',
+                )
+                return
+        self._discover_last_run[interaction.guild_id] = now_mono
         await interaction.response.defer(ephemeral=True, thinking=True)
         try:
             result = await self.run_discovery()
@@ -1020,15 +1218,79 @@ class Events(commands.Cog):
         await self.decide(interaction, event_id, 'rejected', reason=reason.strip())
 
     @events.command(name='edit', description='Edit an event (any status)')
+    @app_commands.describe(
+        event_id='Event id to edit',
+        topic='Optional: set the topic directly without opening the modal',
+        recurrence='Optional: set annual or one-off directly without opening the modal',
+        date_status='Optional: set dates to confirmed or estimated directly without opening the modal',
+    )
+    @app_commands.choices(topic=TOPIC_CHOICES, recurrence=RECURRENCE_CHOICES, date_status=DATE_STATUS_CHOICES)
     @app_commands.checks.has_permissions(moderate_members=True)
-    async def events_edit(self, interaction: discord.Interaction, event_id: int):
+    async def events_edit(self, interaction: discord.Interaction, event_id: int,
+                          topic: Optional[str] = None, recurrence: Optional[str] = None,
+                          date_status: Optional[str] = None):
         if await self._refuse_if_off(interaction):
+            return
+        if not self._is_mod(interaction):
+            await self._reply(interaction, MOD_ONLY_TEXT)
             return
         event = await self.store.get(event_id)
         if event is None or event['guild_id'] != interaction.guild_id:
             await interaction.response.send_message(f'No event #{event_id} here.', ephemeral=True)
             return
-        await interaction.response.send_modal(EditModal(self, event))
+        if topic is None and recurrence is None and date_status is None:
+            await interaction.response.send_modal(EditModal(self, event))
+            return
+        changes = {}
+        if topic is not None:
+            if topic not in TOPICS:
+                await interaction.response.send_message(
+                    f'Unknown topic; pick one of {", ".join(TOPICS)}.', ephemeral=True)
+                return
+            changes['topic'] = topic
+        if recurrence is not None:
+            if recurrence not in RECURRENCES:
+                await interaction.response.send_message(
+                    f'Unknown recurrence; pick one of {", ".join(RECURRENCES)}.', ephemeral=True)
+                return
+            changes['recurrence'] = recurrence
+        if date_status is not None:
+            if date_status not in DATE_STATUSES:
+                await interaction.response.send_message(
+                    f'Unknown date status; pick one of {", ".join(DATE_STATUSES)}.', ephemeral=True)
+                return
+            changes['date_status'] = date_status
+        await self.apply_edit(interaction, event_id, changes)
+
+    @events.command(name='confirm', description='Confirm estimated dates for an event')
+    @app_commands.describe(event_id='Event id to confirm')
+    @app_commands.checks.has_permissions(moderate_members=True)
+    async def events_confirm(self, interaction: discord.Interaction, event_id: int):
+        if await self._refuse_if_off(interaction):
+            return
+        if not self._is_mod(interaction):
+            await self._reply(interaction, MOD_ONLY_TEXT)
+            return
+        row = await self.store.get(event_id)
+        if row is None or row['guild_id'] != interaction.guild_id:
+            await interaction.response.send_message(f'No event #{event_id} here.', ephemeral=True)
+            return
+        await interaction.response.defer(ephemeral=True, thinking=True)
+        outcome, after = await self.store.confirm_dates(event_id, moderator_id=interaction.user.id)
+        if outcome == 'missing':
+            await self._reply(interaction, f'Event #{event_id} no longer exists.')
+            return
+        if outcome == 'inactive':
+            await self._reply(
+                interaction,
+                f"#{event_id} is {after['status']}; only pending or approved events can be confirmed.")
+            return
+        if outcome == 'already_confirmed':
+            await self._reply(interaction, f"#{event_id} {after['title']} already has confirmed dates.")
+            return
+        await self.refresh_card(after)
+        logger.info('Event #%d dates confirmed by %s', event_id, interaction.user.id)
+        await self._reply(interaction, f"#{event_id} {after['title']} dates confirmed ({cards.format_dates(after)}).")
 
     @events.command(name='cancel', description='Cancel an approved event')
     @app_commands.describe(reason='Shown in the cancellation notice')

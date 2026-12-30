@@ -36,6 +36,7 @@
 
 ### 🚢 Deployment
 - **[Production Deployment](deployment/PRODUCTION.md)** - Deploy to production
+- **[Podman and Quadlet](deployment/PODMAN.md)** - Rootless Podman + systemd Quadlet deployment and Docker migration guide
 - **[Systemd Setup](deployment/SYSTEMD.md)** - Run as a Linux service
 - **[Build and Transfer](deployment/BUILD_AND_TRANSFER.md)** - Build the image here, load it on an offline box
 - **[Docker Volume Permissions](deployment/DOCKER_VOLUME_PERMISSIONS.md)** - The non-root container user and the data volume

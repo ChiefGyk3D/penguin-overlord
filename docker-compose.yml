@@ -1,8 +1,6 @@
 # Penguin Overlord Docker Compose
 # Easy Docker deployment for the bot
 
-version: '3.8'
-
 services:
   penguin-overlord:
     image: ghcr.io/chiefgyk3d/penguin-overlord:latest
@@ -48,10 +46,12 @@ services:
         reservations:
           cpus: '0.25'
           memory: 128M
-    # Log rotation. Not optional: without it the json-file driver grows
-    # until the disk does. 20MB x 5 keeps roughly a week of a busy server's
-    # logs at ~100MB. LOG_FILE in .env adds in-process rotation instead,
-    # for bare-metal runs where there is no Docker driver to do it.
+    # Log rotation for Docker Compose. Not optional: without it the json-file
+    # driver grows until the disk does. 20MB x 5 keeps roughly a week of a busy
+    # server's logs at ~100MB. Podman users should use journald via the Quadlet
+    # units in deploy/podman/ (see docs/deployment/PODMAN.md) instead of
+    # json-file. LOG_FILE in .env adds in-process rotation instead, for
+    # bare-metal runs where there is no container log driver to do it.
     logging:
       driver: "json-file"
       options:

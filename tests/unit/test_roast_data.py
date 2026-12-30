@@ -323,12 +323,12 @@ def test_shipped_house_jokes_stay_in_the_arch_file():
     assert nix.house_jokes is None
     assert len(omarchy.house_jokes.jokes) == 5 and 0 < omarchy.house_jokes.chance <= 0.2
     assert arch.rare_fallbacks == () and nix.rare_fallbacks == ()
-    assert len(omarchy.rare_fallbacks) == 1
+    assert len(omarchy.rare_fallbacks) == 4
 
 
 def test_shipped_files_have_upgraded_banks_and_prompts():
     arch, nix, omarchy = load_roast_data('arch'), load_roast_data('nix'), load_roast_data('omarchy')
-    assert (len(arch.fallback_jokes), len(nix.fallback_jokes), len(omarchy.fallback_jokes)) == (150, 60, 60)
+    assert (len(arch.fallback_jokes), len(nix.fallback_jokes), len(omarchy.fallback_jokes)) == (150, 60, 85)
     assert (len(arch.angles), len(nix.angles), len(omarchy.angles)) == (32, 32, 32)
     assert (len(arch.exemplars), len(nix.exemplars), len(omarchy.exemplars)) == (12, 12, 12)
     assert len(arch.banned_phrases) >= 40 and len(nix.banned_phrases) >= 40 and len(omarchy.banned_phrases) >= 40
@@ -463,8 +463,15 @@ def test_shipped_omarchy_passes_guardrails_and_style_checks():
     for group in (data.exemplars, data.fallback_jokes, data.house_jokes.jokes, data.rare_fallbacks):
         for entry in group:
             assert roast_text.count_emoji(entry) <= 1, f'Too many emoji in: {entry!r}'
-    # Verify owner-approved rare spawn and verbatim lines are intact
+    # Verify owner-approved rare spawns and verbatim lines are intact
     assert any('defeated the entire purpose of your journey.' in r for r in data.rare_fallbacks)
+    assert any('power a Danish data center.' in r for r in data.rare_fallbacks)
+    assert any('normal people buy a Mac.' in r for r in data.rare_fallbacks)
+    assert any('before the invention of Hyprland.' in r for r in data.rare_fallbacks)
     assert any('not your fucking probation officer.' in j for j in data.fallback_jokes)
     assert any('nobody fucking asked for.' in j for j in data.fallback_jokes)
-    assert any('running another man\'s dotfiles.' in j for j in data.fallback_jokes)
+    assert any("running another man's dotfiles." in j for j in data.fallback_jokes)
+    assert any("I don't give a shit what distro you use" in j for j in data.fallback_jokes)
+    assert any('thirty fucking seconds.' in j for j in data.fallback_jokes)
+    assert any('stayed on fucking Windows.' in j for j in data.fallback_jokes)
+    assert any('respect your right to eat crayons.' in j for j in data.fallback_jokes)

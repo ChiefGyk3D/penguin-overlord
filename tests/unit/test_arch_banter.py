@@ -112,7 +112,7 @@ async def test_omarchy_rare_fallback_fires_verbatim_even_with_llm_on(monkeypatch
     assert not called
     joke = msg.sent[0].replace("<@50> ", "")
     assert joke in cog.OMARCHY_RARE_FALLBACKS
-    assert "defeated the entire purpose of your journey." in joke
+    assert len(cog.OMARCHY_RARE_FALLBACKS) == 4
 
 
 async def test_omarchy_house_joke_surfaces_on_its_rotation(banter, monkeypatch):
@@ -249,8 +249,8 @@ def test_joke_banks_come_from_the_shipped_data(banter):
     assert list(banter.OMARCHY_RARE_FALLBACKS) == list(load_roast_data("omarchy").rare_fallbacks)
     assert len(banter.HOUSE_JOKES) == 3
     assert len(banter.OMARCHY_HOUSE_JOKES) == 5
-    assert len(banter.OMARCHY_RARE_FALLBACKS) == 1
-    assert (len(banter.ARCH_JOKES), len(banter.NIX_JOKES), len(banter.OMARCHY_JOKES)) == (150, 60, 60)
+    assert len(banter.OMARCHY_RARE_FALLBACKS) == 4
+    assert (len(banter.ARCH_JOKES), len(banter.NIX_JOKES), len(banter.OMARCHY_JOKES)) == (150, 60, 85)
     assert banter.HOUSE_JOKE_CHANCE == 0.12
     assert banter.OMARCHY_HOUSE_JOKE_CHANCE == 0.12
     assert banter.RARE_FALLBACK_CHANCE == 0.05
@@ -258,8 +258,8 @@ def test_joke_banks_come_from_the_shipped_data(banter):
 
 def test_class_attributes_still_work_without_an_instance():
     assert len(ArchBanter.ARCH_JOKES) == 150 and len(ArchBanter.HOUSE_JOKES) == 3
-    assert len(ArchBanter.OMARCHY_JOKES) == 60 and len(ArchBanter.OMARCHY_HOUSE_JOKES) == 5
-    assert len(ArchBanter.OMARCHY_RARE_FALLBACKS) == 1
+    assert len(ArchBanter.OMARCHY_JOKES) == 85 and len(ArchBanter.OMARCHY_HOUSE_JOKES) == 5
+    assert len(ArchBanter.OMARCHY_RARE_FALLBACKS) == 4
     assert ArchBanter.HOUSE_JOKE_CHANCE == 0.12
     assert ArchBanter.OMARCHY_HOUSE_JOKE_CHANCE == 0.12
     assert ArchBanter.RARE_FALLBACK_CHANCE == 0.05
@@ -275,7 +275,7 @@ def test_operator_override_dir_replaces_the_joke_bank(monkeypatch, tmp_path):
     cog = ArchBanter(bot=bot_with_config(ARCH_BANTER_DATA_DIR=str(tmp_path / "ov")))
     assert list(cog.NIX_JOKES) == ["override nix joke"]
     assert len(cog.ARCH_JOKES) == 150  # no arch override: shipped
-    assert len(cog.OMARCHY_JOKES) == 60  # no omarchy override: shipped
+    assert len(cog.OMARCHY_JOKES) == 85  # no omarchy override: shipped
 
 
 def test_operator_override_dir_replaces_omarchy_bank_and_house_jokes(monkeypatch, tmp_path):

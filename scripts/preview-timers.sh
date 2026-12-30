@@ -2,13 +2,15 @@
 # Test script to show what systemd timers would look like
 # (without actually deploying them)
 
+SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
+PROJECT_ROOT="$(cd -- "$SCRIPT_DIR/.." && pwd)"
+
 echo "📰 Penguin Bot News System - Systemd Timer Preview"
 echo "=================================================="
 echo
-echo "This shows what would be deployed (run deploy-news-timers.sh with sudo to actually deploy)"
+echo "Project: $PROJECT_ROOT"
+echo "This shows what would be deployed (run scripts/install-systemd.sh to actually deploy)"
 echo
-
-PROJECT_ROOT="/home/chiefgyk3d/src/penguin-overlord"
 
 # Function to show timer configuration
 show_timer() {
@@ -19,7 +21,7 @@ show_timer() {
     echo "📅 Timer: penguin-news-${category}.timer"
     echo "   Schedule: $schedule"
     echo "   Service: penguin-news-${category}.service"
-    echo "   Command: python3 scripts/news_runner.py --category ${category}"
+    echo "   Command: $PROJECT_ROOT/venv/bin/python $PROJECT_ROOT/penguin-overlord/news_runner.py --category ${category}"
     echo
 }
 
@@ -52,7 +54,7 @@ echo "   /etc/systemd/system/penguin-news-apple_google.service"
 echo "   /etc/systemd/system/penguin-news-apple_google.timer"
 echo
 echo "🚀 To deploy for real:"
-echo "   sudo ./scripts/deploy-news-timers.sh"
+echo "   $PROJECT_ROOT/scripts/install-systemd.sh"
 echo
 echo "📋 After deployment, manage with:"
 echo "   systemctl status penguin-news-*.timer"

@@ -33,14 +33,16 @@ import json
 from datetime import datetime
 from pathlib import Path
 
-# Add parent directory to path
-project_root = Path(__file__).parent.parent
+# Resolve imports from this file, not from the caller's working directory.
+bot_root = Path(__file__).resolve().parent
+project_root = bot_root.parent
 sys.path.insert(0, str(project_root))
-sys.path.insert(0, str(project_root / "penguin-overlord"))
+sys.path.insert(0, str(bot_root))
 
 import discord
 from discord.ext import commands
 from utils.news_fetcher import OptimizedNewsFetcher
+from utils.state import state_path
 from utils.logging_setup import configure_logging
 from utils.config import Config, ConfigError, load_config
 
@@ -54,15 +56,13 @@ class StandaloneNewsRunner:
     
     def __init__(self, category: str, settings: Config = None):
         self.category = category
-        self.project_root = Path(__file__).parent.parent / "penguin-overlord"
         # Typed environment (token, channel ids); validated once in main().
         self.settings = settings or load_config()
         self.config = self._load_config()
         
-        # Use /app/data for cache (mounted volume) instead of /app/penguin-overlord/data
-        cache_dir = Path('/app/data')
-        cache_dir.mkdir(parents=True, exist_ok=True)
-        cache_path = cache_dir / f'feed_cache_{category}.json'
+        # Use the same configurable data directory as the rest of the bot.
+        cache_path = state_path(f'feed_cache_{category}.json')
+        cache_path.parent.mkdir(parents=True, exist_ok=True)
         self.fetcher = OptimizedNewsFetcher(cache_file=str(cache_path))
         
         # Load category-specific config
@@ -76,7 +76,7 @@ class StandaloneNewsRunner:
     
     def _load_config(self) -> dict:
         """Load news configuration."""
-        config_file = self.project_root / 'data/news_config.json'
+        config_file = state_path('news_config.json')
         config = {}
         
         if config_file.exists():

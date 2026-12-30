@@ -174,11 +174,12 @@ the same pass was fixed in the audit PR itself.
   end-of-run summary quotes the wrong KEV and solar cadences; choosing
   timers does not set `NEWS_AUTO_POST=false`, so in-bot loops and timers
   double-post until `.env` is edited by hand.
-- `news_runner.py` hardcodes `/app/data` for its feed cache, so venv-mode
-  timers fail at `mkdir` unless the path is pre-created.
-- `scripts/feed-check/*` compute `project_root` as if they still lived in
-  `tests/`, so their cog imports fail; `scripts/preview-timers.sh` and
-  `scripts/demo-install-flow.sh` hardcode a home directory path.
+- `news_runner.py` resolves its configuration and feed-cache files through
+  `utils.state.state_path()`, so venv and Docker runs share the configurable
+  `DATA_DIR`/Docker-volume/working-directory resolution order.
+- The feed-check scripts that need the bot package resolve it relative to
+  `__file__`; the preview and demo installers derive the checkout path and
+  current username instead of hardcoding an operator's home directory.
 
 ## Cloud (not scheduled)
 

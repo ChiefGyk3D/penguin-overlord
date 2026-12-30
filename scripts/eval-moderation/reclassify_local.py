@@ -89,8 +89,6 @@ _SAFE_TASK_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._/-]{0,63}$")
 _SAFE_CALL_ID_RE = re.compile(r"^[A-Za-z0-9._-]{1,64}$")
 _SAFE_CATEGORY_RE = re.compile(r"^[a-z0-9_.-]{1,64}$")
 _LOCAL_URL_RE = re.compile(r"^(https?)://(\[[0-9a-fA-F:%]+\]|[^/:?#@]+)(?::(\d{1,5}))?/?$")
-_HOST_LABEL_RE = re.compile(r"^[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?$")
-_LOCAL_HOST_SUFFIXES = (".local", ".lan", ".internal", ".home.arpa")
 _LOCAL_NETWORKS = tuple(
     map(
         ipaddress.ip_network,
@@ -502,12 +500,16 @@ def parse_and_validate_response(
 
 
 def validate_local_url(url: str) -> str:
-    """Enforce that LLM_LOCAL_URL points only to a loopback, private IP, or local host."""
+    """Enforce that LLM_LOCAL_URL uses a literal loopback, link-local, or private IP.
+
+    Hostnames (including bare names) are rejected so DNS or /etc/hosts cannot
+    redirect local excerpts to a public address.
+    """
     if not isinstance(url, str) or not url or len(url) > 300:
-        raise InputValidationError("LLM_LOCAL_URL must be a non-empty local URL")
+        raise InputValidationError("LLM_LOCAL_URL must be a non-empty local IP URL")
     match = _LOCAL_URL_RE.fullmatch(url.strip())
     if not match:
-        raise InputValidationError("LLM_LOCAL_URL must be http(s)://host[:port] with no userinfo, path, or query")
+        raise InputValidationError("LLM_LOCAL_URL must be http(s)://<ip>[:port] with no userinfo, path, or query")
     host = match.group(2)
     port_str = match.group(3)
     if port_str is not None:
@@ -517,20 +519,13 @@ def validate_local_url(url: str) -> str:
     bare_host = host[1:-1] if host.startswith("[") and host.endswith("]") else host
     try:
         ip = ipaddress.ip_address(bare_host.split("%")[0])
-    except ValueError:
-        low = bare_host.lower()
-        labels = low.split(".")
-        is_local_name = all(_HOST_LABEL_RE.fullmatch(lbl) for lbl in labels) and (
-            len(labels) == 1 or low.endswith(_LOCAL_HOST_SUFFIXES)
-        )
-        if not is_local_name:
-            raise InputValidationError(
-                "LLM_LOCAL_URL must target a loopback/private IP or local hostname (bare, .local, .lan, .internal, .home.arpa)"
-            )
-    else:
-        is_local_ip = ip.is_loopback or ip.is_link_local or any(ip in net for net in _LOCAL_NETWORKS)
-        if not is_local_ip:
-            raise InputValidationError("LLM_LOCAL_URL IP address must be loopback, link-local, or private RFC1918/ULA")
+    except ValueError as exc:
+        raise InputValidationError(
+            "LLM_LOCAL_URL must use a literal loopback, link-local, or private IP (hostnames are disallowed)"
+        ) from exc
+    is_local_ip = ip.is_loopback or ip.is_link_local or any(ip in net for net in _LOCAL_NETWORKS)
+    if not is_local_ip:
+        raise InputValidationError("LLM_LOCAL_URL IP address must be loopback, link-local, or private RFC1918/ULA")
     return url.strip().rstrip("/")
 
 

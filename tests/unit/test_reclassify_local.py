@@ -264,19 +264,21 @@ def test_sanitized_env_blocks_secret_llm_local_prefix_and_remote_urls(rc, monkey
     assert "DISCORD_TOKEN" not in env
     assert env.get("LLM_LOCAL_URL") == "http://127.0.0.1:11434"
 
-    # Remote cloud / public URL rejected before spawning llm-local (Daybreak R6-1)
+    # Remote cloud, public IPs, and arbitrary/bare hostnames rejected before spawning llm-local (Daybreak R6-1, R7-1)
     for bad_url in (
         "https://api.openai.com",
         "http://8.8.8.8:11434",
         "https://example.com/v1",
         "http://user:pass@127.0.0.1:11434",
+        "http://modelbox:11434",
+        "http://ollama.lan:11434",
     ):
         monkeypatch.setenv("LLM_LOCAL_URL", bad_url)
         with pytest.raises(rc.InputValidationError, match="LLM_LOCAL_URL"):
             rc._sanitized_env()
 
-    # Private / local addresses accepted
-    for good_url in ("http://192.168.1.50:11434", "http://ollama.lan:11434", "http://localhost:11434"):
+    # Literal loopback and RFC1918/ULA private IP addresses accepted
+    for good_url in ("http://192.168.1.50:11434", "http://10.0.0.5:11434", "http://[::1]:11434"):
         monkeypatch.setenv("LLM_LOCAL_URL", good_url)
         assert rc._sanitized_env()["LLM_LOCAL_URL"] == good_url
 

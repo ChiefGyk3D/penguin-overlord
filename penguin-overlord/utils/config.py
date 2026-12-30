@@ -62,7 +62,7 @@ NEWS_CATEGORIES = (
 )
 
 # Feature names ai/config.py knows about; each gets AI_<FEATURE>_* overrides.
-AI_FEATURES = ('roasting', 'moderation', 'news', 'cve', 'legislation')
+AI_FEATURES = ('roasting', 'moderation', 'news', 'cve', 'legislation', 'events')
 
 # Variables whose prefix is a get_secret() platform. Everything else is
 # plain environment. Mirrors the per-cog _env() helpers, which consult the
@@ -216,6 +216,8 @@ class AiConfig:
     default_num_ctx: Optional[int] = None
     default_keep_alive: Optional[str] = None
     gemini_api_key: Optional[Secret] = field(repr=False, default=None)
+    gemini_api_keys: tuple[Secret, ...] = field(repr=False, default=())
+    gemini_key_daily_quota: int = 200
     gemini_fallback: bool = False
     gemini_model: str = 'gemini-2.0-flash'
     max_concurrent_requests: int = 2
@@ -239,11 +241,13 @@ class ModerationConfig:
     timeout_minutes: int = 10
     min_message_length: int = 6
     user_cooldown_seconds: float = 20.0
+    context_max_age_seconds: float = 900.0
     retention_days: int = 90
     alert_channel_id: Optional[int] = None
     ping_role_id: Optional[int] = None
     channels: frozenset[int] = frozenset()
     ignored_roles: frozenset[int] = frozenset()
+    ignore_moderators: bool = True
     trusted_roles: frozenset[int] = frozenset()
     creator_roles: frozenset[int] = frozenset()
     member_days: int = 30
@@ -333,6 +337,8 @@ class SkidDetectorConfig:
 @dataclass(frozen=True)
 class BanterConfig:
     arch_llm: bool = False
+    arch_cooldown_seconds: int = 180         # per-(user, distro) quiet period
+    arch_static_chance: float = 0.35         # curated static mix-in chance when LLM is on
     # Roast variety knobs (see docs/features/ROAST_DATA.md)
     roast_data_dir: Optional[str] = None     # operator override directory
     roast_angles_per_call: int = 2
@@ -340,7 +346,10 @@ class BanterConfig:
     roast_recent: int = 12                   # accepted roasts remembered per distro
     roast_dup_threshold: float = 0.6         # token Jaccard at or above = duplicate
     roast_temperature: float = 0.85
-    roast_max_tokens: int = 80
+    roast_max_tokens: int = 110
+    comeback_chance: float = 0.35            # chance a direct reply to a bot roast gets a comeback
+    comeback_user_cooldown_seconds: float = 300.0
+    comeback_channel_cooldown_seconds: float = 60.0
 
 
 @dataclass(frozen=True)
@@ -356,6 +365,9 @@ class EventsConfig:
     max_pending_per_member: int = 3
     pending_expire_days: int = 30
     discovery_enabled: bool = False
+    verify_enabled: bool = False
+    discovery_max_queue: int = 10
+    fetch_max_bytes: int = 524288
 
 
 @dataclass(frozen=True)
@@ -459,6 +471,26 @@ class _Reader:
             # present or absent, and this line is the only thing logged.
             self.fail(name, 'required, not set (environment, .env, or a secrets manager; see .env.example)')
         return None
+
+    def secret_list(self, name: str) -> tuple[Secret, ...]:
+        """Comma-separated secrets, trimmed, placeholder-filtered, and deduplicated."""
+        value = None
+        platform = _platform_for(name)
+        if platform and self.secrets is not None:
+            value = self.secrets(platform, name[len(platform) + 1:])
+        if not value:
+            value = self.env.get(name)
+        if value is None:
+            return ()
+        seen: set[str] = set()
+        result: list[Secret] = []
+        for part in str(value).split(','):
+            item = part.strip()
+            if not item or is_placeholder(item) or item in seen:
+                continue
+            seen.add(item)
+            result.append(Secret(item))
+        return tuple(result)
 
     def bool(self, name: str, default: bool) -> bool:
         value = self.raw(name)
@@ -718,6 +750,8 @@ def _load_ai(r: _Reader) -> AiConfig:
         default_num_ctx=r.optional_int('AI_DEFAULT_NUM_CTX', minimum=1),
         default_keep_alive=r.keep_alive('AI_DEFAULT_KEEP_ALIVE'),
         gemini_api_key=r.secret('GEMINI_API_KEY'),
+        gemini_api_keys=r.secret_list('GEMINI_API_KEYS'),
+        gemini_key_daily_quota=r.int('GEMINI_KEY_DAILY_QUOTA', 200, minimum=1),
         gemini_fallback=r.bool('AI_GEMINI_FALLBACK', False),
         gemini_model=r.str('AI_GEMINI_MODEL', 'gemini-2.0-flash'),
         max_concurrent_requests=r.int('AI_MAX_CONCURRENT_REQUESTS', 2, minimum=1),
@@ -742,11 +776,14 @@ def _load_moderation(r: _Reader) -> ModerationConfig:
         timeout_minutes=r.int('MOD_TIMEOUT_MINUTES', 10),
         min_message_length=r.int('MOD_MIN_MESSAGE_LENGTH', 6),
         user_cooldown_seconds=r.float('MOD_USER_COOLDOWN_SECONDS', 20.0),
+        context_max_age_seconds=_ranged_float(
+            r, 'MOD_CONTEXT_MAX_AGE_SECONDS', 900.0, 1.0, 86400.0),
         retention_days=r.int('MOD_RETENTION_DAYS', 90),
         alert_channel_id=r.snowflake('MOD_ALERT_CHANNEL_ID'),
         ping_role_id=r.snowflake('MOD_PING_ROLE_ID'),
         channels=r.snowflakes('MOD_CHANNELS'),
         ignored_roles=r.snowflakes('MOD_IGNORED_ROLES'),
+        ignore_moderators=r.bool('MOD_IGNORE_MODERATORS', True),
         trusted_roles=r.snowflakes('MOD_TRUSTED_ROLES'),
         creator_roles=r.snowflakes('MOD_CREATOR_ROLES'),
         member_days=r.int('MOD_MEMBER_DAYS', 30),
@@ -847,13 +884,22 @@ def _ranged_float(r: _Reader, name: str, default: float, low: float, high: float
 def _load_banter(r: _Reader) -> BanterConfig:
     return BanterConfig(
         arch_llm=r.bool('ARCH_BANTER_LLM', False),
+        arch_cooldown_seconds=r.int('ARCH_BANTER_COOLDOWN_SECONDS', 180, minimum=0, maximum=86400),
+        arch_static_chance=_ranged_float(r, 'ARCH_BANTER_STATIC_CHANCE', 0.35, 0.0, 1.0),
         roast_data_dir=r.str('ARCH_BANTER_DATA_DIR'),
         roast_angles_per_call=r.int('ARCH_BANTER_ANGLES_PER_CALL', 2, minimum=1, maximum=6),
         roast_angle_window=r.int('ARCH_BANTER_ANGLE_WINDOW', 6, minimum=0, maximum=50),
         roast_recent=r.int('ARCH_BANTER_RECENT_ROASTS', 12, minimum=0, maximum=50),
         roast_dup_threshold=_ranged_float(r, 'ARCH_BANTER_DUP_THRESHOLD', 0.6, 0.0, 1.0, low_open=True),
         roast_temperature=_ranged_float(r, 'ARCH_BANTER_TEMPERATURE', 0.85, 0.0, 2.0),
-        roast_max_tokens=r.int('ARCH_BANTER_MAX_TOKENS', 80, minimum=16, maximum=400),
+        roast_max_tokens=r.int('ARCH_BANTER_MAX_TOKENS', 110, minimum=16, maximum=400),
+        comeback_chance=_ranged_float(r, 'ARCH_BANTER_COMEBACK_CHANCE', 0.35, 0.0, 1.0),
+        comeback_user_cooldown_seconds=_ranged_float(
+            r, 'ARCH_BANTER_COMEBACK_USER_COOLDOWN_SECONDS', 300.0, 0.0, 86400.0
+        ),
+        comeback_channel_cooldown_seconds=_ranged_float(
+            r, 'ARCH_BANTER_COMEBACK_CHANNEL_COOLDOWN_SECONDS', 60.0, 0.0, 86400.0
+        ),
     )
 
 
@@ -883,6 +929,9 @@ def _load_events(r: _Reader) -> EventsConfig:
         max_pending_per_member=r.int('EVENTS_MAX_PENDING_PER_MEMBER', 3, minimum=1),
         pending_expire_days=r.int('EVENTS_PENDING_EXPIRE_DAYS', 30, minimum=1),
         discovery_enabled=r.bool('EVENTS_DISCOVERY_ENABLED', False),
+        verify_enabled=r.bool('EVENTS_VERIFY_ENABLED', False),
+        discovery_max_queue=r.int('EVENTS_DISCOVERY_MAX_QUEUE', 10, minimum=1, maximum=100),
+        fetch_max_bytes=r.int('EVENTS_FETCH_MAX_BYTES', 524288, minimum=16384, maximum=5242880),
     )
 
 

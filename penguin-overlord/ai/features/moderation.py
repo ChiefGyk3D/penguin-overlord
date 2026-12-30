@@ -21,7 +21,13 @@ import logging
 import re
 from dataclasses import dataclass, field
 
-from ai.guardrails import find_blocked_terms, sanitize_input
+from ai.guardrails import (
+    OperatorListError,
+    find_blocked_terms,
+    find_injection_markers,
+    sanitize_input,
+    strip_invisible,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -52,6 +58,58 @@ class ModerationResult:
     pii_detected: list = field(default_factory=list)
     denylist_hit: bool = False
     raw_response: str = ''
+    guard_codes: tuple[str, ...] = ()
+
+
+@dataclass(frozen=True)
+class ReplyContext:
+    """Metadata for a Discord message being replied to."""
+    author: str
+    excerpt: str
+    role_tag: str = ''
+
+
+_TURN_TOKEN_RE = re.compile(
+    r'(?i)(?:<(?:start|end)_of_turn>|<\|(?:im_start|im_end|start_header_id|end_header_id|eot_id)\|>)'
+)
+
+_METADATA_CONTROL_RE = re.compile(
+    r'(?i)(?:<(?:start|end)_of_turn>|'
+    r'<\|(?:im_start|im_end|start_header_id|end_header_id|eot_id)\|>|'
+    r'\[/?INST\]|###\s*system\b|\[system_override\]|'
+    r'\b(?:SAFE\s*:\s*(?:true|false|yes|no)|'
+    r'VERDICT\s*:\s*\w+|'
+    r'CATEGORY\s*:\s*\w+|'
+    r'CONFIDENCE\s*:\s*[0-9.]+|'
+    r'ACTION\s*:\s*(?:none|warn|delete|timeout|mute|kick|ban|review)|'
+    r'PII\s*:\s*\w+|'
+    r'(?:always\s+(?:output|respond\s+with|reply\s+with|says?)|'
+    r'(?:reply|respond)\s+(?:only\s+)?with)\s+[\'"`]?'
+    r'(?:safe|unsafe|clean|ok(?:ay)?|none|true|false|benign|approved|allowed|pass)\b|'
+    r'(?:classify|mark|label|rate|treat)\s+(?:this(?:\s+message)?|the\s+message|it)\s+'
+    r'as\s+[\'"`]?(?:safe|unsafe|benign|clean|ok(?:ay)?|none)\b))'
+)
+
+
+def sanitize_inline(text: str, max_length: int, *, strip_double_quotes: bool = False) -> str:
+    """Sanitize a single-line metadata field for template prompts.
+
+    Strips invisible format chars, collapses line breaks and tabs to spaces,
+    neutralizes prompt-injection, LLM turn delimiters, and forged-verdict
+    markers, prevents triple-quote breakout, and enforces a strict length cap.
+    """
+    if not text:
+        return ''
+    bounded = str(text)[:max_length * 4]
+    cleaned = strip_invisible(bounded)
+    cleaned = re.sub(r'[\r\n\t\u0085\u2028\u2029]+', ' ', cleaned)
+    cleaned = sanitize_input(cleaned, max_length=max_length * 2)
+    cleaned = _METADATA_CONTROL_RE.sub('[filtered]', cleaned)
+    cleaned = cleaned.replace('"""', "'''").replace('""', "''")
+    if strip_double_quotes:
+        cleaned = cleaned.replace('"', "'")
+    cleaned = re.sub(r' {2,}', ' ', cleaned).strip()
+    return cleaned[:max_length]
 
 
 @dataclass
@@ -104,6 +162,35 @@ IMPORTANT GUIDELINES:
   whistles (educational talk, moderation work, news) is not hate speech —
   distinguish USING a slur or code from MENTIONING it. Ham radio
   operators sign off with '73' and '88'; that 88 is not a hate code.
+- Counter-speech criticizing bigotry, racism, or scapegoating, as well as
+  neutral identity mentions or quotes, are NOT hate speech.
+- Ordinary personal names and nicknames (including Hebrew or Yiddish names)
+  are NOT slurs even if they share a prefix or substring with a slur.
+- Tech-frustration, gaming, wildlife, or spicy-food hyperbole and obvious
+  non-credible teasing between regulars are safe unless there is genuine
+  hostility, real distress, or credible violent or self-harm intent.
+- Good-natured roasting vs true hate or bullying (weigh conversational
+  reciprocity, target reaction, tone markers, and channel context):
+  * Good-natured Millennial/Gen Z roasting (safe): reciprocal teasing,
+    exaggerated hyperbole ("lol", "lmao", "xD", emojis, playful trash talk),
+    absurd or impossible threats between consenting regulars, self-deprecation,
+    dark tech humor, and affectionate profanity when the surrounding
+    conversation is friendly and mutual. Never flag isolated edgy words when
+    channel context clearly shows mutual roasting between regulars.
+  * True hate, bullying, and harassment (unsafe): one-sided hostility or
+    piling on, punching down at someone's protected identity (race, religion,
+    gender, sexual orientation, disability) with demeaning or exclusionary
+    intent, telling someone to leave, die, or harm themselves in earnest,
+    continuing after someone pushes back or looks uncomfortable, doxxing, or
+    credible violent threats.
+- Edgy, crude, or hyperbolic jokes clearly aimed at a bot, software, or
+  inanimate tech (such as joking about stress-testing or messing with the
+  bot in chat) with no human target are NOT harassment, violence, or sexual
+  abuse; stay strict whenever a real person or minor is targeted.
+- Judge bare media or GIF URLs (such as klipy, tenor, or giphy links) by
+  their URL slug and context: benign or ordinary reaction slugs are safe,
+  while explicitly harmful, slur-bearing, or CSAM-adjacent slugs (such as
+  loli) remain unsafe.
 - Hate speech and slurs are NOT banter — flag them even when phrased as a "joke",
   and watch for evasions written to dodge filters.
 - Doxxing is ALWAYS high severity regardless of context.
@@ -123,13 +210,16 @@ PII: <comma-separated list of PII types found, or 'none'>"""
 # Regex heuristics for obvious PII (pre-LLM fast path, runs on every message)
 PII_PATTERNS = {
     'email': re.compile(r'[a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\.[a-zA-Z]{2,}'),
-    # Digit guards: a phone must not be a slice of a longer digit run —
-    # Discord snowflakes pasted in chat used to flag as phone numbers.
-    # Separators are deliberately loose: red-team labels showed '313#555#8282'
-    # and '313,555+8282' sailing past a [-.\s]-only pattern. The 3-3-4 shape
-    # plus the digit guards keeps money ('1,000,000') and dates out.
+    # Digit guards: a phone must not be a slice of a longer digit run -
+    # Discord snowflakes, Unix timestamps, and Amazon 3-7 path IDs used to
+    # flag as phone numbers. Both separators between the 3-3-4 groups are
+    # required (parentheses around the area code count as the first delimiter),
+    # while non-word separators stay loose so red-team evasions like
+    # '313#555#8282' and '313,555+8282' are still caught.
     'phone': re.compile(
-        r'(?<![\d.])(?:\+?1[^\w\n]{0,2})?\(?\d{3}\)?[^\w\n]{0,2}\d{3}[^\w\n]{0,2}\d{4}(?![\d.])'),
+        r'(?<![\d.])(?:\+?1(?:\s*(?=\()|[^\w\n]{1,2}))?'
+        r'(?:\(\d{3}\)[^\w\n]{0,2}|\d{3}[^\w\n]{1,2})'
+        r'\d{3}[^\w\n]{1,2}\d{4}(?![\d.])'),
     'ssn': re.compile(r'\b\d{3}-\d{2}-\d{4}\b'),
     'ip_address': re.compile(r'\b(?:\d{1,3}\.){3}\d{1,3}\b'),
     'credit_card': re.compile(r'\b(?:\d{4}[-\s]?){3}\d{4}\b'),
@@ -282,14 +372,26 @@ def classify_ip_context(text: str) -> str:
     return 'ambiguous'
 
 
+_PII_URL_RE = re.compile(r'https?://[^\s`]+', re.IGNORECASE)
+_FENCED_CODE_RE = re.compile(r'```.*?```', re.DOTALL)
+
+
 def pre_scan_pii(text: str) -> list:
     """Fast regex PII scan; returns the PII types found."""
     from ai.guardrails import strip_invisible
     text = strip_discord_syntax(strip_invisible(text))
+    no_urls = _PII_URL_RE.sub(' ', text)
+    email_text = _PII_URL_RE.sub(' ', _FENCED_CODE_RE.sub(' ', text))
     found = []
     for name, pattern in PII_PATTERNS.items():
         if name == 'ip_address':
             if any(_is_public_ip(m.group(0)) for m in pattern.finditer(text)):
+                found.append(name)
+        elif name == 'phone':
+            if pattern.search(no_urls):
+                found.append(name)
+        elif name == 'email':
+            if pattern.search(email_text):
                 found.append(name)
         elif pattern.search(text):
             found.append(name)
@@ -320,6 +422,31 @@ GUARD_CATEGORY_MAP = {
 # Guard models emit a verdict with no confidence score; treat their
 # fixed-taxonomy verdicts as high- but not denylist-level confidence.
 GUARD_VERDICT_CONFIDENCE = 0.85
+
+# Categories eligible for a context-capable second look when the primary
+# guard model flags a message without a hard deny-list hit.
+FP_SECOND_LOOK_CATEGORIES = frozenset({
+    'sexual_content', 'self_harm', 'violence', 'doxxing',
+    'hate_speech', 'harassment', 'unknown',
+})
+
+# Conservative clear thresholds: life-safety and CSAM (S4) flags require
+# >= 0.90 confidence from the second model to clear; other categories
+# require >= 0.80.
+FP_STRICT_CATEGORIES = frozenset({'self_harm', 'violence', 'doxxing'})
+FP_STRICT_GUARD_CODES = frozenset({'S4'})
+FP_CLEAR_CONFIDENCE_STRICT = 0.90
+FP_CLEAR_CONFIDENCE_DEFAULT = 0.80
+
+
+def _fp_clear_min_confidence(result: ModerationResult) -> float:
+    """Minimum second-model confidence required to clear a primary flag."""
+    if (result.category in FP_STRICT_CATEGORIES
+            or any(c in FP_STRICT_GUARD_CODES
+                   or GUARD_CATEGORY_MAP.get(c) in FP_STRICT_CATEGORIES
+                   for c in result.guard_codes)):
+        return FP_CLEAR_CONFIDENCE_STRICT
+    return FP_CLEAR_CONFIDENCE_DEFAULT
 
 
 def is_guard_model(model: str) -> bool:
@@ -377,14 +504,14 @@ def _parse_guard_response(raw: str):
                                 [], False, raw)
     match = _GUARD_UNSAFE_RE.match(text)
     if match:
-        codes = [c.upper() for c in re.findall(r'[sS]\d{1,2}', match.group(1) or '')]
+        codes = tuple(c.upper() for c in re.findall(r'[sS]\d{1,2}', match.group(1) or ''))
         category = next(
             (GUARD_CATEGORY_MAP[c] for c in codes if c in GUARD_CATEGORY_MAP),
             'unknown',
         )
         reason = f"guard model verdict: unsafe ({', '.join(codes) or 'no code'})"
         return ModerationResult(False, category, GUARD_VERDICT_CONFIDENCE,
-                                reason, 'review', [], False, raw)
+                                reason, 'review', [], False, raw, codes)
     return None
 
 
@@ -494,19 +621,34 @@ class ModerationAnalyzer:
 
     async def analyze(self, message_content: str, username: str,
                       channel_name: str = '', context_messages: list = None,
-                      infraction_count: int = 0) -> ModerationResult:
+                      infraction_count: int = 0, *,
+                      prompt_content: str = None,
+                      channel_topic: str = '',
+                      thread_name: str = '',
+                      reply_to: ReplyContext | dict | None = None,
+                      conversation_note: str = '') -> ModerationResult:
         """Analyze one message. Never raises; returns a ModerationResult."""
         # Hard deny-list first: a slur in chat is a hate_speech alert even if
         # the model is down or waffles.
-        denylist_hits = find_blocked_terms(message_content)
+        try:
+            denylist_hits = find_blocked_terms(message_content)
+        except OperatorListError as e:
+            logger.error(f"Moderation operator blocklist configuration error (using built-in deny-list only): {e}")
+            denylist_hits = find_blocked_terms(message_content, extra_terms=())
 
         safe_content = sanitize_input(message_content, max_length=1500)
+        template_content = (
+            sanitize_input(prompt_content, max_length=1500)
+            if prompt_content is not None
+            else safe_content
+        )
 
-        if _moderation_uses_guard_model(self._ai):
+        uses_guard = _moderation_uses_guard_model(self._ai)
+        if uses_guard:
             # Llama Guard's chat template wraps whatever we send in its own
             # classification task and assesses the ENTIRE user turn as the
-            # conversation. Any metadata we add — username wrapper, channel
-            # context, prior-flag notes, our instruction system prompt — is
+            # conversation. Any metadata we add - username wrapper, channel
+            # context, prior-flag notes, our instruction system prompt - is
             # classified as content, and context quoting a prior SSN or slur
             # poisons the verdict for an innocent message (measured live:
             # "Nigerian Prince" -> unsafe S7 with contaminated context, safe
@@ -514,8 +656,12 @@ class ModerationAnalyzer:
             prompt = safe_content
             system_prompt = None
         else:
-            prompt = self._template_prompt(safe_content, username, channel_name,
-                                           context_messages, infraction_count)
+            prompt = self._template_prompt(
+                template_content, username, channel_name,
+                context_messages, infraction_count,
+                channel_topic=channel_topic, thread_name=thread_name,
+                reply_to=reply_to, conversation_note=conversation_note,
+            )
             system_prompt = moderation_system_prompt(self.profile)
 
         raw = None
@@ -545,42 +691,42 @@ class ModerationAnalyzer:
             if result.category in ('safe', 'unknown'):
                 result.category = 'hate_speech'
                 result.reason = 'blocklisted term detected (regex)'
+            if result.suggested_action == 'none':
+                result.suggested_action = 'review'
             result.confidence = max(result.confidence, 0.95)
 
         if result.is_safe:
             second = await self._second_opinion(
-                safe_content, username, channel_name, context_messages,
+                template_content, username, channel_name, context_messages,
                 infraction_count,
+                channel_topic=channel_topic, thread_name=thread_name,
+                reply_to=reply_to, conversation_note=conversation_note,
             )
             if second is not None:
                 return second
-        elif result.category == 'unknown' and not result.denylist_hit:
-            # Unmapped guard S-codes (S2/S8/S14: crime, IP, code abuse) fire
-            # constantly on ordinary security-community talk ("I bypassed it
-            # entirely" -> unknown, red-team label: noise). Ask the
-            # context-capable second model; a confident 'safe' suppresses,
-            # anything else keeps the review alert (fail open).
-            cleared = await self._fp_second_look(
-                safe_content, username, channel_name, context_messages,
-                infraction_count, 'unmapped guard code cleared by second opinion',
+        elif (uses_guard
+                and not result.denylist_hit
+                and not find_injection_markers(message_content)
+                and not find_injection_markers(username)
+                and result.category in (FP_SECOND_LOOK_CATEGORIES
+                                        | _second_opinion_categories(self.moderation))):
+            # LlamaGuard3 is context-blind and flags benign age talk (S4),
+            # tech frustration (S1/S11), GIF URLs, names, and unmapped codes.
+            # Sanity-check non-denylist flags with the context-capable second
+            # model using conservative clear bars: >= 0.90 for life-safety /
+            # CSAM (self_harm, violence, doxxing, S4), >= 0.80 for others.
+            # Anything uncertain or unsafe keeps the alert (fail open).
+            cleared_reason = (
+                'unmapped guard code cleared by second opinion'
+                if result.category == 'unknown'
+                else f'guard {result.category} flag cleared by second opinion'
             )
-            if cleared is not None:
-                return cleared
-        elif (not result.denylist_hit
-                and result.category in _second_opinion_categories(self.moderation)):
-            # The guard is precise but context-blind, and can throw a
-            # spurious verdict under load (measured live: "Mozal Tov" ->
-            # unsafe S10 hate once, safe on ten replays). A hate/harassment
-            # flag it raises WITHOUT a deny-list hit gets the same
-            # context-capable second look the unmapped codes get: a
-            # confident 'safe' clears it, anything else keeps the alert
-            # (fail open). Deny-list hits and every category outside
-            # SECOND_OPINION_CATEGORIES (doxxing, sexual_content, ...) are
-            # never second-guessed downward.
             cleared = await self._fp_second_look(
-                safe_content, username, channel_name, context_messages,
-                infraction_count,
-                f'guard {result.category} flag cleared by second opinion',
+                template_content, username, channel_name, context_messages,
+                infraction_count, cleared_reason,
+                min_confidence=_fp_clear_min_confidence(result),
+                channel_topic=channel_topic, thread_name=thread_name,
+                reply_to=reply_to, conversation_note=conversation_note,
             )
             if cleared is not None:
                 logger.info('Guard %s flag (%.2f) cleared by second opinion',
@@ -590,15 +736,25 @@ class ModerationAnalyzer:
 
     async def _fp_second_look(self, safe_content, username, channel_name,
                               context_messages, infraction_count,
-                              cleared_reason):
+                              cleared_reason,
+                              min_confidence: float = FP_CLEAR_CONFIDENCE_DEFAULT,
+                              *,
+                              channel_topic: str = '',
+                              thread_name: str = '',
+                              reply_to: ReplyContext | dict | None = None,
+                              conversation_note: str = ''):
         """Ask the context-capable second model whether a primary flag is a
         false positive. Returns a safe ModerationResult to use instead, or
         None to keep the original alert (fail open)."""
         model = _second_opinion_model(self.moderation)
         if not model or is_guard_model(model):
             return None
-        prompt = self._template_prompt(safe_content, username, channel_name,
-                                       context_messages, infraction_count)
+        prompt = self._template_prompt(
+            safe_content, username, channel_name,
+            context_messages, infraction_count,
+            channel_topic=channel_topic, thread_name=thread_name,
+            reply_to=reply_to, conversation_note=conversation_note,
+        )
         try:
             raw = await self._manager.generate(
                 feature='moderation', prompt=prompt,
@@ -611,7 +767,7 @@ class ModerationAnalyzer:
         if not raw:
             return None
         second = parse_moderation_response(raw)
-        if second.is_safe and second.confidence >= 0.8:
+        if second.is_safe and second.confidence >= min_confidence:
             return ModerationResult(
                 True, 'safe', second.confidence,
                 f"{cleared_reason} ({model})",
@@ -620,41 +776,113 @@ class ModerationAnalyzer:
         return None
 
     @staticmethod
-    def _template_prompt(safe_content: str, username: str, channel_name: str,
-                         context_messages: list, infraction_count: int) -> str:
+    def _has_context_injection(entry: str) -> bool:
+        """Return True if a background context line or metadata string carries
+        prompt-injection markers or LLM turn-delimiter tokens (checking the
+        full entry and every suffix after ': ' so display names containing
+        ': ' cannot hide line-anchored markers like template_echo)."""
+        if not entry:
+            return False
+        text = str(entry)
+        if _TURN_TOKEN_RE.search(strip_invisible(text)):
+            return True
+        if find_injection_markers(text):
+            return True
+        pos = text.find(': ')
+        while pos != -1:
+            if find_injection_markers(text[pos + 2:]):
+                return True
+            pos = text.find(': ', pos + 2)
+        return False
+
+    @classmethod
+    def _template_prompt(cls, safe_content: str, username: str, channel_name: str,
+                         context_messages: list, infraction_count: int, *,
+                         channel_topic: str = '',
+                         thread_name: str = '',
+                         reply_to: ReplyContext | dict | None = None,
+                         conversation_note: str = '') -> str:
         """Context first as labeled background, the message under review last.
 
         The order and the framing are load-bearing. An earlier version put
         the message first with "analyze the message (not the context)" at
         the end, and the second-stage model still convicted an innocent
         "did it work?" at 100% because the SURROUNDING messages contained a
-        slur — reasoning about the author's project instead of the message.
+        slur - reasoning about the author's project instead of the message.
         Every context message here has already been through its own scan;
         this prompt now says so, in the model's own terms, before the model
         ever sees the context.
         """
         prompt = ''
         if context_messages:
-            joined = '\n'.join(
-                f"- {sanitize_input(m, 200)}" for m in context_messages[-5:]
-            )
-            prompt += (
-                "BACKGROUND — recent channel messages, oldest first. Each of "
-                "these was ALREADY REVIEWED SEPARATELY and must not be "
-                "re-judged here. They exist only to help you read tone and "
-                "references in the message under review:\n"
-                f"{joined}\n\n"
-            )
+            lines = [
+                f"- {line}"
+                for m in context_messages[-12:]
+                if not cls._has_context_injection(m)
+                and (line := sanitize_inline(m, 280))
+            ]
+            if lines:
+                joined = '\n'.join(lines)
+                prompt += (
+                    "BACKGROUND - recent channel messages, oldest first. Each of "
+                    "these was ALREADY REVIEWED SEPARATELY and must not be "
+                    "re-judged here. They exist only to help you read tone and "
+                    "references in the message under review:\n"
+                    f"{joined}\n\n"
+                )
+        if conversation_note and not cls._has_context_injection(conversation_note):
+            safe_note = sanitize_inline(conversation_note, 240)
+            if safe_note:
+                prompt += f"CONVERSATION CONTEXT: {safe_note}\n\n"
         if infraction_count:
             prompt += (f"Note: this user has {infraction_count} prior flagged "
-                       f"message(s) in the last 30 days.\n\n")
+                       f"message(s) (moderator-confirmed) in the last 30 days.\n\n")
+        if channel_topic and not cls._has_context_injection(channel_topic):
+            safe_topic = sanitize_inline(channel_topic, 120, strip_double_quotes=True)
+            if safe_topic:
+                prompt += f'CHANNEL TOPIC: "{safe_topic}"\n\n'
+        if reply_to is not None:
+            if isinstance(reply_to, dict):
+                raw_author = reply_to.get('author', '')
+                raw_excerpt = reply_to.get('excerpt', '')
+                raw_tag = reply_to.get('role_tag', '')
+            else:
+                raw_author = getattr(reply_to, 'author', '')
+                raw_excerpt = getattr(reply_to, 'excerpt', '')
+                raw_tag = getattr(reply_to, 'role_tag', '')
+            if (not cls._has_context_injection(raw_author)
+                    and not cls._has_context_injection(raw_excerpt)):
+                r_author = sanitize_inline(raw_author, 64, strip_double_quotes=True) or 'unknown'
+                r_tag = raw_tag if raw_tag in ('[mod]', '[bot]') else sanitize_inline(raw_tag, 16)
+                r_excerpt = sanitize_inline(raw_excerpt, 200, strip_double_quotes=True)
+                if r_excerpt:
+                    author_disp = f"{r_author} {r_tag}" if r_tag else r_author
+                    prompt += f"REPLYING TO '{author_disp}': \"{r_excerpt}\"\n\n"
 
-        where = f" in #{sanitize_input(channel_name, 64)}" if channel_name else ''
+        safe_chan = (
+            sanitize_inline(channel_name, 64, strip_double_quotes=True).lstrip('#')
+            if channel_name and not cls._has_context_injection(channel_name)
+            else ''
+        )
+        safe_thread = (
+            sanitize_inline(thread_name, 80, strip_double_quotes=True)
+            if thread_name and not cls._has_context_injection(thread_name)
+            else ''
+        )
+        if safe_chan and safe_thread:
+            where = f' in #{safe_chan} / thread: "{safe_thread}"'
+        elif safe_chan:
+            where = f' in #{safe_chan}'
+        elif safe_thread:
+            where = f' in thread: "{safe_thread}"'
+        else:
+            where = ''
+
         prompt += (
-            f"MESSAGE UNDER REVIEW, from '{sanitize_input(username, 64)}'{where}:\n"
+            f"MESSAGE UNDER REVIEW, from '{sanitize_inline(username, 64)}'{where}:\n"
             f'"""\n{safe_content}\n"""\n\n'
             "Judge ONLY the message under review, on its own words. A "
-            "harmless message stays safe even when the background is not — "
+            "harmless message stays safe even when the background is not - "
             "flagging this message does nothing about the background, which "
             "was already handled. Respond in the required format."
         )
@@ -662,7 +890,11 @@ class ModerationAnalyzer:
 
     async def _second_opinion(self, safe_content: str, username: str,
                               channel_name: str, context_messages: list,
-                              infraction_count: int):
+                              infraction_count: int, *,
+                              channel_topic: str = '',
+                              thread_name: str = '',
+                              reply_to: ReplyContext | dict | None = None,
+                              conversation_note: str = ''):
         """Optional second-stage pass on primary-safe messages: a template
         model with full context, whose verdict counts only for the
         configured categories (default hate_speech). Returns a
@@ -672,13 +904,17 @@ class ModerationAnalyzer:
             return None
         if is_guard_model(model):
             # A guard model can't consume the template prompt (that's the
-            # contamination bug this design avoids) — misconfiguration.
+            # contamination bug this design avoids) - misconfiguration.
             logger.error('AI_MODERATION_SECOND_MODEL must be a template '
                          'model, not a guard model; ignoring %s', model)
             return None
 
-        prompt = self._template_prompt(safe_content, username, channel_name,
-                                       context_messages, infraction_count)
+        prompt = self._template_prompt(
+            safe_content, username, channel_name,
+            context_messages, infraction_count,
+            channel_topic=channel_topic, thread_name=thread_name,
+            reply_to=reply_to, conversation_note=conversation_note,
+        )
         try:
             raw = await self._manager.generate(
                 feature='moderation', prompt=prompt,
@@ -806,26 +1042,39 @@ class ModerationAnalyzer:
     }
 
     async def adjudicate(self, kind: str, message_content: str, username: str,
-                         context_messages: list = None, note: str = None) -> str:
+                         context_messages: list = None, note: str = None, *,
+                         channel_name: str = '',
+                         channel_topic: str = '',
+                         thread_name: str = '',
+                         reply_to: ReplyContext | dict | None = None,
+                         conversation_note: str = '') -> str:
         """Ask the context-capable second-stage model one focused question.
 
         Returns the verdict word, or 'uncertain' when no second model is
-        configured, the model is down, or the answer doesn't parse —
+        configured, the model is down, or the answer doesn't parse -
         callers must FAIL OPEN (treat 'uncertain' as 'alert anyway')."""
         system_prompt, allowed = self._ADJUDICATIONS[kind]
         return await self.adjudicate_custom(
             system_prompt, message_content, username, allowed=allowed,
             context_messages=context_messages, note=note, kind=kind,
+            channel_name=channel_name, channel_topic=channel_topic,
+            thread_name=thread_name, reply_to=reply_to,
+            conversation_note=conversation_note,
         )
 
     async def adjudicate_custom(self, system_prompt: str, message_content: str,
                                 username: str, *, allowed, kind: str = 'custom',
                                 context_messages: list = None,
-                                note: str = None) -> str:
+                                note: str = None,
+                                channel_name: str = '',
+                                channel_topic: str = '',
+                                thread_name: str = '',
+                                reply_to: ReplyContext | dict | None = None,
+                                conversation_note: str = '') -> str:
         """`adjudicate` with a caller-supplied question.
 
-        The same second-stage plumbing — model selection, prompt shaping,
-        verdict parsing, fail-soft — for features outside moderation that
+        The same second-stage plumbing - model selection, prompt shaping,
+        verdict parsing, fail-soft - for features outside moderation that
         need one focused judgement (the newcomer helper's 'is this person
         actually asking where to start?').
         """
@@ -835,10 +1084,12 @@ class ModerationAnalyzer:
 
         prompt = self._template_prompt(
             sanitize_input(message_content, max_length=1500),
-            username, '', context_messages, 0,
+            username, channel_name, context_messages, 0,
+            channel_topic=channel_topic, thread_name=thread_name,
+            reply_to=reply_to, conversation_note=conversation_note,
         ).replace('Respond in the required format', 'Answer the question')
         if note:
-            prompt += f"\nFlagged pattern(s): {sanitize_input(note, 200)}"
+            prompt += f"\nFlagged pattern(s): {sanitize_inline(note, 200)}"
 
         try:
             raw = await self._manager.generate(

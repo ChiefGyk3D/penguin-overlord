@@ -69,6 +69,7 @@ def test_minimal_env_loads_with_features_off():
     assert config.ai.enabled is False
     assert config.moderation.enabled is False
     assert config.moderation.dry_run is True
+    assert config.moderation.ignore_moderators is True
     assert config.greeter.enabled is False
     assert config.helper.enabled is False
     assert config.role_picker.enabled is False
@@ -471,10 +472,33 @@ def test_events_discovery_flag_defaults_off_and_parses():
     assert load_events_config({'EVENTS_DISCOVERY_ENABLED': 'true'}).discovery_enabled is True
 
 
+def test_events_verify_and_fetch_max_bytes_defaults_and_bounds():
+    events = _load().events
+    assert events.verify_enabled is False
+    assert events.discovery_max_queue == 10
+    assert events.fetch_max_bytes == 524288
+    custom = _load(
+        EVENTS_VERIFY_ENABLED='true',
+        EVENTS_DISCOVERY_MAX_QUEUE='25',
+        EVENTS_FETCH_MAX_BYTES='262144',
+    ).events
+    assert custom.verify_enabled is True
+    assert custom.discovery_max_queue == 25
+    assert custom.fetch_max_bytes == 262144
+    assert 'EVENTS_DISCOVERY_MAX_QUEUE' in _problems(EVENTS_DISCOVERY_MAX_QUEUE='0')
+    assert 'EVENTS_DISCOVERY_MAX_QUEUE' in _problems(EVENTS_DISCOVERY_MAX_QUEUE='101')
+    assert 'EVENTS_FETCH_MAX_BYTES' in _problems(EVENTS_FETCH_MAX_BYTES='1024')
+    assert 'EVENTS_FETCH_MAX_BYTES' in _problems(EVENTS_FETCH_MAX_BYTES='99999999')
+    assert 'EVENTS_FETCH_MAX_BYTES' in _problems(EVENTS_FETCH_MAX_BYTES='big')
+
+
 def test_events_discovery_metric_exists():
     from utils import metrics
     assert hasattr(metrics, 'EVENTS_DISCOVERY')
     metrics.EVENTS_DISCOVERY.labels(source='hackertracker', outcome='live').inc()
+    assert hasattr(metrics, 'EVENTS_DISCOVERY_CANDIDATES')
+    for outcome in ('queued', 'dup', 'offtopic', 'invalid'):
+        metrics.EVENTS_DISCOVERY_CANDIDATES.labels(outcome=outcome).inc()
 
 
 # ---------------------------------------------------------------------------
@@ -589,29 +613,54 @@ def test_banter_roast_knob_defaults():
     from utils.config import load_section
     b = load_section('banter', {})
     assert b.arch_llm is False and b.roast_data_dir is None
+    assert b.arch_cooldown_seconds == 180
+    assert b.arch_static_chance == 0.35
     assert (b.roast_angles_per_call, b.roast_angle_window, b.roast_recent) == (2, 6, 12)
     assert b.roast_dup_threshold == 0.6
-    assert (b.roast_temperature, b.roast_max_tokens) == (0.85, 80)
+    assert (b.roast_temperature, b.roast_max_tokens) == (0.85, 110)
+    assert b.comeback_chance == 0.35
+    assert b.comeback_user_cooldown_seconds == 300.0
+    assert b.comeback_channel_cooldown_seconds == 60.0
 
 
 def test_banter_roast_knobs_parse():
     from utils.config import load_section
     b = load_section('banter', {
+        'ARCH_BANTER_COOLDOWN_SECONDS': '0',
+        'ARCH_BANTER_STATIC_CHANCE': '0.5',
         'ARCH_BANTER_DATA_DIR': '/srv/roasts', 'ARCH_BANTER_ANGLES_PER_CALL': '3',
         'ARCH_BANTER_ANGLE_WINDOW': '4', 'ARCH_BANTER_RECENT_ROASTS': '8',
         'ARCH_BANTER_DUP_THRESHOLD': '0.5', 'ARCH_BANTER_TEMPERATURE': '0.9',
-        'ARCH_BANTER_MAX_TOKENS': '100'})
+        'ARCH_BANTER_MAX_TOKENS': '100', 'ARCH_BANTER_COMEBACK_CHANCE': '0.0',
+        'ARCH_BANTER_COMEBACK_USER_COOLDOWN_SECONDS': '120',
+        'ARCH_BANTER_COMEBACK_CHANNEL_COOLDOWN_SECONDS': '30'})
+    assert b.arch_cooldown_seconds == 0
+    assert b.arch_static_chance == 0.5
     assert b.roast_data_dir == '/srv/roasts' and b.roast_angles_per_call == 3
     assert (b.roast_angle_window, b.roast_recent) == (4, 8)
     assert (b.roast_dup_threshold, b.roast_temperature, b.roast_max_tokens) == (0.5, 0.9, 100)
+    assert b.comeback_chance == 0.0
+    assert b.comeback_user_cooldown_seconds == 120.0
+    assert b.comeback_channel_cooldown_seconds == 30.0
+    assert load_section('banter', {'ARCH_BANTER_COMEBACK_CHANCE': '1.0'}).comeback_chance == 1.0
+    assert load_section('banter', {'ARCH_BANTER_STATIC_CHANCE': '0.0'}).arch_static_chance == 0.0
+    assert load_section('banter', {'ARCH_BANTER_STATIC_CHANCE': '1.0'}).arch_static_chance == 1.0
 
 
 @pytest.mark.parametrize('name,value', [
+    ('ARCH_BANTER_COOLDOWN_SECONDS', '-1'), ('ARCH_BANTER_COOLDOWN_SECONDS', '999999'),
+    ('ARCH_BANTER_COOLDOWN_SECONDS', 'fast'),
+    ('ARCH_BANTER_STATIC_CHANCE', '-0.1'), ('ARCH_BANTER_STATIC_CHANCE', '1.1'),
+    ('ARCH_BANTER_STATIC_CHANCE', 'nan'), ('ARCH_BANTER_STATIC_CHANCE', 'half'),
     ('ARCH_BANTER_ANGLES_PER_CALL', '0'), ('ARCH_BANTER_ANGLES_PER_CALL', '99'),
     ('ARCH_BANTER_ANGLE_WINDOW', '-1'), ('ARCH_BANTER_RECENT_ROASTS', '1000'),
     ('ARCH_BANTER_DUP_THRESHOLD', '0'), ('ARCH_BANTER_DUP_THRESHOLD', '1.5'),
     ('ARCH_BANTER_DUP_THRESHOLD', 'nan'), ('ARCH_BANTER_TEMPERATURE', '5'),
     ('ARCH_BANTER_TEMPERATURE', 'nan'), ('ARCH_BANTER_MAX_TOKENS', '5'),
+    ('ARCH_BANTER_COMEBACK_CHANCE', '-0.1'), ('ARCH_BANTER_COMEBACK_CHANCE', '1.1'),
+    ('ARCH_BANTER_COMEBACK_CHANCE', 'nan'), ('ARCH_BANTER_COMEBACK_CHANCE', 'lots'),
+    ('ARCH_BANTER_COMEBACK_USER_COOLDOWN_SECONDS', '-1'),
+    ('ARCH_BANTER_COMEBACK_CHANNEL_COOLDOWN_SECONDS', '999999'),
 ])
 def test_banter_roast_knobs_reject_out_of_range_in_strict_load(name, value):
     with pytest.raises(ConfigError) as err:
@@ -621,5 +670,81 @@ def test_banter_roast_knobs_reject_out_of_range_in_strict_load(name, value):
 
 def test_banter_roast_knobs_fall_back_to_defaults_in_lenient_load():
     from utils.config import load_section
-    b = load_section('banter', {'ARCH_BANTER_DUP_THRESHOLD': '9', 'ARCH_BANTER_MAX_TOKENS': 'lots'})
-    assert b.roast_dup_threshold == 0.6 and b.roast_max_tokens == 80
+    b = load_section(
+        'banter',
+        {
+            'ARCH_BANTER_COOLDOWN_SECONDS': 'fast',
+            'ARCH_BANTER_DUP_THRESHOLD': '9',
+            'ARCH_BANTER_MAX_TOKENS': 'lots',
+        },
+    )
+    assert b.arch_cooldown_seconds == 180 and b.roast_dup_threshold == 0.6 and b.roast_max_tokens == 110
+
+
+def test_mod_ignore_moderators_parses_and_validates():
+    assert _load().moderation.ignore_moderators is True
+    assert _load(MOD_IGNORE_MODERATORS='false').moderation.ignore_moderators is False
+    assert _load(MOD_IGNORE_MODERATORS='0').moderation.ignore_moderators is False
+    assert _load(MOD_IGNORE_MODERATORS='true').moderation.ignore_moderators is True
+    message = _problems(MOD_IGNORE_MODERATORS='maybe')
+    assert 'MOD_IGNORE_MODERATORS' in message
+    assert 'true/false' in message
+
+
+def test_mod_context_max_age_seconds_parses_and_validates():
+    assert _load().moderation.context_max_age_seconds == 900.0
+    assert _load(MOD_CONTEXT_MAX_AGE_SECONDS='600').moderation.context_max_age_seconds == 600.0
+    for bad in ('0', '-10', '999999', 'nan', 'soon'):
+        message = _problems(MOD_CONTEXT_MAX_AGE_SECONDS=bad)
+        assert 'MOD_CONTEXT_MAX_AGE_SECONDS' in message
+
+
+# -- Gemini keypool and events AI feature config ----------------------------
+
+def test_gemini_keypool_config_parses_dedupes_and_redacts_repr():
+    k1 = 'test-keypool-secret-one'
+    k2 = 'test-keypool-secret-two'
+    config = _load(
+        GEMINI_API_KEYS=f' {k1} , your_key_here , {k2} , {k1} , ',
+        GEMINI_KEY_DAILY_QUOTA='150',
+        AI_EVENTS_ENABLED='true',
+        AI_EVENTS_MODEL='gemma4:12b',
+    )
+    assert [s.reveal() for s in config.ai.gemini_api_keys] == [k1, k2]
+    assert config.ai.gemini_key_daily_quota == 150
+    assert config.ai.features['events'].enabled is True
+    assert config.ai.features['events'].model == 'gemma4:12b'
+    text = repr(config)
+    assert k1 not in text and k2 not in text
+
+
+def test_gemini_key_daily_quota_defaults_and_rejects_invalid():
+    assert _load().ai.gemini_api_keys == ()
+    assert _load().ai.gemini_key_daily_quota == 200
+    assert 'GEMINI_KEY_DAILY_QUOTA' in _problems(GEMINI_KEY_DAILY_QUOTA='0')
+    assert 'GEMINI_KEY_DAILY_QUOTA' in _problems(GEMINI_KEY_DAILY_QUOTA='-5')
+    assert 'GEMINI_KEY_DAILY_QUOTA' in _problems(GEMINI_KEY_DAILY_QUOTA='many')
+
+
+def test_gemini_metrics_exist():
+    from utils import metrics
+    assert hasattr(metrics, 'GEMINI_REQUESTS')
+    assert hasattr(metrics, 'GEMINI_QUOTA_REMAINING')
+    metrics.GEMINI_REQUESTS.labels(key_id='12345678', outcome='ok').inc()
+    metrics.GEMINI_QUOTA_REMAINING.labels(key_id='12345678').set(199)
+
+
+def test_gemini_api_keys_resolves_through_secrets_manager():
+    def fake_secrets(platform, key):
+        if (platform, key) == ('GEMINI', 'API_KEYS'):
+            return 'doppler-key-one, doppler-key-two'
+        return None
+
+    cfg = load_config(
+        {'DISCORD_BOT_TOKEN': TOKEN, 'GEMINI_API_KEYS': 'env-key-ignored'},
+        secrets=fake_secrets,
+    )
+    assert [s.reveal() for s in cfg.ai.gemini_api_keys] == [
+        'doppler-key-one',
+        'doppler-key-two',
+    ]

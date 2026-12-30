@@ -2,7 +2,7 @@
 # License, v. 2.0. If a copy of the MPL was not distributed with this
 # file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
-"""Queries for the events database (schema v3 tables in utils/database.py).
+"""Queries for the events database (schema v4 tables in utils/database.py).
 
 Borrows the connection from ModerationDatabase so there is one SQLite
 file, one WAL, one lock. Rows come back as plain dicts keyed by column
@@ -12,9 +12,11 @@ event_audit row in the same call, so the trail cannot drift from the data.
 
 import json
 import logging
-from datetime import datetime, timedelta, timezone
+from collections.abc import Sequence
+from datetime import date, datetime, timedelta, timezone
 
 from utils.database import ModerationDatabase
+from utils.events_logic import clean_single_line, fingerprint, strip_inferred_location_note
 
 logger = logging.getLogger(__name__)
 
@@ -22,11 +24,26 @@ logger = logging.getLogger(__name__)
 EVENT_COLUMNS = (
     'guild_id', 'title', 'fingerprint', 'topic', 'start_date', 'end_date',
     'start_time', 'timezone', 'date_status', 'city', 'region_code',
-    'country_code', 'scope', 'url', 'notes', 'recurrence', 'parent_event_id',
+    'country_code', 'scope', 'url', 'cfp_url', 'cfp_close_date', 'ticket_url',
+    'notes', 'recurrence', 'parent_event_id',
     'status', 'provenance', 'submitted_by', 'source_url', 'source_note',
     'ai_relevance', 'review_message_id', 'decided_by', 'decided_at',
     'reject_reason', 'last_verified_at',
 )
+
+# Columns a moderator-applied proposal may update on an event row.
+PROPOSAL_APPLY_COLUMNS = frozenset((
+    'title', 'start_date', 'end_date', 'date_status', 'city', 'region_code',
+    'country_code', 'scope', 'url', 'topic', 'cfp_url', 'cfp_close_date',
+    'ticket_url',
+))
+
+# Columns a moderator-applied merge may backfill on a target event when empty.
+MERGE_BACKFILL_COLUMNS = (
+    'url', 'cfp_url', 'cfp_close_date', 'ticket_url', 'source_url', 'source_note',
+)
+
+PROPOSAL_META_KEYS = frozenset(('_source', '_source_url'))
 
 
 def _utcnow() -> str:
@@ -127,14 +144,107 @@ class EventsStore:
         row = await cursor.fetchone()
         return dict(row) if row else None
 
+    async def list_candidates_for_dedupe(self, guild_id: int, *, year: int) -> list[dict]:
+        """Non-retired events in *guild_id* starting in *year* for fuzzy near-dup checks."""
+        start_min = f'{year:04d}-01-01'
+        start_max = f'{year:04d}-12-31'
+        cursor = await self._conn.execute(
+            """SELECT * FROM events
+               WHERE guild_id = ?
+                 AND status IN ('approved', 'pending', 'rejected', 'cancelled')
+                 AND start_date >= ? AND start_date <= ?
+               ORDER BY id ASC""",
+            (guild_id, start_min, start_max),
+        )
+        return [dict(r) for r in await cursor.fetchall()]
+
+    async def merge_into_existing(
+        self,
+        pending_id: int,
+        target_id: int,
+        *,
+        moderator_id: int,
+    ) -> tuple[bool, dict | None, dict | None]:
+        """Atomically merge a pending near-duplicate into an existing target event.
+
+        Backfills empty metadata URLs/source fields on the target without
+        overwriting existing approved values, marks the pending row rejected
+        with reason 'Merged into #<target_id>', and writes merge audit rows on
+        both events in one transaction.
+        """
+        if pending_id == target_id:
+            return False, None, None
+        async with self.db.lock:
+            pending = await self._get_unlocked(pending_id)
+            target = await self._get_unlocked(target_id)
+            if pending is None or target is None:
+                return False, pending, target
+            if pending['guild_id'] != target['guild_id']:
+                return False, pending, target
+            if pending['status'] != 'pending' or target['status'] not in ('approved', 'pending'):
+                return False, pending, target
+            now = _utcnow()
+            reason = f'Merged into #{target_id}'
+            try:
+                upd = await self._conn.execute(
+                    """UPDATE events
+                       SET status = 'rejected', decided_by = ?, decided_at = ?,
+                           reject_reason = ?, updated_at = ?
+                       WHERE id = ? AND status = 'pending'""",
+                    (moderator_id, now, reason, now, pending_id),
+                )
+                if upd.rowcount == 0:
+                    await self._conn.rollback()
+                    return False, await self._get_unlocked(pending_id), target
+
+                backfill = {}
+                for col in MERGE_BACKFILL_COLUMNS:
+                    if not target.get(col) and pending.get(col):
+                        val = pending[col]
+                        if col == 'source_note':
+                            val = strip_inferred_location_note(val)
+                        if val:
+                            backfill[col] = val
+                if backfill:
+                    backfill['updated_at'] = now
+                    assignments = ', '.join(f'{col} = ?' for col in backfill)
+                    await self._conn.execute(
+                        f'UPDATE events SET {assignments} WHERE id = ?',  # noqa: S608  # columns from MERGE_BACKFILL_COLUMNS + updated_at
+                        (*backfill.values(), target_id),
+                    )
+                after_pending = await self._get_unlocked(pending_id)
+                after_target = await self._get_unlocked(target_id)
+                await self._audit_unlocked(pending_id, moderator_id, 'merge', pending, after_pending)
+                await self._audit_unlocked(
+                    target_id,
+                    moderator_id,
+                    'merge',
+                    target,
+                    {**(after_target or target), '_merged_from': pending_id},
+                )
+                await self._conn.commit()
+            except BaseException:
+                await self._conn.rollback()
+                raise
+        return True, after_pending, after_target
+
     async def find_source_note(self, guild_id: int, note: str) -> dict | None:
         """The row a discovery source already produced for this guild
-        (`ht:<code>` for Hacker Tracker). Several editions can share a
-        note when a source reuses its code year to year; the latest start
-        date is the one the caller compares against."""
+        (`ht:<code>` for Hacker Tracker). Matches either an exact note or
+        one annotated with ` | ...` (such as an auto-inferred location tag).
+        Several editions can share a note when a source reuses its code
+        year to year; the latest start date is the one the caller compares
+        against."""
+        base = (note or '').split(' | ', 1)[0].strip()
+        if not base:
+            return None
+        prefix = f'{_like_escape(base)} | %'
         cursor = await self._conn.execute(
-            'SELECT * FROM events WHERE guild_id = ? AND source_note = ? ORDER BY start_date DESC, id DESC LIMIT 1',
-            (guild_id, note))
+            r"""SELECT * FROM events
+                WHERE guild_id = ?
+                  AND (source_note = ? OR source_note LIKE ? ESCAPE '\')
+                ORDER BY start_date DESC, id DESC LIMIT 1""",
+            (guild_id, base, prefix))
         row = await cursor.fetchone()
         return dict(row) if row else None
 
@@ -172,7 +282,7 @@ class EventsStore:
         cursor = await self._conn.execute(sql, params)
         return [dict(r) for r in await cursor.fetchall()]
 
-    async def search(self, guild_id: int, query: str, *, today: str, limit: int = 10) -> list[dict]:
+    async def search(self, guild_id: int, query: str, *, today: str, limit: int = 50) -> list[dict]:
         like = f'%{_like_escape(query.strip().lower())}%'
         cursor = await self._conn.execute(
             r"""SELECT * FROM events
@@ -190,7 +300,7 @@ class EventsStore:
 
     # -- moderation ---------------------------------------------------------
 
-    async def list_pending(self, guild_id: int, limit: int = 15) -> list[dict]:
+    async def list_pending(self, guild_id: int, limit: int = 200) -> list[dict]:
         cursor = await self._conn.execute(
             """SELECT * FROM events WHERE guild_id = ? AND status = 'pending'
                ORDER BY id ASC LIMIT ?""", (guild_id, limit))
@@ -280,6 +390,34 @@ class EventsStore:
             await self._conn.commit()
         return after
 
+    async def confirm_dates(self, event_id: int, *, moderator_id: int) -> tuple[str, dict | None]:
+        """Atomically flip date_status -> 'confirmed' only while the event
+        is still pending or approved. Returns (outcome, row) where outcome
+        is one of 'confirmed', 'already_confirmed', 'inactive', or 'missing'."""
+        async with self.db.lock:
+            before = await self._get_unlocked(event_id)
+            if before is None:
+                return 'missing', None
+            if before['status'] not in ('pending', 'approved'):
+                return 'inactive', before
+            if before.get('date_status') == 'confirmed':
+                return 'already_confirmed', before
+            cursor = await self._conn.execute(
+                """UPDATE events SET date_status = 'confirmed', updated_at = ?
+                   WHERE id = ? AND status IN ('pending', 'approved') AND date_status != 'confirmed'""",
+                (_utcnow(), event_id))
+            if cursor.rowcount == 0:
+                current = await self._get_unlocked(event_id)
+                if current is None:
+                    return 'missing', None
+                if current['status'] not in ('pending', 'approved'):
+                    return 'inactive', current
+                return 'already_confirmed', current
+            after = await self._get_unlocked(event_id)
+            await self._audit_unlocked(event_id, moderator_id, 'confirm', before, after)
+            await self._conn.commit()
+        return 'confirmed', after
+
     async def _get_unlocked(self, event_id: int) -> dict | None:
         cursor = await self._conn.execute('SELECT * FROM events WHERE id = ?', (event_id,))
         row = await cursor.fetchone()
@@ -330,19 +468,33 @@ class EventsStore:
             await self._conn.commit()
             return cursor.rowcount
 
-    async def dated_reminder_sent(self, event_id: int) -> bool:
-        """Has a 30/7/1-style window actually gone out? Decides whether a
-        change or cancellation is worth a notice: nobody saw an event that
-        was never announced. An explicit allowlist rather than excluding
-        'changed'/'cancelled' by name: a change notice for a second edit is
-        scoped to its own window (`changed:<start_date>:<city>|<region>`, so
-        a repeat edit, including a venue move that keeps the date, is not
-        swallowed by the UNIQUE index on the first claim), and that scoped
-        window must not be mistaken for a dated reminder either."""
-        cursor = await self._conn.execute(
-            """SELECT 1 FROM event_reminders
-               WHERE event_id = ? AND posted_at IS NOT NULL AND window IN ('30', '7', '1')
-               LIMIT 1""", (event_id,))
+    async def dated_reminder_sent(self, event_id: int, windows: Sequence[int] | None = None) -> bool:
+        """Has a dated countdown reminder actually gone out? Decides whether
+        a change or cancellation is worth a notice: nobody saw an event that
+        was never announced.
+
+        When `windows` is provided, only those numeric countdown windows
+        count. When omitted, any non-empty all-digit window counts (e.g.
+        '30', '14', '7', '3', '1'), while non-numeric windows such as
+        'changed', 'changed:<date>:<place>', 'cancelled', or 'digest:<date>'
+        are strictly excluded."""
+        if windows is not None:
+            keys = sorted({str(int(w)) for w in windows})
+            if not keys:
+                return False
+            marks = ', '.join('?' for _ in keys)
+            cursor = await self._conn.execute(
+                f"""SELECT 1 FROM event_reminders
+                    WHERE event_id = ? AND posted_at IS NOT NULL AND window IN ({marks})
+                    LIMIT 1""",  # noqa: S608  # placeholders only, values are bound
+                (event_id, *keys))
+        else:
+            cursor = await self._conn.execute(
+                """SELECT 1 FROM event_reminders
+                   WHERE event_id = ? AND posted_at IS NOT NULL
+                     AND window != '' AND window NOT GLOB '*[^0-9]*'
+                   LIMIT 1""",
+                (event_id,))
         return await cursor.fetchone() is not None
 
     async def approved_between(self, start: str, end: str) -> list[dict]:
@@ -351,6 +503,321 @@ class EventsStore:
             """SELECT * FROM events WHERE status = 'approved' AND start_date >= ? AND start_date <= ?
                ORDER BY start_date, id""", (start, end))
         return [dict(r) for r in await cursor.fetchall()]
+
+    async def cfps_closing_between(self, start: str, end: str) -> list[dict]:
+        """Approved events in every guild whose cfp_close_date falls in [start, end]."""
+        cursor = await self._conn.execute(
+            """SELECT * FROM events
+               WHERE status = 'approved'
+                 AND cfp_close_date IS NOT NULL
+                 AND cfp_close_date >= ? AND cfp_close_date <= ?
+               ORDER BY cfp_close_date, start_date, id""",
+            (start, end))
+        return [dict(r) for r in await cursor.fetchall()]
+
+    # -- verification & proposals -------------------------------------------
+
+    async def due_for_verification(
+        self,
+        *,
+        limit: int = 25,
+        stale_days: int = 30,
+        today: str | None = None,
+        now: datetime | None = None,
+        horizon_days: int = 365,
+        guild_id: int | None = None,
+    ) -> list[dict]:
+        """Approved upcoming events with a URL that have never been verified
+        or whose last_verified_at is older than stale_days. Estimated-date
+        events are prioritized first."""
+        ref_now = now or datetime.now(timezone.utc)
+        ref_today = today or ref_now.date().isoformat()
+        until = (date.fromisoformat(ref_today) + timedelta(days=horizon_days)).isoformat()
+        stale_cutoff = (ref_now - timedelta(days=stale_days)).isoformat()
+        sql = """SELECT * FROM events
+                 WHERE status = 'approved'
+                   AND url IS NOT NULL AND trim(url) != ''
+                   AND start_date >= ? AND start_date <= ?
+                   AND (last_verified_at IS NULL OR last_verified_at < ?)
+                   AND NOT EXISTS (
+                       SELECT 1 FROM event_proposals p
+                       WHERE p.event_id = events.id
+                         AND p.status = 'open'
+                         AND p.created_at >= ?
+                   )"""
+        params: list = [ref_today, until, stale_cutoff, stale_cutoff]
+        if guild_id is not None:
+            sql += ' AND guild_id = ?'
+            params.append(guild_id)
+        sql += """ ORDER BY CASE WHEN date_status = 'estimated' THEN 0 ELSE 1 END,
+                            COALESCE(last_verified_at, '') ASC,
+                            start_date ASC,
+                            id ASC
+                   LIMIT ?"""
+        params.append(limit)
+        cursor = await self._conn.execute(sql, params)
+        return [dict(r) for r in await cursor.fetchall()]
+
+    async def mark_verified_and_close(
+        self,
+        event_id: int,
+        *,
+        actor_id: int = 0,
+    ) -> tuple[dict | None, list[dict]]:
+        """Atomically stamp last_verified_at, close any obsolete open proposals
+        for *event_id*, and write the verify_match audit row in one transaction.
+
+        Returns (updated_event, closed_proposals) so the caller can refresh
+        Discord proposal cards after the single commit succeeds."""
+        async with self.db.lock:
+            before = await self._get_unlocked(event_id)
+            if before is None:
+                return None, []
+            now = _utcnow()
+            try:
+                open_cur = await self._conn.execute(
+                    "SELECT * FROM event_proposals WHERE event_id = ? AND status = 'open'",
+                    (event_id,))
+                superseded = [self._decode_proposal(r) for r in await open_cur.fetchall()]
+                if superseded:
+                    await self._conn.execute(
+                        """UPDATE event_proposals
+                           SET status = 'ignored', decided_by = ?, decided_at = ?
+                           WHERE event_id = ? AND status = 'open'""",
+                        (actor_id, now, event_id))
+                await self._conn.execute(
+                    'UPDATE events SET last_verified_at = ?, updated_at = ? WHERE id = ?',
+                    (now, now, event_id))
+                after = await self._get_unlocked(event_id)
+                await self._audit_unlocked(event_id, actor_id, 'verify_match', before, after)
+                await self._conn.commit()
+            except BaseException:
+                await self._conn.rollback()
+                raise
+        closed = [{**r, 'status': 'ignored', 'decided_by': actor_id, 'decided_at': now} for r in superseded]
+        return after, closed
+
+    async def mark_verified(self, event_id: int, *, actor_id: int = 0) -> dict | None:
+        """Stamp last_verified_at on an event whose source page agrees,
+        supersede any obsolete open proposals for that event, and write a
+        verify_match audit row atomically."""
+        after, _ = await self.mark_verified_and_close(event_id, actor_id=actor_id)
+        return after
+
+    async def touch_verified(self, event_id: int) -> None:
+        """Stamp last_verified_at without modifying updated_at or closing open
+        proposals (used when a verify diff matches an already-ignored proposal)."""
+        async with self.db.lock:
+            try:
+                await self._conn.execute(
+                    'UPDATE events SET last_verified_at = ? WHERE id = ?',
+                    (_utcnow(), event_id))
+                await self._conn.commit()
+            except BaseException:
+                await self._conn.rollback()
+                raise
+
+    @staticmethod
+    def _clean_proposal_payload(proposed_dict: dict) -> dict:
+        clean = {
+            k: v for k, v in (proposed_dict or {}).items()
+            if k in PROPOSAL_APPLY_COLUMNS or k in PROPOSAL_META_KEYS
+        }
+        return clean
+
+    @staticmethod
+    def _proposal_diff_key(payload: dict) -> str:
+        """Canonical JSON of the actual event-field changes (ignoring display
+        metadata) used to dedupe identical open proposals."""
+        fields_only = {k: v for k, v in payload.items() if k in PROPOSAL_APPLY_COLUMNS}
+        return json.dumps(fields_only, sort_keys=True, default=str)
+
+    async def insert_proposal(self, event_id: int, proposed_dict: dict, *, actor_id: int = 0) -> int | None:
+        """Insert an open proposal for *event_id*, deduping against any
+        existing status='open' proposal OR any matching status='ignored'
+        proposal decided on or after the event's last updated_at.
+        Returns the new proposal id, or None when deduped / missing event."""
+        clean = self._clean_proposal_payload(proposed_dict)
+        diff_key = self._proposal_diff_key(clean)
+        if diff_key == '{}':
+            return None
+        payload_json = json.dumps(clean, sort_keys=True, default=str)
+        async with self.db.lock:
+            before = await self._get_unlocked(event_id)
+            if before is None:
+                return None
+            cursor = await self._conn.execute(
+                """SELECT id, status, decided_at, proposed_json
+                   FROM event_proposals
+                   WHERE event_id = ? AND status IN ('open', 'ignored')""",
+                (event_id,))
+            event_updated = before.get('updated_at') or ''
+            for existing in await cursor.fetchall():
+                if existing['status'] == 'ignored':
+                    decided_at = existing['decided_at'] or ''
+                    if decided_at < event_updated:
+                        continue
+                try:
+                    existing_payload = json.loads(existing['proposed_json'])
+                except ValueError:
+                    continue
+                if isinstance(existing_payload, dict) and self._proposal_diff_key(existing_payload) == diff_key:
+                    return None
+            now = _utcnow()
+            try:
+                ins = await self._conn.execute(
+                    """INSERT INTO event_proposals (event_id, proposed_json, status, created_at)
+                       VALUES (?, ?, 'open', ?)""",
+                    (event_id, payload_json, now))
+                proposal_id = ins.lastrowid
+                await self._audit_unlocked(
+                    event_id, actor_id, 'verify_propose', before,
+                    {'proposal_id': proposal_id, 'proposed': clean},
+                )
+                await self._conn.commit()
+            except BaseException:
+                await self._conn.rollback()
+                raise
+        return proposal_id
+
+    @staticmethod
+    def _decode_proposal(row) -> dict:
+        out = dict(row)
+        try:
+            decoded = json.loads(out['proposed_json'])
+            out['proposed'] = decoded if isinstance(decoded, dict) else {}
+        except (ValueError, TypeError):
+            out['proposed'] = {}
+        return out
+
+    async def has_open_proposal(self, event_id: int) -> bool:
+        cursor = await self._conn.execute(
+            "SELECT 1 FROM event_proposals WHERE event_id = ? AND status = 'open' LIMIT 1",
+            (event_id,),
+        )
+        return await cursor.fetchone() is not None
+
+    async def get_proposal(self, proposal_id: int) -> dict | None:
+        cursor = await self._conn.execute('SELECT * FROM event_proposals WHERE id = ?', (proposal_id,))
+        row = await cursor.fetchone()
+        return self._decode_proposal(row) if row else None
+
+    async def set_proposal_review_message(self, proposal_id: int, message_id: int) -> None:
+        async with self.db.lock:
+            await self._conn.execute(
+                'UPDATE event_proposals SET review_message_id = ? WHERE id = ?',
+                (message_id, proposal_id))
+            await self._conn.commit()
+
+    async def discard_unposted_proposal(self, proposal_id: int) -> bool:
+        """Delete an open proposal whose Discord review card failed to post,
+        so a future run can retry cleanly instead of deduping against an
+        invisible row."""
+        async with self.db.lock:
+            cursor = await self._conn.execute(
+                "DELETE FROM event_proposals WHERE id = ? AND status = 'open' AND review_message_id IS NULL",
+                (proposal_id,))
+            await self._conn.commit()
+            return cursor.rowcount > 0
+
+    async def decide_proposal(
+        self,
+        proposal_id: int,
+        decision: str,
+        actor_id: int,
+    ) -> tuple[bool, dict | None, dict | None]:
+        """Atomically resolve an open proposal ('apply' or 'ignore').
+
+        Returns (decided, proposal_row, event_row). On 'apply', updates the
+        target event fields, recomputes fingerprint when title/start_date
+        change, flips date_status='confirmed' when dates are confirmed,
+        updates CFP/ticket fields if proposed, and writes an 'apply' audit
+        row in the same transaction. On IntegrityError (fingerprint clash),
+        rolls back so the proposal stays open.
+        """
+        norm = (decision or '').strip().lower()
+        if norm not in ('apply', 'ignore'):
+            raise ValueError(f'Unknown proposal decision: {decision!r}')
+        target_status = 'applied' if norm == 'apply' else 'ignored'
+
+        async with self.db.lock:
+            cursor = await self._conn.execute(
+                'SELECT * FROM event_proposals WHERE id = ?', (proposal_id,))
+            prop_row = await cursor.fetchone()
+            if prop_row is None:
+                return False, None, None
+            proposal = self._decode_proposal(prop_row)
+            event_id = proposal['event_id']
+            before = await self._get_unlocked(event_id)
+            if proposal['status'] != 'open':
+                return False, proposal, before
+            if before is None:
+                return False, proposal, None
+            if norm == 'apply' and before['status'] not in ('pending', 'approved'):
+                return False, proposal, before
+
+            now = _utcnow()
+            try:
+                upd_prop = await self._conn.execute(
+                    """UPDATE event_proposals
+                       SET status = ?, decided_by = ?, decided_at = ?
+                       WHERE id = ? AND status = 'open'""",
+                    (target_status, actor_id, now, proposal_id))
+                if upd_prop.rowcount == 0:
+                    await self._conn.rollback()
+                    refreshed_cur = await self._conn.execute(
+                        'SELECT * FROM event_proposals WHERE id = ?', (proposal_id,))
+                    refreshed = await refreshed_cur.fetchone()
+                    return False, (self._decode_proposal(refreshed) if refreshed else proposal), before
+
+                if norm == 'apply':
+                    proposed = proposal['proposed']
+                    changes = {k: v for k, v in proposed.items() if k in PROPOSAL_APPLY_COLUMNS}
+                    if ('start_date' in changes or 'end_date' in changes) and changes.get('date_status') != 'estimated':
+                        changes['date_status'] = 'confirmed'
+                    if 'title' in changes or 'start_date' in changes:
+                        new_title = changes.get('title') or before['title']
+                        new_start = changes.get('start_date') or before['start_date']
+                        changes['fingerprint'] = fingerprint(new_title, date.fromisoformat(new_start))
+                    changes['last_verified_at'] = now
+                    changes['updated_at'] = now
+                    assignments = ', '.join(f'{col} = ?' for col in changes)
+                    await self._conn.execute(
+                        f'UPDATE events SET {assignments} WHERE id = ?',  # noqa: S608  # columns are from PROPOSAL_APPLY_COLUMNS + fixed internal cols
+                        (*changes.values(), event_id))
+                    after = await self._get_unlocked(event_id)
+                    await self._audit_unlocked(event_id, actor_id, 'apply', before, after)
+                    await self._conn.commit()
+                    updated_prop = {
+                        **proposal,
+                        'status': 'applied',
+                        'decided_by': actor_id,
+                        'decided_at': now,
+                    }
+                    return True, updated_prop, after
+
+                # On 'ignore', stamp last_verified_at (without changing updated_at)
+                # so the ignored proposal is remembered and the Sunday verify job
+                # does not immediately re-fetch and re-spam the same card.
+                await self._conn.execute(
+                    'UPDATE events SET last_verified_at = ? WHERE id = ?',
+                    (now, event_id))
+                after_ignore = await self._get_unlocked(event_id)
+                await self._audit_unlocked(
+                    event_id, actor_id, 'ignore', before,
+                    {'proposal_id': proposal_id, 'ignored': proposal['proposed']},
+                )
+                await self._conn.commit()
+            except BaseException:
+                await self._conn.rollback()
+                raise
+            updated_prop = {
+                **proposal,
+                'status': 'ignored',
+                'decided_by': actor_id,
+                'decided_at': now,
+            }
+            return True, updated_prop, after_ignore
 
     # -- nightly sweep ------------------------------------------------------
 
@@ -411,7 +878,88 @@ class EventsStore:
                 """DELETE FROM event_reminders WHERE event_id IN (
                        SELECT id FROM events WHERE status = 'rejected' AND decided_at < ?)""",
                 (cutoff_iso,))
+            await self._conn.execute(
+                """DELETE FROM event_proposals WHERE event_id IN (
+                       SELECT id FROM events WHERE status = 'rejected' AND decided_at < ?)""",
+                (cutoff_iso,))
             cursor = await self._conn.execute(
                 "DELETE FROM events WHERE status = 'rejected' AND decided_at < ?", (cutoff_iso,))
             await self._conn.commit()
             return cursor.rowcount
+
+    # -- discovery run history ----------------------------------------------
+
+    async def record_discovery_run(
+        self,
+        source_key: str,
+        *,
+        key_id: str | None = None,
+        started_at: str | None = None,
+    ) -> int:
+        """Insert a started row in event_discovery_runs and return its id."""
+        now = started_at or _utcnow()
+        async with self.db.lock:
+            cursor = await self._conn.execute(
+                """INSERT INTO event_discovery_runs (source_key, started_at, key_id)
+                   VALUES (?, ?, ?)""",
+                (clean_single_line(source_key)[:64], now, key_id),
+            )
+            await self._conn.commit()
+            return cursor.lastrowid
+
+    async def finish_discovery_run(
+        self,
+        run_id: int,
+        *,
+        fetched_bytes: int = 0,
+        candidates: int = 0,
+        queued: int = 0,
+        dup_skipped: int = 0,
+        offtopic_skipped: int = 0,
+        key_id: str | None = None,
+        error: str | None = None,
+        finished_at: str | None = None,
+    ) -> dict | None:
+        """Finalize an event_discovery_runs row with counts and optional error."""
+        done_at = finished_at or _utcnow()
+        clean_err = clean_single_line(error)[:500] if error else None
+        async with self.db.lock:
+            await self._conn.execute(
+                """UPDATE event_discovery_runs
+                   SET finished_at = ?,
+                       key_id = COALESCE(?, key_id),
+                       fetched_bytes = ?,
+                       candidates = ?,
+                       queued = ?,
+                       dup_skipped = ?,
+                       offtopic_skipped = ?,
+                       error = ?
+                   WHERE id = ?""",
+                (
+                    done_at,
+                    key_id,
+                    max(0, int(fetched_bytes)),
+                    max(0, int(candidates)),
+                    max(0, int(queued)),
+                    max(0, int(dup_skipped)),
+                    max(0, int(offtopic_skipped)),
+                    clean_err,
+                    run_id,
+                ),
+            )
+            await self._conn.commit()
+            cur = await self._conn.execute(
+                'SELECT * FROM event_discovery_runs WHERE id = ?',
+                (run_id,),
+            )
+            row = await cur.fetchone()
+            return dict(row) if row else None
+
+    async def recent_discovery_runs(self, limit: int = 5) -> list[dict]:
+        """Most recent discovery runs, newest first."""
+        capped = max(1, min(int(limit), 50))
+        cursor = await self._conn.execute(
+            'SELECT * FROM event_discovery_runs ORDER BY id DESC LIMIT ?',
+            (capped,),
+        )
+        return [dict(r) for r in await cursor.fetchall()]

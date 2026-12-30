@@ -31,7 +31,7 @@ Shipped panels in `penguin-overlord/assets/role_panels/`:
 
 | key | roles | menus |
 | --- | --- | --- |
-| `country` | US and Canada first, 22 common countries, International | 1 |
+| `country` | US and Canada first, 30 other countries, International | 2 |
 | `us_states` | 50 states + DC | 3 (alphabetical ranges) |
 | `ca_provinces` | 13 provinces and territories | 1 |
 | `event_topics` | Cybersecurity Events, Ham Radio Events, FOSS Events | 1 |

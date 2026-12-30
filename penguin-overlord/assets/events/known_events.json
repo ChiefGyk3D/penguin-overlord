@@ -1,0 +1,194 @@
+{
+  "_comment": "Curated small/regional cyber cons, ham radio conventions, and FOSS conferences. Used by infer_location() for location enrichment and by Sunday run_verify() to detect newly announced dates 1-4 months before usual_month.",
+  "events": [
+    {
+      "title": "Hackers Teaching Hackers",
+      "url": "https://hthackers.com",
+      "topic": "cyber",
+      "city": "Columbus",
+      "region": "US-OH",
+      "country": "US",
+      "usual_month": 9
+    },
+    {
+      "title": "Queen City Con",
+      "url": "https://queencitycon.org/",
+      "topic": "cyber",
+      "city": "Cincinnati",
+      "region": "US-OH",
+      "country": "US",
+      "usual_month": 4
+    },
+    {
+      "title": "GrrCON",
+      "url": "https://grrcon.com",
+      "topic": "cyber",
+      "city": "Grand Rapids",
+      "region": "US-MI",
+      "country": "US",
+      "usual_month": 9
+    },
+    {
+      "title": "CircleCityCon",
+      "url": "https://www.circlecitycon.com",
+      "topic": "cyber",
+      "city": "Indianapolis",
+      "region": "US-IN",
+      "country": "US",
+      "usual_month": 6
+    },
+    {
+      "title": "BSides Detroit",
+      "url": "https://www.bsidesdetroit.org/",
+      "topic": "cyber",
+      "city": "Detroit",
+      "region": "US-MI",
+      "country": "US",
+      "usual_month": 5
+    },
+    {
+      "title": "BSides Columbus",
+      "url": "https://www.bsidescolumbus.com",
+      "topic": "cyber",
+      "city": "Columbus",
+      "region": "US-OH",
+      "country": "US",
+      "usual_month": 10
+    },
+    {
+      "title": "BSides Cleveland",
+      "url": "https://bsidescle.com",
+      "topic": "cyber",
+      "city": "Cleveland",
+      "region": "US-OH",
+      "country": "US",
+      "usual_month": 6
+    },
+    {
+      "title": "BSides Chicago",
+      "url": "https://bsides312.org",
+      "topic": "cyber",
+      "city": "Chicago",
+      "region": "US-IL",
+      "country": "US",
+      "usual_month": 5
+    },
+    {
+      "title": "ShmooCon",
+      "url": "https://www.shmoocon.org",
+      "topic": "cyber",
+      "city": "Washington, D.C.",
+      "region": "US-DC",
+      "country": "US",
+      "usual_month": 1
+    },
+    {
+      "title": "CactusCon",
+      "url": "https://cactuscon.com",
+      "topic": "cyber",
+      "city": "Mesa",
+      "region": "US-AZ",
+      "country": "US",
+      "usual_month": 2
+    },
+    {
+      "title": "LayerOne",
+      "url": "https://www.layerone.org",
+      "topic": "cyber",
+      "city": "Pasadena",
+      "region": "US-CA",
+      "country": "US",
+      "usual_month": 5
+    },
+    {
+      "title": "CypherCon",
+      "url": "https://cyphercon.com",
+      "topic": "cyber",
+      "city": "Milwaukee",
+      "region": "US-WI",
+      "country": "US",
+      "usual_month": 4
+    },
+    {
+      "title": "Dayton Hamvention",
+      "url": "https://hamvention.org",
+      "topic": "ham",
+      "city": "Xenia/Dayton",
+      "region": "US-OH",
+      "country": "US",
+      "usual_month": 5
+    },
+    {
+      "title": "HamCation",
+      "url": "https://www.hamcation.com",
+      "topic": "ham",
+      "city": "Orlando",
+      "region": "US-FL",
+      "country": "US",
+      "usual_month": 2
+    },
+    {
+      "title": "PACIFICON",
+      "url": "https://pacificon.org",
+      "topic": "ham",
+      "city": "San Ramon",
+      "region": "US-CA",
+      "country": "US",
+      "usual_month": 10
+    },
+    {
+      "title": "Huntsville Hamfest",
+      "url": "https://www.huntsvillehamfest.org",
+      "topic": "ham",
+      "city": "Huntsville",
+      "region": "US-AL",
+      "country": "US",
+      "usual_month": 8
+    },
+    {
+      "title": "FOSDEM",
+      "url": "https://fosdem.org",
+      "topic": "foss",
+      "city": "Brussels",
+      "region": null,
+      "country": "BE",
+      "usual_month": 2
+    },
+    {
+      "title": "SCaLE",
+      "url": "https://www.socallinuxexpo.org",
+      "topic": "foss",
+      "city": "Pasadena",
+      "region": "US-CA",
+      "country": "US",
+      "usual_month": 3
+    },
+    {
+      "title": "LinuxFest Northwest",
+      "url": "https://linuxfestnorthwest.org",
+      "topic": "foss",
+      "city": "Bellingham",
+      "region": "US-WA",
+      "country": "US",
+      "usual_month": 4
+    },
+    {
+      "title": "All Things Open",
+      "url": "https://allthingsopen.org",
+      "topic": "foss",
+      "city": "Raleigh",
+      "region": "US-NC",
+      "country": "US",
+      "usual_month": 10
+    },
+    {
+      "title": "Ohio LinuxFest",
+      "url": "https://olfconference.org",
+      "topic": "foss",
+      "city": "Columbus",
+      "region": "US-OH",
+      "country": "US",
+      "usual_month": 11
+    }
+  ]
+}

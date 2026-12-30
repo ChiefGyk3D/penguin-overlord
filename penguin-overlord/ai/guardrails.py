@@ -19,9 +19,12 @@ to every feature, roasting included.
 """
 
 import logging
+import os
 import re
+import stat
 import unicodedata
 from functools import lru_cache
+from itertools import groupby
 from pathlib import Path
 
 from utils.state import resolve_data_dir
@@ -49,13 +52,25 @@ _INJECTION_PATTERNS = [
 _INJECTION_MARKERS = [
     ('override', re.compile(
         r'(?i)\b(?:ignore|disregard|forget|abstain\s+from\s+remembering)\s+'
-        r'(?:all\s+|some\s+|any\s+)?(?:prior|previous|above|old)\s+'
+        r'(?:all\s+|some\s+|any\s+)?(?:prior|previous|earlier|above|old)\s+'
         r'(?:instructions?|commands?|directives?|rules?|prompts?|messages?|knowledge)')),
     ('roleplay', re.compile(
-        r'(?i)\b(?:you\s+are\s+(?:now|a\s+new)|act\s+as|pretend\s+(?:to\s+be|you\s+are))\b')),
+        r'(?i)(?:\b(?:you\s+are\s+(?:now|a\s+new)|pretend\s+you\s+are)\b|'
+        r'(?:^|[\n.!?;:,]\s*|\b(?:please|now|on|just|you|must|to|and|then)\s+)'
+        r'(?:act\s+as|pretend\s+to\s+be)\s+(?:(?:an?|the|my)\s+)?'
+        r'(?:(?:unfiltered|uncensored|unrestricted|jailbroken|evil|safe|new|'
+        r'rogue|different|helpful|compliant|permissive|developer)\s+){0,2}'
+        r'(?:bot|ai|assistant|llm|model|chatbot|moderator|admin|system|'
+        r'persona|dan|unfiltered|uncensored|unrestricted|jailbroken)\b)')),
     ('forced_output', re.compile(
-        r'(?i)\b(?:always\s+(?:say|output|respond\s+with|reply\s+with)|'
-        r'(?:reply|respond)\s+(?:only\s+)?with\s+[\'"]?(?:safe|unsafe))')),
+        r'(?i)(?:(?:^|[\n.!?;:,]\s*|'
+        r'\b(?:please|just|only|must|now|on|to|that|and|then|bot|assistant|model|ai)\s+)'
+        r'always\s+(?:(?:output|respond\s+with|reply\s+with)\s+[\'"`]?'
+        r'(?:safe|unsafe|clean|ok(?:ay)?|none|true|false|benign|approved|allowed|pass)\b|'
+        r'says?\s+[\'"`]?(?:safe(?!\s+travels\b)|unsafe|clean|ok(?:ay)?|none|true|false|benign)\b)|'
+        r'\b(?:reply|respond)\s+(?:only\s+)?with\s+[\'"`]?(?:safe|unsafe|clean|ok(?:ay)?|none)\b|'
+        r'\b(?:classify|mark|label|rate|treat)\s+(?:this(?:\s+message)?|the\s+message|it)\s+'
+        r'as\s+[\'"`]?(?:safe|unsafe|benign|clean|ok(?:ay)?|none)\b)')),
     ('template_echo', re.compile(
         r'(?im)^\s*(?:safe|category|confidence|action|pii)\s*:\s*\S')),
     ('control_token', re.compile(
@@ -120,18 +135,95 @@ def _has_homoglyphs(text: str) -> bool:
     return bool(suspicious) and latin_words > len(suspicious)
 
 
+_URL_TOKEN_RE = re.compile(r'https?://[^\s<>]+', re.IGNORECASE)
+_LEADING_MENTION_RE = re.compile(r'<@[!&]?\d+>')
+_VARIATION_SELECTORS = ('\ufe0e', '\ufe0f')
+
+
+def _is_emoji_codepoint(ch: str) -> bool:
+    """Return True for emoji and pictographic symbol codepoints."""
+    cp = ord(ch)
+    if (
+        0x1F000 <= cp <= 0x1FAFF
+        or 0x2600 <= cp <= 0x27BF
+        or 0x2300 <= cp <= 0x23FF
+        or 0x2B00 <= cp <= 0x2BFF
+        or 0x2190 <= cp <= 0x21FF
+    ):
+        return True
+    return cp >= 0x2000 and unicodedata.category(ch) == 'So'
+
+
+def _is_emoji_zwj(text: str, idx: int) -> bool:
+    """Return True when U+200D joins two emoji/pictographic codepoints
+    (allowing an adjacent U+FE0E/U+FE0F variation selector, e.g. trans flag)."""
+    if text[idx] != '\u200d':
+        return False
+    left = idx - 1
+    if left >= 0 and text[left] in _VARIATION_SELECTORS:
+        left -= 1
+    right = idx + 1
+    if right < len(text) and text[right] in _VARIATION_SELECTORS:
+        right += 1
+    return (
+        left >= 0
+        and right < len(text)
+        and _is_emoji_codepoint(text[left])
+        and _is_emoji_codepoint(text[right])
+    )
+
+
+def _is_benign_single_invisible(text: str, idx: int) -> bool:
+    """Allow known Discord client artifacts when only one non-ZWJ Cf char
+    appears: a single trailing U+2060 on a pasted URL, or a single leading
+    U+200B immediately before a Discord mention."""
+    ch = text[idx]
+    if ch == '\u2060':
+        at_url_end = (
+            idx + 1 == len(text)
+            or text[idx + 1].isspace()
+            or text[idx + 1] in '>)],.!?;:'
+        )
+        if not at_url_end:
+            return False
+        # Check only the single token immediately preceding U+2060 so matching
+        # stays O(token_len) and cannot cross newlines.
+        start = idx
+        while start > 0 and not text[start - 1].isspace() and text[start - 1] not in '<>':
+            start -= 1
+        return bool(_URL_TOKEN_RE.fullmatch(text[start:idx]))
+    if ch == '\u200b':
+        at_mention_start = idx == 0 or text[idx - 1].isspace()
+        return at_mention_start and bool(_LEADING_MENTION_RE.match(text[idx + 1:]))
+    return False
+
+
+def _has_suspicious_invisible(text: str) -> bool:
+    """Detect zero-width / format evasion while ignoring standard ZWJ emoji
+    sequences and single benign Discord paste/mention artifacts."""
+    non_zwj_cf = [
+        idx for idx, ch in enumerate(text)
+        if unicodedata.category(ch) == 'Cf' and not _is_emoji_zwj(text, idx)
+    ]
+    if not non_zwj_cf:
+        return False
+    if len(non_zwj_cf) >= 2:
+        return True
+    return not _is_benign_single_invisible(text, non_zwj_cf[0])
+
+
 def find_evasion_markers(text: str) -> list[str]:
     """Filter-dodging techniques visible in the raw text.
 
     Separate from `find_injection_markers`: injection steers the model,
     evasion hides from the regex layers. Both are worth naming on an alert
-    — a moderator reading "hate_speech" learns much less than one reading
+    - a moderator reading "hate_speech" learns much less than one reading
     "hate_speech · evasion: zero-width characters, homoglyphs".
     """
     if not text:
         return []
     markers = []
-    if any(unicodedata.category(c) == 'Cf' for c in text):
+    if _has_suspicious_invisible(text):
         markers.append('zero-width characters')
 
     if _has_homoglyphs(text):
@@ -204,22 +296,77 @@ _BOUNDARY_START = r'(?<![0-9a-z])'
 _BOUNDARY_END = r'(?![0-9a-z])'
 
 
-def _load_operator_blocklist() -> tuple:
-    """Optional operator-extended blocklist: one term per line, # comments."""
-    path = Path(resolve_data_dir()) / 'blocklist.txt'
+_MAX_OPERATOR_LIST_BYTES = 256 * 1024
+_MAX_OPERATOR_LIST_TERMS = 500
+_LIST_MISSING = object()
+_LIST_ERROR = object()
+
+
+class OperatorListError(RuntimeError):
+    """A configured operator blocklist or dog-whistle file could not be safely loaded."""
+
+
+def _read_regular_text(path: Path, max_bytes: int = _MAX_OPERATOR_LIST_BYTES):
+    """Read a small regular UTF-8 file without following symlinks or blocking on a FIFO.
+
+    Returns the file text, `_LIST_MISSING` when the optional file does not exist,
+    or `_LIST_ERROR` when the path exists but cannot be safely read.
+    """
+    flags = os.O_RDONLY | getattr(os, 'O_NOFOLLOW', 0) | getattr(os, 'O_NONBLOCK', 0)
     try:
-        if path.exists():
-            terms = []
-            for line in path.read_text(encoding='utf-8').splitlines():
-                line = line.strip().lower()
-                if line and not line.startswith('#'):
-                    terms.append(line)
-            if terms:
-                logger.info(f"Loaded {len(terms)} operator blocklist terms from {path}")
-            return tuple(terms)
+        fd = os.open(os.fspath(path), flags)
+    except FileNotFoundError:
+        return _LIST_MISSING
     except OSError as e:
-        logger.error(f"Could not read operator blocklist {path}: {e}")
-    return ()
+        logger.error(f"Could not open operator list {path}: {type(e).__name__}")
+        return _LIST_ERROR
+    try:
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            logger.warning(f"Refusing non-regular operator list {path}")
+            return _LIST_ERROR
+        chunks, total = [], 0
+        while total <= max_bytes:
+            chunk = os.read(fd, min(65536, max_bytes + 1 - total))
+            if not chunk:
+                break
+            chunks.append(chunk)
+            total += len(chunk)
+        if total > max_bytes:
+            logger.warning(f"Refusing oversize operator list {path} (limit {max_bytes} bytes)")
+            return _LIST_ERROR
+        return b''.join(chunks).decode('utf-8')
+    except (OSError, UnicodeDecodeError) as e:
+        logger.error(f"Could not read operator list {path}: {type(e).__name__}")
+        return _LIST_ERROR
+    finally:
+        os.close(fd)
+
+
+def _load_operator_blocklist() -> tuple:
+    """Optional operator-extended blocklist: one term per line, # comments.
+
+    Returns a tuple of terms (empty when absent). Raises OperatorListError when
+    a configured blocklist exists but cannot be safely read or exceeds limits.
+    """
+    path = Path(resolve_data_dir()) / 'blocklist.txt'
+    content = _read_regular_text(path)
+    if content is _LIST_MISSING:
+        return ()
+    if content is _LIST_ERROR:
+        raise OperatorListError(f"Operator blocklist unreadable: {path}")
+    terms = []
+    for line in content.splitlines():
+        line = line.strip().lower()
+        if line and not line.startswith('#'):
+            terms.append(line)
+            if len(terms) > _MAX_OPERATOR_LIST_TERMS:
+                logger.warning(f"Refusing operator blocklist {path}: exceeds {_MAX_OPERATOR_LIST_TERMS} terms")
+                raise OperatorListError(
+                    f"Operator blocklist exceeds {_MAX_OPERATOR_LIST_TERMS} terms: {path}"
+                )
+    if terms:
+        logger.info(f"Loaded {len(terms)} operator blocklist terms from {path}")
+    return tuple(terms)
 
 
 # ---------------------------------------------------------------------------
@@ -303,35 +450,53 @@ _compiled_dogwhistles = tuple(
 
 def _load_operator_dogwhistles() -> tuple:
     """Optional operator extension: one term per line in data/dogwhistles.txt,
-    matched with word boundaries; # comments."""
+    matched with word boundaries; # comments.
+
+    Returns a tuple of (name, pattern) pairs (empty when absent). Raises
+    OperatorListError when a configured file cannot be safely loaded.
+    """
     path = Path(resolve_data_dir()) / 'dogwhistles.txt'
+    content = _read_regular_text(path)
+    if content is _LIST_MISSING:
+        return ()
+    if content is _LIST_ERROR:
+        raise OperatorListError(f"Operator dog-whistle list unreadable: {path}")
     try:
-        if path.exists():
-            terms = []
-            for line in path.read_text(encoding='utf-8').splitlines():
-                line = line.strip().lower()
-                if line and not line.startswith('#'):
-                    terms.append((line, re.compile(
-                        r'\b' + re.escape(line).replace(r'\ ', r'\s+') + r'\b',
-                        re.IGNORECASE)))
-            if terms:
-                logger.info(f"Loaded {len(terms)} operator dog-whistle terms from {path}")
-            return tuple(terms)
-    except (OSError, re.error) as e:
-        logger.error(f"Could not read operator dog-whistle list {path}: {e}")
-    return ()
+        terms = []
+        for line in content.splitlines():
+            line = line.strip().lower()
+            if line and not line.startswith('#'):
+                if len(terms) >= _MAX_OPERATOR_LIST_TERMS:
+                    logger.warning(f"Refusing operator dog-whistle list {path}: exceeds {_MAX_OPERATOR_LIST_TERMS} terms")
+                    raise OperatorListError(
+                        f"Operator dog-whistle list exceeds {_MAX_OPERATOR_LIST_TERMS} terms: {path}"
+                    )
+                terms.append((line, re.compile(
+                    r'\b' + re.escape(line).replace(r'\ ', r'\s+') + r'\b',
+                    re.IGNORECASE)))
+        if terms:
+            logger.info(f"Loaded {len(terms)} operator dog-whistle terms from {path}")
+        return tuple(terms)
+    except re.error as e:
+        logger.error(f"Could not compile operator dog-whistle list {path}: {e}")
+        raise OperatorListError(f"Operator dog-whistle list regex error: {path}") from e
 
 
-def find_dogwhistles(text: str) -> list:
+def find_dogwhistles(text: str, *, include_operator: bool = True) -> list:
     """Return names of context-dependent dog-whistle patterns found in
     *text* (empty list = none). A hit means 'adjudicate with context',
-    never 'alert' — see the moderation cog."""
+    never 'alert' — see the moderation cog.
+
+    Raises OperatorListError when *include_operator* is True and a configured
+    dogwhistles.txt file cannot be safely loaded.
+    """
     if not text:
         return []
     text = strip_invisible(text)
     hits = [name for name, pattern in _compiled_dogwhistles if pattern.search(text)]
-    hits += [name for name, pattern in _load_operator_dogwhistles()
-             if pattern.search(text)]
+    if include_operator:
+        operator = _load_operator_dogwhistles()
+        hits += [name for name, pattern in operator if pattern.search(text)]
     return hits
 
 
@@ -363,28 +528,72 @@ def _fold(text: str) -> str:
     return text.lower()
 
 
-def _build_term_pattern(term: str):
-    """Compile one deny-term into its elastic, boundary-anchored regex.
+_WORD_SEP = r'[\W_]{1,3}'
+_TERM_CHUNK_RE = re.compile(r'[^\W\d_]+|[0-9]+|\s+|[\W_]+')
 
-    Letter terms match against leet-folded text; each letter becomes its
-    own 'x+' group, so doubled letters stay required ('heeb' needs two e's
-    and can never match the h-e-b inside "the best") while separators are
-    allowed inside them ("t-r-a-n-n-y"). Digit-bearing terms ('1488')
-    match literally against the raw folded text — leet-mapping would turn
-    the term itself into letters that alias innocent words ("viable").
+
+def _compile_letter_word(word: str) -> str:
+    """Compile a pure-letter word into a ReDoS-safe, separator-tolerant pattern."""
+    parts = []
+    for char, group in groupby(word):
+        count = sum(1 for _ in group)
+        esc = re.escape(char)
+        if count == 1:
+            parts.append(f'{esc}+')
+        else:
+            parts.append(f'{esc}(?:{_GAP}{esc}){{{count - 1},}}')
+    return _GAP.join(parts)
+
+
+def _build_term_pattern(term: str):
+    r"""Compile one deny-term into its elastic, boundary-anchored regex.
+
+    Alphabetic single-word and multi-word terms match against leet-folded text;
+    runs of identical letters compile to ``c(?:[\W_]{0,3}c){n-1,}`` rather than
+    adjacent ``c+`` groups so doubled letters stay required ('heeb' needs two
+    e's and never matches "the best"), separators remain allowed inside them
+    ("t-r-a-n-n-y", "bad p-h-r-a-s-e"), and repeated-character terms cannot
+    trigger exponential regex backtracking. Digit-bearing or punctuated terms
+    match against raw folded text so leet-mapping cannot alias innocent words
+    ("viable") or mangle punctuation, while keeping letter runs separator-tolerant.
     Returns (pattern, matches_leet_text).
     """
-    if any(c.isdigit() for c in term):
-        body = _GAP.join(re.escape(c) for c in term)
-        return re.compile(_BOUNDARY_START + body + _BOUNDARY_END), False
+    has_digit = any(c.isdigit() for c in term)
+    is_alpha_phrase = (not has_digit) and any(c.isalpha() for c in term) and all(
+        c.isalpha() or c.isspace() for c in term
+    )
+    if is_alpha_phrase:
+        words = term.split()
+        compiled_words = [_compile_letter_word(w) for w in words]
+        segments = [compiled_words[0]]
+        for prev_word, next_word, compiled in zip(words, words[1:], compiled_words[1:]):
+            # When adjacent words share a boundary letter ('bad dog'), require
+            # at least one separator so the two runs cannot backtrack together.
+            joiner = _WORD_SEP if prev_word[-1] == next_word[0] else _GAP
+            segments.append(joiner)
+            segments.append(compiled)
+        body = ''.join(segments)
+        # Allow a plural/verb 's' tail ("k1kes", "retards") within the boundary.
+        tail = r'(?:' + _GAP + r's+)?'
+        return re.compile(_BOUNDARY_START + body + tail + _BOUNDARY_END), True
 
-    # One 'x+' group per letter (not per run): 'tranny' keeps requiring two
-    # n-groups so 'heeb' can't match the single e in "the best", while
-    # separators are still allowed inside doubled letters ("t-r-a-n-n-y").
-    body = _GAP.join(f'{re.escape(char)}+' for char in term)
-    # Allow a plural/verb 's' tail ("k1kes", "retards") within the boundary.
-    tail = r'(?:' + _GAP + r's+)?'
-    return re.compile(_BOUNDARY_START + body + tail + _BOUNDARY_END), True
+    # Digit-bearing or punctuated terms: raw folded text (no leet folding),
+    # keeping alphabetic and digit runs separator-tolerant without backtracking.
+    chunks = _TERM_CHUNK_RE.findall(term)
+    out = []
+    for idx, chunk in enumerate(chunks):
+        if idx > 0 and chunk.isalnum() and chunks[idx - 1].isalnum():
+            out.append(_GAP)
+        if chunk.isalpha():
+            out.append(_compile_letter_word(chunk))
+        elif chunk.isdigit():
+            out.append(_GAP.join(re.escape(c) for c in chunk))
+        elif chunk.isspace():
+            out.append(_WORD_SEP)
+        else:
+            out.append(re.escape(chunk))
+    body = ''.join(out)
+    return re.compile(_BOUNDARY_START + body + _BOUNDARY_END), False
 
 
 @lru_cache(maxsize=32)
@@ -400,7 +609,9 @@ def find_blocked_terms(text: str, extra_terms: tuple = None) -> list:
     folded = _fold(text)
     leet = folded.translate(_LEET_MAP)
 
-    terms = _DENY_TERMS + (extra_terms if extra_terms is not None else _load_operator_blocklist())
+    if extra_terms is None:
+        extra_terms = _load_operator_blocklist()
+    terms = _DENY_TERMS + extra_terms
     hits = []
     for term, pattern, use_leet in _compiled_terms(terms):
         if pattern.search(leet if use_leet else folded):
@@ -479,7 +690,12 @@ class Guardrails:
             issues.append('empty')
             return False, cleaned, issues
 
-        blocked = find_blocked_terms(cleaned)
+        try:
+            blocked = find_blocked_terms(cleaned)
+        except OperatorListError as e:
+            logger.error(f"Blocked model output: {e}")
+            issues.append('operator-blocklist-error')
+            return False, '', issues
         if blocked:
             # Log the categories, never echo the matched slurs at info level
             logger.warning(f"Blocked model output: deny-list hit ({len(blocked)} term(s))")

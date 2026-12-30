@@ -256,3 +256,19 @@ def test_conference_to_event_uses_the_listing_when_the_con_has_no_site():
 def test_conference_to_event_drops_a_timezone_the_bot_cannot_load():
     (conf,) = ht.parse_documents({'documents': [doc('TZ', 'Bad TZ Con', '2026-10-01', '2026-10-02', tz='Mars/Olympus')]})
     assert ht.conference_to_event(conf, guild_id=7)['timezone'] is None
+
+
+def test_conference_to_event_auto_infers_location_from_title_and_unambiguous_tz():
+    (det,) = ht.parse_documents({'documents': [BSIDES]})
+    det_row = ht.conference_to_event(det, guild_id=7)
+    assert det_row['city'] == 'Detroit'
+    assert det_row['region_code'] == 'US-MI' and det_row['country_code'] == 'US'
+    assert det_row['scope'] == 'regional'
+    assert 'auto-inferred location - verify' in det_row['source_note']
+    assert det_row['source_note'].startswith('ht:BSIDESDET2026')
+
+    sg_doc = doc('DCTRSG', 'DEF CON Training', '2026-10-01', '2026-10-02', tz='Asia/Singapore')
+    (sg_conf,) = ht.parse_documents({'documents': [sg_doc]})
+    sg_row = ht.conference_to_event(sg_conf, guild_id=7)
+    assert sg_row['city'] == 'Singapore' and sg_row['country_code'] == 'SG' and sg_row['scope'] == 'national'
+    assert 'auto-inferred location - verify' in sg_row['source_note']

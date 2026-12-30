@@ -5,7 +5,12 @@ Quick test script for GOES X-ray flux chart generation
 
 import asyncio
 import sys
-sys.path.insert(0, 'penguin-overlord')
+from pathlib import Path
+
+# This script lives in scripts/feed-check/; resolve imports from the checkout,
+# regardless of the directory from which the script is launched.
+BOT_ROOT = Path(__file__).resolve().parents[2] / 'penguin-overlord'
+sys.path.insert(0, str(BOT_ROOT))
 
 async def test_chart():
     from utils.solar_embed import plot_xray_flux

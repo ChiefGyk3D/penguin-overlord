@@ -1,0 +1,44 @@
+# Penguin Overlord - News Fetcher Template Timer
+#
+# Install into ~/.config/systemd/user/penguin-news@.timer alongside
+# ~/.config/containers/systemd/penguin-news@.container.
+#
+# Enable a category with the default schedule (every 4 hours):
+#   systemctl --user daemon-reload
+#   systemctl --user enable --now penguin-news@tech.timer
+#
+# Override the schedule per category with a drop-in so categories stay
+# staggered (matching docs/deployment/SYSTEMD.md):
+#   systemctl --user edit penguin-news@cve.timer
+#   # [Timer]
+#   # OnCalendar=
+#   # OnCalendar=*-*-* 00,08,16:00:00
+#
+#   systemctl --user edit penguin-news@cybersecurity.timer
+#   # [Timer]
+#   # OnCalendar=
+#   # OnCalendar=*-*-* 00,03,06,09,12,15,18,21:01:00
+#
+#   systemctl --user edit penguin-news@vendor_alerts.timer
+#   # [Timer]
+#   # OnCalendar=
+#   # OnCalendar=*-*-* *:25,55:00
+
+[Unit]
+Description=Penguin Overlord News Fetcher Timer (%i)
+# Do NOT add Requires=penguin-news@%i.service here: in systemd, Requires= on a
+# .timer unit activates the service immediately when the timer starts instead
+# of waiting for OnCalendar=, and couples timer health to service exit status.
+
+[Timer]
+Unit=penguin-news@%i.service
+OnCalendar=*-*-* 00,04,08,12,16,20:00:00
+# Deterministic per-instance stagger across 15 minutes so multiple enabled
+# categories do not fire simultaneously even without per-category drop-ins.
+RandomizedDelaySec=15min
+FixedRandomDelay=true
+Persistent=true
+AccuracySec=1min
+
+[Install]
+WantedBy=timers.target

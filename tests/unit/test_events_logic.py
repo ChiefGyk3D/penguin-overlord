@@ -367,3 +367,255 @@ def test_provenances_include_hackertracker_and_unset_location_constant():
     from utils.events_logic import LOCATION_UNSET, PROVENANCES
     assert 'hackertracker' in PROVENANCES
     assert LOCATION_UNSET == 'Location TBD'
+
+
+# -- international coverage & ISO-2 fallback (#270) ----------------------------
+
+@pytest.mark.parametrize('code, expected_name', [
+    ('AE', 'United Arab Emirates'),
+    ('SG', 'Singapore'),
+    ('BE', 'Belgium'),
+    ('CH', 'Switzerland'),
+    ('AT', 'Austria'),
+    ('KR', 'South Korea'),
+    ('TW', 'Taiwan'),
+    ('SA', 'Saudi Arabia'),
+])
+def test_dedicated_international_hubs_ping_their_own_role(code, expected_name):
+    regions = el.load_regions()
+    assert regions.countries[code] == expected_name
+    assert el.resolve_place(code, False, regions) == (None, code, 'national')
+    ev = _ev(region_code=None, country_code=code, scope='national')
+    assert el.role_names_for(ev, regions) == ['Cybersecurity Events', expected_name]
+
+
+@pytest.mark.parametrize('code, city, expected_name', [
+    ('QA', 'Doha', 'Qatar'),
+    ('EE', 'Tallinn', 'Estonia'),
+    ('CO', 'Bogota', 'Colombia'),
+    ('PT', 'Lisbon', 'Portugal'),
+    ('CL', 'Santiago', 'Chile'),
+    ('UA', 'Kyiv', 'Ukraine'),
+])
+def test_iso_fallback_countries_keep_real_name_and_route_to_international(code, city, expected_name):
+    regions = el.load_regions()
+    assert regions.fallback_role == 'International'
+    assert code not in regions.countries
+    assert regions.name(code) == expected_name
+    assert el.resolve_place(code, False, regions) == (None, code, 'national')
+    assert el.parse_location_field(f'{city}, {code}', regions) == (city, None, code, 'national')
+    row = {'city': city, 'region_code': None, 'country_code': code, 'scope': 'national'}
+    assert el.location_field(row) == f'{city}, {code}'
+    assert el.role_names_for(_ev(**row), regions) == ['Cybersecurity Events', 'International']
+    assert (f'{expected_name} ({code})', code) in el.region_choices(regions, expected_name.lower())
+
+
+def test_csv_row_supports_international_country_column():
+    row = {'Event': 'FOSDEM 2027', 'Start Date': '2027-02-06', 'End Date': '2027-02-07',
+           'City': 'Brussels', 'State': '', 'Country': 'BE', 'URL': 'https://fosdem.org',
+           'Source': 'official site', 'Type': 'FOSS', 'Date Status': 'Estimated'}
+    ev = el.csv_row_to_event(row, guild_id=1)
+    assert ev['region_code'] is None and ev['country_code'] == 'BE'
+    assert ev['scope'] == 'national' and ev['topic'] == 'foss'
+    with pytest.raises(ValueError):
+        el.csv_row_to_event({**row, 'Country': 'ZZ'}, guild_id=1)
+    with pytest.raises(ValueError):
+        el.csv_row_to_event({**row, 'Country': 'US', 'State': 'CA-ON'}, guild_id=1)
+
+
+def test_clean_http_url_rejects_malformed_and_markdown_breakout():
+    assert el.clean_http_url('https://grrcon.com/2027') == 'https://grrcon.com/2027'
+    assert el.clean_http_url('https://') is None
+    assert el.clean_http_url('https://@') is None
+    assert el.clean_http_url('https://user:pass@example.com') is None
+    assert el.clean_http_url('https://example.com:99999') is None
+    assert el.clean_http_url('https://example.com> [Click](https://evil.example)') is None
+    assert el.clean_http_url('https://example.com/' + 'a' * 300) is None
+    clean, problem = _submit(url='https://example.com> [spoof](https://evil.example)')
+    assert clean is None and 'http' in problem
+    # Control chars and newlines in title/city are collapsed to single spaces.
+    clean2, problem2 = _submit(title='Good Con\n#999 **Forged**', city='Detroit\r\nMI')
+    assert problem2 is None
+    assert '\n' not in clean2['title'] and '\r' not in clean2['city']
+
+
+# -- auto-location enrichment (#290) ------------------------------------------
+
+@pytest.mark.parametrize('title, tz, expected', [
+    ('BSides Detroit 2027', 'America/Detroit', ('Detroit', 'US-MI', 'US', 'regional')),
+    ('DEF CON Training Singapore', 'Asia/Singapore', ('Singapore', None, 'SG', 'national')),
+    ('BSides Zurich 2027', 'Europe/Zurich', ('Zurich', None, 'CH', 'national')),
+    ('BSidesSF 2027', 'America/Los_Angeles', ('San Francisco', 'US-CA', 'US', 'regional')),
+    ('Ohio LinuxFest 2027', 'America/New_York', ('Columbus', 'US-OH', 'US', 'regional')),
+    ('GrrCON', 'America/Detroit', ('Grand Rapids', 'US-MI', 'US', 'regional')),
+    ('Hackers Teaching Hackers 2027', 'America/New_York', ('Columbus', 'US-OH', 'US', 'regional')),
+    ('Queen City Con 2027', 'America/New_York', ('Cincinnati', 'US-OH', 'US', 'regional')),
+    ('Unnamed Dubai Event', 'Asia/Dubai', ('Dubai', None, 'AE', 'national')),
+    ('Unnamed Swiss Summit', 'Europe/Zurich', ('Zurich', None, 'CH', 'national')),
+    ('Unnamed SG Con', 'Asia/Singapore', ('Singapore', None, 'SG', 'national')),
+])
+def test_infer_location_matches_title_and_unambiguous_timezone(title, tz, expected):
+    assert el.infer_location(title, tz, regions=el.load_regions()) == expected
+
+
+@pytest.mark.parametrize('title, tz', [
+    ('DEF CON 34', 'America/Los_Angeles'),
+    ('Obscure Midwest Con', 'America/Detroit'),
+    ('Mystery Con 2027', 'America/New_York'),
+    ('Unknown German Con', 'Europe/Berlin'),
+    ('Unknown UK Con', 'Europe/London'),
+    ('Unknown Con', 'UTC'),
+])
+def test_infer_location_leaves_ambiguous_titles_and_zones_unset(title, tz):
+    assert el.infer_location(title, tz, regions=el.load_regions()) is None
+
+
+def test_infer_location_disambiguates_shared_city_names_by_timezone():
+    regions = el.load_regions()
+    assert el.infer_location('BSides Birmingham 2027', 'Europe/London', regions=regions) == (
+        'Birmingham', None, 'GB', 'national'
+    )
+    assert el.infer_location('BSides Birmingham 2027', 'America/Chicago', regions=regions) == (
+        'Birmingham', 'US-AL', 'US', 'regional'
+    )
+    assert el.infer_location('BSides London 2027', 'America/Toronto', regions=regions) == (
+        'London', 'CA-ON', 'CA', 'regional'
+    )
+    assert el.infer_location('BSides London 2027', 'Europe/London', regions=regions) == (
+        'London', None, 'GB', 'national'
+    )
+    # Incompatible or missing timezone for an ambiguous city leaves location unset.
+    assert el.infer_location('BSides London 2027', 'America/Los_Angeles', regions=regions) is None
+    assert el.infer_location('BSides Birmingham 2027', 'America/New_York', regions=regions) is None
+    assert el.infer_location('BSides London 2027', None, regions=regions) is None
+
+
+# -- curated seed & fuzzy near-duplicate detection (#291) ---------------------
+
+def test_seed_target_year_handles_normal_and_december_wrap():
+    assert el.seed_target_year(10, date(2026, 9, 3)) == 2026
+    assert el.seed_target_year(1, date(2026, 9, 3)) == 2027
+    assert el.seed_target_year(2, date(2026, 9, 3)) is None
+    assert el.seed_target_year(9, date(2026, 9, 3)) is None
+    assert el.seed_target_year(2, date(2026, 11, 15)) == 2027
+    assert el.seed_target_year(3, date(2026, 11, 15)) == 2027
+    assert el.seed_target_year(4, date(2026, 11, 15)) is None
+
+
+def test_find_near_duplicates_catches_real_variants_and_avoids_distinct_cities():
+    existing = [
+        {'id': 1, 'title': 'BSides San Francisco 2027', 'start_date': '2027-03-20',
+         'end_date': '2027-03-21', 'status': 'approved', 'region_code': 'US-CA', 'country_code': 'US'},
+        {'id': 2, 'title': 'DEF CON 35', 'start_date': '2027-08-05',
+         'end_date': '2027-08-08', 'status': 'approved', 'region_code': 'US-NV', 'country_code': 'US'},
+        {'id': 3, 'title': 'BSides RDU', 'start_date': '2027-10-29',
+         'end_date': '2027-10-29', 'status': 'approved', 'region_code': 'US-NC', 'country_code': 'US'},
+        {'id': 4, 'title': 'GrrCON Grand Rapids', 'start_date': '2027-09-23',
+         'end_date': '2027-09-24', 'status': 'approved', 'region_code': 'US-MI', 'country_code': 'US'},
+        {'id': 5, 'title': 'BSides Boston 2027', 'start_date': '2027-05-10',
+         'end_date': '2027-05-11', 'status': 'approved', 'region_code': 'US-MA', 'country_code': 'US'},
+        {'id': 6, 'title': 'BSides Dayton 2027', 'start_date': '2027-05-15',
+         'end_date': '2027-05-15', 'status': 'approved', 'region_code': 'US-OH', 'country_code': 'US'},
+    ]
+
+    # Positive near-matches:
+    sf = el.find_near_duplicates(
+        {'title': 'BSidesSF 2027', 'start_date': '2027-03-20', 'region_code': 'US-CA', 'country_code': 'US'},
+        existing,
+    )
+    assert [m.event_id for m in sf] == [1]
+
+    dc = el.find_near_duplicates(
+        {'title': 'DEFCON 35', 'start_date': '2027-08-05', 'region_code': 'US-NV', 'country_code': 'US'},
+        existing,
+    )
+    assert [m.event_id for m in dc] == [2]
+
+    rdu = el.find_near_duplicates(
+        {'title': 'BSides RDU (Raleigh-Durham)', 'start_date': '2027-10-29', 'region_code': 'US-NC', 'country_code': 'US'},
+        existing,
+    )
+    assert [m.event_id for m in rdu] == [3]
+
+    grr = el.find_near_duplicates(
+        {'title': 'GrrCON', 'start_date': '2027-09-23', 'region_code': 'US-MI', 'country_code': 'US'},
+        existing,
+    )
+    assert [m.event_id for m in grr] == [4]
+
+    # Negative non-matches (distinct cities MUST NOT collide even without region_code):
+    austin = el.find_near_duplicates(
+        {'title': 'BSides Austin 2027', 'start_date': '2027-05-10'},
+        existing,
+    )
+    assert austin == []
+
+    detroit = el.find_near_duplicates(
+        {'title': 'BSides Detroit 2027', 'start_date': '2027-05-15'},
+        existing,
+    )
+    assert detroit == []
+
+    # DEF CON Training Singapore must NOT collide with DEF CON 35:
+    dc_sg = el.find_near_duplicates(
+        {'title': 'DEF CON Training Singapore', 'start_date': '2027-08-06'},
+        existing,
+    )
+    assert dc_sg == []
+
+    # Different year or far-away month must NOT match:
+    next_year = el.find_near_duplicates(
+        {'title': 'GrrCON', 'start_date': '2028-09-23'},
+        existing,
+    )
+    assert next_year == []
+    far_month = el.find_near_duplicates(
+        {'title': 'GrrCON', 'start_date': '2027-03-23'},
+        existing,
+    )
+    assert far_month == []
+
+
+def test_find_near_duplicates_guards_brand_topic_location_and_prioritizes_active():
+    existing = [
+        {'id': 10, 'title': 'ARRL State Convention', 'start_date': '2027-09-05',
+         'end_date': '2027-09-05', 'status': 'approved', 'topic': 'ham',
+         'region_code': 'US-TX', 'country_code': 'US'},
+        {'id': 11, 'title': 'BSides Columbus', 'start_date': '2027-10-15',
+         'end_date': '2027-10-15', 'status': 'approved', 'topic': 'cyber',
+         'region_code': 'US-OH', 'country_code': 'US'},
+        {'id': 12, 'title': 'Ohio Ham Radio Conference', 'start_date': '2027-10-20',
+         'end_date': '2027-10-20', 'status': 'approved', 'topic': 'ham',
+         'region_code': 'US-OH', 'country_code': 'US'},
+        {'id': 13, 'title': 'GrrCON', 'start_date': '2027-09-23',
+         'end_date': '2027-09-24', 'status': 'rejected', 'topic': 'cyber',
+         'region_code': 'US-MI', 'country_code': 'US'},
+        {'id': 14, 'title': 'GrrCON Grand Rapids', 'start_date': '2027-09-23',
+         'end_date': '2027-09-24', 'status': 'approved', 'topic': 'cyber',
+         'region_code': 'US-MI', 'country_code': 'US'},
+    ]
+    # Stopword-only canonical title in a conflicting state must NOT match.
+    assert el.find_near_duplicates(
+        {'title': 'ARRL State Convention', 'start_date': '2027-09-05', 'topic': 'ham',
+         'region_code': 'US-OH', 'country_code': 'US'},
+        existing,
+    ) == []
+    # Distinct brand ('bsides') vs non-brand ('Columbus Con') must NOT match.
+    assert el.find_near_duplicates(
+        {'title': 'Columbus Con', 'start_date': '2027-10-15', 'topic': 'cyber',
+         'region_code': 'US-OH', 'country_code': 'US'},
+        existing,
+    ) == []
+    # Conflicting non-other topics ('cyber' vs 'ham') must NOT match on generic words.
+    assert el.find_near_duplicates(
+        {'title': 'Ohio Security Conference', 'start_date': '2027-10-20', 'topic': 'cyber',
+         'region_code': 'US-OH', 'country_code': 'US'},
+        existing,
+    ) == []
+    # Active ('approved') match sorts ahead of 'rejected' match even with slightly lower score.
+    ranked = el.find_near_duplicates(
+        {'title': 'GrrCON', 'start_date': '2027-09-23', 'topic': 'cyber',
+         'region_code': 'US-MI', 'country_code': 'US'},
+        existing,
+    )
+    assert [m.event_id for m in ranked] == [14, 13]

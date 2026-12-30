@@ -1,0 +1,38 @@
+{
+  "source_key": "bsides",
+  "today": "2027-01-15",
+  "content_type": "text/html; charset=utf-8",
+  "html": "<!doctype html><html><body><table><tr><th>Event</th><th>Date</th><th>Location</th></tr><tr><td><a href=\"https://www.bsidescolumbus.com\">BSides Columbus 2027</a></td><td>Oct 15, 2027</td><td>Columbus, OH</td></tr><tr><td><a href=\"https://bsidescle.com\">BSides Cleveland 2027</a></td><td>2027-06-19</td><td>Cleveland, OH</td></tr><tr><td><a href=\"https://bsidesto.example.ca\">BSides Toronto 2027</a></td><td>Nov 6-7, 2027</td><td>Toronto, ON, Canada</td></tr><tr><td><a href=\"https://bsidestokyo.example.jp\">BSides Tokyo 2027</a></td><td>Sep 5, 2027</td><td>Tokyo, Japan</td></tr><tr><td><a href=\"https://bsidespast.example.org\">BSides Past 2026</a></td><td>Dec 1, 2026</td><td>Detroit, MI</td></tr></table></body></html>",
+  "expected": [
+    {
+      "title": "BSides Columbus 2027",
+      "start_date": "2027-10-15",
+      "end_date": "2027-10-15",
+      "city": "Columbus",
+      "region_code": "US-OH",
+      "country_code": "US",
+      "url": "https://www.bsidescolumbus.com",
+      "topic": "cyber"
+    },
+    {
+      "title": "BSides Cleveland 2027",
+      "start_date": "2027-06-19",
+      "end_date": "2027-06-19",
+      "city": "Cleveland",
+      "region_code": "US-OH",
+      "country_code": "US",
+      "url": "https://bsidescle.com",
+      "topic": "cyber"
+    },
+    {
+      "title": "BSides Toronto 2027",
+      "start_date": "2027-11-06",
+      "end_date": "2027-11-07",
+      "city": "Toronto",
+      "region_code": "CA-ON",
+      "country_code": "CA",
+      "url": "https://bsidesto.example.ca",
+      "topic": "cyber"
+    }
+  ]
+}

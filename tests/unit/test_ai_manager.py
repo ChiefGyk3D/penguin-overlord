@@ -10,19 +10,25 @@ import asyncio
 import pytest
 
 from ai import config as ai_config
-from ai.manager import AIManager
+from ai.manager import AIManager, get_ai_manager, reset_ai_manager
 from ai.queue import BoundedRequestQueue
+from utils import database
 from utils.config import load_config
+from utils.logging_setup import clear_redacted_secrets
 
 
 @pytest.fixture(autouse=True)
 def ai_env(monkeypatch):
-    """Clean AI-related env for each test."""
+    """Clean AI-related env and redaction registry for each test."""
+    clear_redacted_secrets()
+    reset_ai_manager()
     for var in list(__import__('os').environ):
         if var.startswith('AI_') or var.startswith('OLLAMA') or var.startswith('GEMINI') or var == 'ARCH_BANTER_LLM':
             monkeypatch.delenv(var, raising=False)
     monkeypatch.delenv('DOPPLER_TOKEN', raising=False)
     yield monkeypatch
+    reset_ai_manager()
+    clear_redacted_secrets()
 
 
 # -- config -----------------------------------------------------------------
@@ -357,3 +363,97 @@ def test_second_stage_values_beat_the_defaults_when_it_has_its_own_host():
                    AI_MODERATION_SECOND_NUM_CTX='16384', AI_MODERATION_SECOND_KEEP_ALIVE='2h',
                    AI_DEFAULT_NUM_CTX='12288', AI_DEFAULT_KEEP_ALIVE='10m')
     assert route == {'host': HOST_A, 'num_ctx': 16384, 'keep_alive': '2h'}
+
+
+# -- events local-only policy & AIManager.generate_remote -------------------
+
+def test_events_feature_is_known_and_local_only():
+    assert 'events' in ai_config.KNOWN_FEATURES
+    assert 'events' in ai_config.LOCAL_ONLY_FEATURES
+    settings = _ai_settings(
+        AI_ENABLED='true',
+        AI_EVENTS_ENABLED='true',
+        AI_GEMINI_FALLBACK='true',
+        AI_EVENTS_GEMINI_FALLBACK='true',
+    )
+    cfg = ai_config.get_feature_config('events', settings)
+    assert cfg.enabled is True
+    assert cfg.gemini_fallback is False
+    # Case/whitespace normalization keeps local-only enforced.
+    assert ai_config.get_feature_config('EVENTS', settings).gemini_fallback is False
+    assert ai_config.get_feature_config(' Moderation ', settings).gemini_fallback is False
+
+
+async def test_generate_remote_refuses_local_only_and_unlisted_features():
+    settings = _ai_settings(GEMINI_API_KEYS='remote-key-guard-0001')
+    manager = AIManager(settings)
+    for bad in ('moderation', 'MODERATION', ' Moderation ', 'events', 'EVENTS'):
+        with pytest.raises(ValueError, match='local-only'):
+            await manager.generate_remote('member text', feature=bad)
+    for unlisted in ('roasting', 'unknown', ''):
+        with pytest.raises(ValueError, match='not permitted'):
+            await manager.generate_remote('text', feature=unlisted)
+    # Positional footgun: passing a local-only feature name as the first arg must fail closed.
+    with pytest.raises(ValueError, match='local-only'):
+        await manager.generate_remote('events', 'member submitted text')
+    with pytest.raises(ValueError, match='local-only'):
+        await manager.generate_remote('moderation', 'member message')
+
+
+async def test_get_ai_manager_auto_attaches_database_and_handles_concurrent_attach(tmp_data_dir):
+    database.reset_database()
+    try:
+        settings = _ai_settings(GEMINI_API_KEYS='remote-key-persist-01')
+        m1, m2 = await asyncio.gather(
+            get_ai_manager(settings),
+            get_ai_manager(settings),
+        )
+        assert m1 is m2
+        assert m1.keypool.has_database is True
+
+        lease = await m1.keypool.acquire()
+        await m1.keypool.record_success(lease.key_id)
+
+        # Resetting the manager singleton simulates a process restart; SQLite keeps usage.
+        reset_ai_manager()
+        m3 = await get_ai_manager(settings)
+        summary = await m3.keypool.status_summary()
+        assert summary[0]['requests'] == 1
+    finally:
+        db = await database.get_database()
+        await db.close()
+        database.reset_database()
+
+
+async def test_generate_remote_calls_gemini_directly_even_when_ai_enabled_is_false():
+    settings = _ai_settings(AI_ENABLED='false', GEMINI_API_KEYS='remote-key-direct-001')
+    manager = AIManager(settings)
+    seen = []
+
+    async def fake_generate(**kwargs):
+        seen.append(kwargs)
+        return '[{"title": "BSides"}]'
+
+    manager._gemini.generate = fake_generate
+    out = await manager.generate_remote(
+        'public conference page',
+        system_prompt='extract json',
+        temperature=0.1,
+        max_tokens=1024,
+        timeout=25.0,
+    )
+    assert out == '[{"title": "BSides"}]'
+    assert seen == [{
+        'model': None,
+        'prompt': 'public conference page',
+        'system_prompt': 'extract json',
+        'temperature': 0.1,
+        'max_tokens': 1024,
+        'timeout': 25.0,
+    }]
+    assert manager.status()['gemini_pool_size'] == 1
+
+
+async def test_generate_remote_returns_none_when_no_keys_configured():
+    manager = AIManager(_ai_settings())
+    assert await manager.generate_remote('public page') is None

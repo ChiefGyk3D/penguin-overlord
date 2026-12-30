@@ -1,0 +1,38 @@
+{
+  "source_key": "infosecmap",
+  "today": "2027-01-15",
+  "content_type": "text/html; charset=utf-8",
+  "html": "<!doctype html><html><head><title>InfoSec Map</title><script type=\"application/ld+json\">[{\"@context\":\"https://schema.org\",\"@type\":\"Event\",\"name\":\"Hackers Teaching Hackers 2027\",\"startDate\":\"2027-09-18\",\"endDate\":\"2027-09-19\",\"url\":\"https://hthackers.com\",\"location\":{\"@type\":\"Place\",\"address\":{\"@type\":\"PostalAddress\",\"addressLocality\":\"Columbus\",\"addressRegion\":\"OH\",\"addressCountry\":\"US\"}}},{\"@context\":\"https://schema.org\",\"@type\":\"Event\",\"name\":\"EuroSec 2027\",\"startDate\":\"2027-05-10\",\"endDate\":\"2027-05-11\",\"url\":\"https://eurosec.example.eu\",\"location\":{\"@type\":\"Place\",\"address\":{\"@type\":\"PostalAddress\",\"addressLocality\":\"Berlin\",\"addressCountry\":\"DE\"}}}]</script></head><body><div class=\"event-card\"><a href=\"https://queencitycon.org/\">Queen City Con 2027</a> | April 16-17, 2027 | Cincinnati, OH</div><div class=\"event-card\"><a href=\"https://secto.example.ca\">SecTor 2027</a> | Oct 19-21, 2027 | Toronto, ON, Canada</div></body></html>",
+  "expected": [
+    {
+      "title": "Hackers Teaching Hackers 2027",
+      "start_date": "2027-09-18",
+      "end_date": "2027-09-19",
+      "city": "Columbus",
+      "region_code": "US-OH",
+      "country_code": "US",
+      "url": "https://hthackers.com",
+      "topic": "cyber"
+    },
+    {
+      "title": "Queen City Con 2027",
+      "start_date": "2027-04-16",
+      "end_date": "2027-04-17",
+      "city": "Cincinnati",
+      "region_code": "US-OH",
+      "country_code": "US",
+      "url": "https://queencitycon.org/",
+      "topic": "cyber"
+    },
+    {
+      "title": "SecTor 2027",
+      "start_date": "2027-10-19",
+      "end_date": "2027-10-21",
+      "city": "Toronto",
+      "region_code": "CA-ON",
+      "country_code": "CA",
+      "url": "https://secto.example.ca",
+      "topic": "cyber"
+    }
+  ]
+}

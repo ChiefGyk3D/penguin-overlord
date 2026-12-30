@@ -1,6 +1,6 @@
 # Roast data
 
-The Arch and NixOS roasts used to repeat themselves: one fixed list of
+The Arch, NixOS, and Omarchy roasts used to repeat themselves: one fixed list of
 stereotypes in a prompt written in Python, no memory of recent output, and
 one format. The wording now lives in data files so it can be replaced
 without a code change, and the code rotates and de-duplicates it.
@@ -11,12 +11,15 @@ Ollama still writes every AI roast. The data files only steer it.
 
 | File | Purpose |
 |---|---|
-| `penguin-overlord/ai/features/roast_data/arch.json` | Arch prompt, angles, formats, fallback jokes, house jokes |
-| `penguin-overlord/ai/features/roast_data/nix.json` | The same for NixOS (no house jokes) |
+| `penguin-overlord/ai/features/roast_data/arch.json` | Arch prompt, angles, formats, fallback jokes, house jokes, rare fallbacks |
+| `penguin-overlord/ai/features/roast_data/nix.json` | NixOS prompt, angles, formats, fallback jokes, rare fallbacks (no house jokes) |
+| `penguin-overlord/ai/features/roast_data/omarchy.json` | Omarchy prompt, angles, formats, fallback jokes, house jokes, rare fallbacks |
 
-The static fallback banks (`ARCH_JOKES`, `NIX_JOKES`, `HOUSE_JOKES` on the
-`ArchBanter` cog) are derived from these files, so the `arch_banter_stats`
-count and the no-repeat pick logic keep working unchanged.
+The static fallback banks (`ARCH_JOKES`, `NIX_JOKES`, `OMARCHY_JOKES`,
+`HOUSE_JOKES`, `OMARCHY_HOUSE_JOKES`, `ARCH_RARE_FALLBACKS`,
+`NIX_RARE_FALLBACKS`, `OMARCHY_RARE_FALLBACKS` on the `ArchBanter` cog) are
+derived from these files, so the `arch_banter_stats` count and the no-repeat
+pick logic keep working unchanged.
 
 ## Schema (version 1)
 
@@ -36,13 +39,15 @@ entries and files over 256 KiB are rejected with a clear error.
 | `exemplars` | list of strings | no | If non-empty, a few are injected per call as few-shot examples. |
 | `banned_phrases` | list of strings | no | Output containing one (case-insensitive) is rejected. |
 | `fallback_jokes` | list of strings | yes | The static bank used when AI is off or fails. Non-empty, up to 500. |
-| `house_jokes` | object | no | `{"chance": 0.12, "jokes": [...]}`. Arch only today. Chance is 0 to 1. |
+| `house_jokes` | object | no | `{"chance": 0.12, "jokes": [...]}`. Arch and Omarchy today. Chance is 0 to 1. |
+| `rare_fallbacks` | list of strings | no | Optional rare spawn lines fired verbatim (~5% chance) without LLM truncation. Up to 50 entries, 400 chars max per entry. |
 
 Each `formats` entry is `{"name": ..., "instruction": ..., "max_length": ...}`.
 `instruction` is text added to the prompt for that format (empty is fine).
 `max_length` is optional and overrides the top-level limit for that format.
-The shipped files have one format, `one-liner`, so behaviour is unchanged
-until more are added.
+The shipped files define six formats (`one-liner`, `dry-diagnosis`,
+`patch-notes`, `mock-sympathy`, `support-ticket`, `overheard`) with
+per-format `max_length` overrides.
 
 ### Placeholders in `system_prompt`
 
@@ -66,8 +71,8 @@ Model output containing an em dash is rejected.
 
 ## Operator override directory
 
-Set `ARCH_BANTER_DATA_DIR` to a directory containing `arch.json` and/or
-`nix.json`. A valid file there replaces the shipped file wholesale (no
+Set `ARCH_BANTER_DATA_DIR` to a directory containing `arch.json`, `nix.json`,
+and/or `omarchy.json`. A valid file there replaces the shipped file wholesale (no
 merging). If it is missing, the shipped file is used silently. If it is
 invalid, a warning naming the file and the problem is logged and the shipped
 file is used. File contents are never logged.
@@ -95,9 +100,34 @@ Per roast, in code:
    at 1.3). If the retry is rejected too, the roast is `None` and the cog
    posts a fallback joke.
 
-Other knobs: `ARCH_BANTER_TEMPERATURE` (default 0.85) and
-`ARCH_BANTER_MAX_TOKENS` (default 80). Each ring is per distro and lives in
-memory only.
+Other knobs: `ARCH_BANTER_TEMPERATURE` (default 0.85),
+`ARCH_BANTER_MAX_TOKENS` (default 110), `ARCH_BANTER_COOLDOWN_SECONDS`
+(default `180`, applied per `(user_id, distro)` so triggering one distro does
+not mute another), and `ARCH_BANTER_STATIC_CHANCE` (default `0.35`, range
+`0.0` to `1.0`, chance to serve a non-recent curated static roast when
+`ARCH_BANTER_LLM=true` instead of calling the model). Each ring is per distro
+and lives in memory only.
+
+## Room-aware context and reply-to-bot comebacks
+
+`ArchBanter` keeps a bounded per-channel in-memory ring of the last 8
+non-empty messages (5-minute max age, capped at 256 active channels). Entries
+store relative age, sanitized display name (max 64 chars), `[bot]` tag for
+bot messages, and sanitized text (max 180 chars) with `@mentions` resolved
+and regex PII redacted. Before calling `ArchRoaster`, the cog snapshots up to
+the last 6 fresh lines (always excluding the triggering message) and filters
+prompt-injection and LLM turn-delimiter tokens so the model can riff on the
+live room without being steered.
+
+When a human replies directly to a recent tracked roast message from the bot
+(tracked up to 200 entries with a 15-minute TTL, same channel only), the cog
+can fire one short, room-aware comeback (never tracking the comeback itself,
+so max 1 volley and zero loops). Comebacks enforce the operator blocklist
+fail-closed and are gated by:
+
+- `ARCH_BANTER_COMEBACK_CHANCE` (default `0.35`, range `0.0` to `1.0`)
+- `ARCH_BANTER_COMEBACK_USER_COOLDOWN_SECONDS` (default `300`, range `0` to `86400`)
+- `ARCH_BANTER_COMEBACK_CHANNEL_COOLDOWN_SECONDS` (default `60`, range `0` to `86400`)
 
 Context cost: the avoid block adds up to about a dozen short lines to the
 system prompt, which fits a small context.

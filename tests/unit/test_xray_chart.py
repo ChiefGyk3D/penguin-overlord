@@ -490,3 +490,69 @@ async def test_plot_xray_flux_filters_corrupt_timestamp_outliers():
     assert all(ts.year >= now.year - 1 for ts in captured_timestamps)
     width, height, *_ = _parse_png(buf.getvalue())
     assert (width, height) == (1200, 600)
+
+
+async def test_plot_xray_flux_skips_malformed_time_tag_and_non_dict_entries():
+    """Regression test: non-string time_tag and non-dict rows must not abort chart generation."""
+    import utils.solar_embed as se
+
+    now = datetime.now(timezone.utc).replace(microsecond=0)
+    t1 = (now - timedelta(hours=2)).strftime("%Y-%m-%dT%H:%M:%SZ")
+    t2 = (now - timedelta(hours=1)).strftime("%Y-%m-%dT%H:%M:%SZ")
+    payload = [
+        None,
+        42,
+        "corrupt-row",
+        ["unexpected-list"],
+        {"time_tag": None, "flux": 1e-5, "energy": "0.1-0.8nm"},
+        {"time_tag": 12345, "flux": 1e-5, "energy": "0.1-0.8nm"},
+        {"time_tag": ["bad"], "flux": 1e-5, "energy": "0.1-0.8nm"},
+        {"time_tag": {"nested": "bad"}, "flux": 1e-5, "energy": "0.1-0.8nm"},
+        {"time_tag": "", "flux": 1e-5, "energy": "0.1-0.8nm"},
+        {"time_tag": "not-a-timestamp", "flux": 1e-5, "energy": "0.1-0.8nm"},
+        {"time_tag": t1, "flux": True, "energy": "0.1-0.8nm"},
+        {"time_tag": t1, "flux": 1e-5, "energy": None},
+        {"time_tag": t1, "flux": 2e-6, "energy": "0.1-0.8nm"},
+        {"time_tag": t2, "flux": 4e-6, "energy": "0.1-0.8nm"},
+        {"time_tag": t2, "flux": 5e-7, "energy": "0.05-0.4nm"},
+    ]
+
+    class _FakeResp:
+        status = 200
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *args):
+            return False
+
+        async def json(self):
+            return payload
+
+    class _FakeSession:
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *args):
+            return False
+
+        def get(self, _url):
+            return _FakeResp()
+
+    captured_timestamps = []
+    real_render = se.render_xray_chart
+
+    def _spy_render(timestamps, flux_short, flux_long, period_file):
+        captured_timestamps.extend(timestamps)
+        return real_render(timestamps, flux_short, flux_long, period_file)
+
+    with (
+        patch.object(se, "client_session", return_value=_FakeSession()),
+        patch.object(se, "render_xray_chart", side_effect=_spy_render),
+    ):
+        buf = await se.plot_xray_flux("6h")
+
+    assert buf is not None
+    assert len(captured_timestamps) == 2
+    width, height, *_ = _parse_png(buf.getvalue())
+    assert (width, height) == (1200, 600)

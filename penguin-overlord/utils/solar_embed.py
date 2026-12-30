@@ -182,7 +182,7 @@ async def plot_xray_flux(period: str = '6h') -> io.BytesIO:
                 
                 data = await resp.json()
         
-        if not data:
+        if not isinstance(data, list) or not data:
             logger.error("No GOES X-ray data received")
             return None
         
@@ -195,8 +195,13 @@ async def plot_xray_flux(period: str = '6h') -> io.BytesIO:
         data_dict = {}  # {timestamp: {'short': flux, 'long': flux}}
         
         for entry in data:
+            if not isinstance(entry, dict):
+                logger.warning("Skipping non-dict GOES entry")
+                continue
             try:
-                time_tag = entry.get('time_tag', '')
+                time_tag = entry.get('time_tag')
+                if not isinstance(time_tag, str) or not time_tag:
+                    continue
                 dt = datetime.fromisoformat(time_tag.replace('Z', '+00:00'))
                 if dt.tzinfo is None:
                     dt = dt.replace(tzinfo=timezone.utc)
@@ -204,8 +209,13 @@ async def plot_xray_flux(period: str = '6h') -> io.BytesIO:
                     dt = dt.astimezone(timezone.utc)
                 if dt < min_valid_dt or dt > max_valid_dt:
                     continue
-                flux = float(entry.get('flux', 0))
+                raw_flux = entry.get('flux', 0)
+                if isinstance(raw_flux, bool):
+                    continue
+                flux = float(raw_flux)
                 energy = entry.get('energy', '')  # String like "0.05-0.4nm" or "0.1-0.8nm"
+                if not isinstance(energy, str):
+                    continue
                 
                 if not math.isfinite(flux) or flux <= 0:
                     continue
@@ -220,7 +230,7 @@ async def plot_xray_flux(period: str = '6h') -> io.BytesIO:
                 elif '0.1-0.8' in energy:
                     data_dict[dt]['long'] = flux
                     
-            except (ValueError, KeyError, TypeError, OverflowError) as e:
+            except (ValueError, KeyError, TypeError, OverflowError, AttributeError) as e:
                 logger.warning(f"Skipping invalid entry: {e}")
                 continue
         

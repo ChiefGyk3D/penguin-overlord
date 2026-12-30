@@ -10,12 +10,19 @@ records, a level that silently ignores the environment, and a file handler
 that grows without bound.
 """
 
+import io
 import logging
 import logging.handlers
 
 import pytest
 
-from utils.logging_setup import configure_logging, describe_logging
+from utils.logging_setup import (
+    SecretRedactionFilter,
+    clear_redacted_secrets,
+    configure_logging,
+    describe_logging,
+    register_redacted_secret,
+)
 
 
 @pytest.fixture(autouse=True)
@@ -135,3 +142,123 @@ def test_describe_logging_names_the_sinks(monkeypatch, tmp_path):
     assert 'level=INFO' in summary
     assert 'stdout' in summary
     assert 'rotate 5MB x4' in summary
+
+
+# -- SecretRedactionFilter --------------------------------------------------
+
+def test_redaction_filter_scrubs_msg_args_and_tracebacks(monkeypatch, tmp_path):
+    clear_redacted_secrets()
+    try:
+        dummy_value = 'dummy-redaction-sample-999'
+        placeholder = '[API_KEY:deadbeef]'
+        assert register_redacted_secret(dummy_value, placeholder) is True
+        # Short strings (< 8 chars) are refused so normal words are never scrubbed.
+        assert register_redacted_secret('short77', '[API_KEY:nope]') is False
+
+        log_path = tmp_path / 'redacted.log'
+        monkeypatch.setenv('LOG_FILE', str(log_path))
+        logger = configure_logging('test.redaction', level=logging.DEBUG)
+
+        # Attach a StringIO stream handler with the filter to capture stream output too.
+        buf = io.StringIO()
+        stream_handlers = [
+            h for h in _owned(logging.getLogger())
+            if isinstance(h, logging.StreamHandler)
+            and not isinstance(h, logging.handlers.RotatingFileHandler)
+        ]
+        assert len(stream_handlers) == 1
+        stream_handlers[0].stream = buf
+
+        # Direct string message
+        logger.error('direct sample: %s', dummy_value)
+        # Pre-formatted string message
+        logger.error(f'inline sample: {dummy_value}')
+        # %-style args (tuple)
+        logger.warning('arg sample: %s count=%d', dummy_value, 42)
+        # %-style mapping args
+        logger.info('mapping sample: %(k)s', {'k': dummy_value})
+        # Non-string object msg (exception passed directly)
+        logger.error(RuntimeError(f'obj sample {dummy_value}'))
+        # Exception traceback containing the dummy value
+        try:
+            raise ValueError(f'boom with {dummy_value}')
+        except ValueError:
+            logger.exception('request failed')
+
+        for handler in _owned(logging.getLogger()):
+            handler.flush()
+
+        file_text = log_path.read_text(encoding='utf-8')
+        stream_text = buf.getvalue()
+        for output in (file_text, stream_text):
+            assert dummy_value not in output
+            assert output.count(placeholder) >= 6
+            assert 'short77' not in output
+    finally:
+        clear_redacted_secrets()
+
+
+def test_redaction_filter_handles_malformed_format_args_and_non_strings():
+    clear_redacted_secrets()
+    try:
+        secret = 'another-secret-value-1234'
+        register_redacted_secret(secret, '[API_KEY:12345678]')
+        flt = SecretRedactionFilter()
+
+        # Mismatched format string + args (including non-string Exception objects) must scrub safely.
+        weird = logging.LogRecord(
+            'test', logging.ERROR, __file__, 1, 'bad %d %s',
+            (secret, ValueError(f'inner {secret}'), {'nested': secret}, object()), None
+        )
+        assert flt.filter(weird) is True
+        assert secret not in repr(weird.args)
+
+        # Non-string record.msg paired with mismatched args (raises TypeError in getMessage()).
+        weird_msg = logging.LogRecord(
+            'test', logging.ERROR, __file__, 1, RuntimeError(f'msg {secret}'), ('extra',), None
+        )
+        assert flt.filter(weird_msg) is True
+        assert secret not in repr(weird_msg.msg)
+
+        # Unreferenced mapping keys in record.args are scrubbed even when formatted output is clean.
+        unreferenced = logging.LogRecord(
+            'test', logging.INFO, __file__, 1, 'ok %(safe)s',
+            {'safe': 'hello', 'hidden': secret}, None
+        )
+        assert flt.filter(unreferenced) is True
+        assert secret not in repr(unreferenced.args)
+
+        # Pre-populated exc_text alongside exc_info clears exc_info when secret is present.
+        try:
+            raise ValueError(f'exc {secret}')
+        except ValueError:
+            import sys
+            exc_info = sys.exc_info()
+        with_both = logging.LogRecord(
+            'test', logging.ERROR, __file__, 1, 'ok', (), exc_info
+        )
+        with_both.exc_text = f'Traceback: {secret}'
+        with_both.stack_info = f'Stack: {secret}'
+        assert flt.filter(with_both) is True
+        assert secret not in with_both.exc_text
+        assert secret not in with_both.stack_info
+        assert with_both.exc_info is None
+        assert '[API_KEY:12345678]' in with_both.exc_text
+        assert '[API_KEY:12345678]' in with_both.stack_info
+
+        # URL-encoded variant and literal % across two filter passes stay safe.
+        special_secret = 'key+with/chars=999'
+        register_redacted_secret(special_secret, '[API_KEY:87654321]')
+        pct_rec = logging.LogRecord(
+            'test', logging.WARNING, __file__, 1,
+            '100%% leak %s and key%2Bwith%2Fchars%3D999', (special_secret,), None
+        )
+        assert flt.filter(pct_rec) is True
+        assert flt.filter(pct_rec) is True  # idempotent second handler pass
+        msg = pct_rec.getMessage()
+        assert special_secret not in msg
+        assert 'key%2Bwith' not in msg
+        assert msg.count('[API_KEY:87654321]') == 2
+        assert '100%' in msg
+    finally:
+        clear_redacted_secrets()

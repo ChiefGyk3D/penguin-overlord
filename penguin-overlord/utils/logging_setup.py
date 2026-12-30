@@ -23,9 +23,13 @@ Never both by accident: a file handler is added only when `LOG_FILE` is
 set, and stdout logging always stays on so `docker logs` is never empty.
 """
 
+from collections.abc import Mapping
 import logging
 import logging.handlers
 from pathlib import Path
+import threading
+import traceback
+from urllib.parse import quote
 
 from utils.config import LoggingConfig, load_logging_config
 
@@ -49,6 +53,144 @@ _DATEFMT = '%Y-%m-%d %H:%M:%S'
 # Marks the handlers this module owns, so repeat calls replace their own
 # work instead of stacking duplicates on top of it.
 _OWNED = '_penguin_logging'
+
+# Minimum secret length registered for redaction so short tokens or common
+# words can never corrupt ordinary log output.
+MIN_REDACTED_SECRET_LEN = 8
+
+_redaction_lock = threading.Lock()
+_redacted_secrets: dict[str, str] = {}
+_redacted_pairs: tuple[tuple[str, str], ...] = ()
+
+
+def _rebuild_redacted_pairs_unlocked() -> None:
+    global _redacted_pairs
+    _redacted_pairs = tuple(
+        sorted(_redacted_secrets.items(), key=lambda kv: len(kv[0]), reverse=True)
+    )
+
+
+def register_redacted_secret(secret: str, placeholder: str) -> bool:
+    """Register a secret string to be scrubbed from all log output.
+
+    Thread-safe. Ignores non-strings and values shorter than
+    MIN_REDACTED_SECRET_LEN. Also registers a URL-encoded copy when encoding
+    changes the string, so query-string or header leaks are still redacted.
+    """
+    if not isinstance(secret, str) or not isinstance(placeholder, str):
+        return False
+    if len(secret) < MIN_REDACTED_SECRET_LEN or not placeholder:
+        return False
+    encoded = quote(secret, safe='')
+    with _redaction_lock:
+        _redacted_secrets[secret] = placeholder
+        if encoded != secret and len(encoded) >= MIN_REDACTED_SECRET_LEN:
+            _redacted_secrets[encoded] = placeholder
+        _rebuild_redacted_pairs_unlocked()
+    return True
+
+
+def clear_redacted_secrets() -> None:
+    """Clear all registered redaction secrets (primarily for tests)."""
+    with _redaction_lock:
+        _redacted_secrets.clear()
+        _rebuild_redacted_pairs_unlocked()
+
+
+def _scrub_text(text: str, pairs: tuple[tuple[str, str], ...]) -> str:
+    for secret, placeholder in pairs:
+        if secret in text:
+            text = text.replace(secret, placeholder)
+    return text
+
+
+def _contains_any_secret(text: str, pairs: tuple[tuple[str, str], ...]) -> bool:
+    return any(secret in text for secret, _ in pairs)
+
+
+def _scrub_obj(obj, pairs: tuple[tuple[str, str], ...]):
+    if isinstance(obj, str):
+        return _scrub_text(obj, pairs)
+    if isinstance(obj, tuple):
+        return tuple(_scrub_obj(item, pairs) for item in obj)
+    if isinstance(obj, list):
+        return [_scrub_obj(item, pairs) for item in obj]
+    if isinstance(obj, Mapping):
+        return {
+            _scrub_obj(k, pairs): _scrub_obj(v, pairs)
+            for k, v in obj.items()
+        }
+    try:
+        as_str = str(obj)
+    except Exception:
+        as_str = ''
+    if as_str and _contains_any_secret(as_str, pairs):
+        return _scrub_text(as_str, pairs)
+    try:
+        as_repr = repr(obj)
+    except Exception:
+        as_repr = ''
+    if as_repr and _contains_any_secret(as_repr, pairs):
+        return _scrub_text(as_repr, pairs)
+    return obj
+
+
+class SecretRedactionFilter(logging.Filter):
+    """Thread-safe logging filter that scrubs registered secrets in place."""
+
+    def filter(self, record: logging.LogRecord) -> bool:
+        with _redaction_lock:
+            pairs = _redacted_pairs
+        if not pairs:
+            return True
+
+        try:
+            formatted = record.getMessage()
+        except Exception:
+            record.msg = _scrub_obj(record.msg, pairs)
+            if record.args:
+                record.args = _scrub_obj(record.args, pairs)
+        else:
+            scrubbed = _scrub_text(formatted, pairs)
+            if scrubbed != formatted:
+                record.msg = scrubbed
+                record.args = None
+            elif isinstance(record.args, Mapping):
+                # Scrub unreferenced mapping entries so structured handlers cannot leak them.
+                record.args = _scrub_obj(record.args, pairs)
+
+        has_exc_info = (
+            isinstance(record.exc_info, tuple)
+            and len(record.exc_info) == 3
+            and record.exc_info[0] is not None
+        )
+        if isinstance(record.exc_text, str) and record.exc_text:
+            scrubbed_exc_text = _scrub_text(record.exc_text, pairs)
+            if scrubbed_exc_text != record.exc_text:
+                record.exc_text = scrubbed_exc_text
+                record.exc_info = None
+            elif has_exc_info:
+                try:
+                    raw_exc = ''.join(traceback.format_exception(*record.exc_info))
+                except Exception:
+                    raw_exc = ''
+                if raw_exc and _contains_any_secret(raw_exc, pairs):
+                    record.exc_info = None
+        elif has_exc_info:
+            try:
+                formatted_exc = ''.join(traceback.format_exception(*record.exc_info)).rstrip('\n')
+            except Exception:
+                formatted_exc = None
+            if formatted_exc:
+                scrubbed_exc = _scrub_text(formatted_exc, pairs)
+                if scrubbed_exc != formatted_exc:
+                    record.exc_text = scrubbed_exc
+                    record.exc_info = None
+
+        if isinstance(record.stack_info, str) and record.stack_info:
+            record.stack_info = _scrub_text(record.stack_info, pairs)
+
+        return True
 
 def configure_logging(component: str = 'penguin', *, level: int = None,
                       settings: LoggingConfig = None) -> logging.Logger:
@@ -78,9 +220,11 @@ def configure_logging(component: str = 'penguin', *, level: int = None,
 
     root.setLevel(level if level is not None else settings.level)
     formatter = logging.Formatter(_FORMAT, datefmt=_DATEFMT)
+    redactor = SecretRedactionFilter()
 
     stream = logging.StreamHandler()
     stream.setFormatter(formatter)
+    stream.addFilter(redactor)
     setattr(stream, _OWNED, True)
     root.addHandler(stream)
 
@@ -95,6 +239,7 @@ def configure_logging(component: str = 'penguin', *, level: int = None,
                 encoding='utf-8',
             )
             file_handler.setFormatter(formatter)
+            file_handler.addFilter(redactor)
             setattr(file_handler, _OWNED, True)
             root.addHandler(file_handler)
         except OSError as e:

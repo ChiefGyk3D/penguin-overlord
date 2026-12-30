@@ -33,6 +33,7 @@ import argparse
 from collections import Counter
 from dataclasses import dataclass
 import fcntl
+import ipaddress
 import json
 import math
 import os
@@ -86,6 +87,16 @@ _CONTROL_CHAR_RE = re.compile(r"[\x00-\x1f\x7f]")
 _SAFE_LABEL_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:/-]{0,99}$")
 _SAFE_TASK_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._/-]{0,63}$")
 _SAFE_CALL_ID_RE = re.compile(r"^[A-Za-z0-9._-]{1,64}$")
+_SAFE_CATEGORY_RE = re.compile(r"^[a-z0-9_.-]{1,64}$")
+_LOCAL_URL_RE = re.compile(r"^(https?)://(\[[0-9a-fA-F:%]+\]|[^/:?#@]+)(?::(\d{1,5}))?/?$")
+_HOST_LABEL_RE = re.compile(r"^[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?$")
+_LOCAL_HOST_SUFFIXES = (".local", ".lan", ".internal", ".home.arpa")
+_LOCAL_NETWORKS = tuple(
+    map(
+        ipaddress.ip_network,
+        ("10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", "fc00::/7"),
+    )
+)
 
 # Explicit allow-list of non-secret base and llm-local config variables.
 # Wildcard prefixes like LLM_LOCAL_* are intentionally disallowed so any
@@ -208,6 +219,8 @@ def normalize_row(raw: dict[str, object], index: int) -> dict[str, object]:
         orig_cat_str = "unknown"
     elif isinstance(orig_cat, str) and orig_cat.strip():
         orig_cat_str = orig_cat.strip().lower()
+        if not _SAFE_CATEGORY_RE.fullmatch(orig_cat_str):
+            raise InputValidationError(f"row #{row_id} has unsafe category characters")
     else:
         raise InputValidationError(f"row #{row_id} has invalid category: {orig_cat!r}")
 
@@ -216,6 +229,8 @@ def normalize_row(raw: dict[str, object], index: int) -> dict[str, object]:
         corrected_str = None
     elif isinstance(corrected, str) and corrected.strip():
         corrected_str = corrected.strip().lower()
+        if not _SAFE_CATEGORY_RE.fullmatch(corrected_str):
+            raise InputValidationError(f"row #{row_id} has unsafe corrected_category characters")
     else:
         raise InputValidationError(f"row #{row_id} has invalid corrected_category: {corrected!r}")
 
@@ -412,33 +427,28 @@ def parse_and_validate_response(
     if not isinstance(outer, dict):
         raise ResponseValidationError("top-level JSON must be an object")
 
-    call_id = None
-    observed_model = requested_model
-    if set(outer.keys()) == {"call_id", "model", "response"}:
-        raw_cid = outer["call_id"]
-        if raw_cid is not None:
-            if not isinstance(raw_cid, str) or not _SAFE_CALL_ID_RE.fullmatch(raw_cid):
-                raise ResponseValidationError("envelope call_id contains invalid characters")
-            call_id = raw_cid
+    if set(outer.keys()) != {"call_id", "model", "response"}:
+        raise ResponseValidationError("expected llm-local --envelope JSON with keys call_id, model, response")
 
-        raw_model = outer["model"]
-        if not isinstance(raw_model, str) or not _SAFE_LABEL_RE.fullmatch(raw_model):
-            raise ResponseValidationError("envelope model contains invalid characters")
-        if raw_model != requested_model:
-            raise ResponseValidationError(f"envelope model mismatch (expected={requested_model!r}, got={raw_model!r})")
-        observed_model = raw_model
+    raw_cid = outer["call_id"]
+    if not isinstance(raw_cid, str) or not _SAFE_CALL_ID_RE.fullmatch(raw_cid):
+        raise ResponseValidationError("envelope call_id must be a valid non-empty identifier")
+    call_id = raw_cid
 
-        inner_raw = outer["response"]
-        if not isinstance(inner_raw, str):
-            raise ResponseValidationError("envelope response field is not a string")
-        try:
-            payload = loads_strict_json(inner_raw)
-        except ValueError as exc:
-            raise ResponseValidationError(f"invalid JSON inside envelope: {exc}") from exc
-    else:
-        if not _SAFE_LABEL_RE.fullmatch(requested_model):
-            raise ResponseValidationError("requested model contains invalid characters")
-        payload = outer
+    raw_model = outer["model"]
+    if not isinstance(raw_model, str) or not _SAFE_LABEL_RE.fullmatch(raw_model):
+        raise ResponseValidationError("envelope model contains invalid characters")
+    if raw_model != requested_model:
+        raise ResponseValidationError(f"envelope model mismatch (expected={requested_model!r}, got={raw_model!r})")
+    observed_model = raw_model
+
+    inner_raw = outer["response"]
+    if not isinstance(inner_raw, str):
+        raise ResponseValidationError("envelope response field is not a string")
+    try:
+        payload = loads_strict_json(inner_raw)
+    except ValueError as exc:
+        raise ResponseValidationError(f"invalid JSON inside envelope: {exc}") from exc
 
     if not isinstance(payload, dict):
         raise ResponseValidationError("classification payload must be a JSON object")
@@ -491,9 +501,45 @@ def parse_and_validate_response(
     }
 
 
+def validate_local_url(url: str) -> str:
+    """Enforce that LLM_LOCAL_URL points only to a loopback, private IP, or local host."""
+    if not isinstance(url, str) or not url or len(url) > 300:
+        raise InputValidationError("LLM_LOCAL_URL must be a non-empty local URL")
+    match = _LOCAL_URL_RE.fullmatch(url.strip())
+    if not match:
+        raise InputValidationError("LLM_LOCAL_URL must be http(s)://host[:port] with no userinfo, path, or query")
+    host = match.group(2)
+    port_str = match.group(3)
+    if port_str is not None:
+        port = int(port_str)
+        if port < 1 or port > 65535:
+            raise InputValidationError("LLM_LOCAL_URL port must be 1..65535")
+    bare_host = host[1:-1] if host.startswith("[") and host.endswith("]") else host
+    try:
+        ip = ipaddress.ip_address(bare_host.split("%")[0])
+    except ValueError:
+        low = bare_host.lower()
+        labels = low.split(".")
+        is_local_name = all(_HOST_LABEL_RE.fullmatch(lbl) for lbl in labels) and (
+            len(labels) == 1 or low.endswith(_LOCAL_HOST_SUFFIXES)
+        )
+        if not is_local_name:
+            raise InputValidationError(
+                "LLM_LOCAL_URL must target a loopback/private IP or local hostname (bare, .local, .lan, .internal, .home.arpa)"
+            )
+    else:
+        is_local_ip = ip.is_loopback or ip.is_link_local or any(ip in net for net in _LOCAL_NETWORKS)
+        if not is_local_ip:
+            raise InputValidationError("LLM_LOCAL_URL IP address must be loopback, link-local, or private RFC1918/ULA")
+    return url.strip().rstrip("/")
+
+
 def _sanitized_env() -> dict[str, str]:
-    """Allow-listed environment for llm-local; never leaks unrelated tokens."""
-    return {key: value for key, value in os.environ.items() if key in _ENV_ALLOW_EXACT}
+    """Allow-listed environment for llm-local; enforces local-only LLM_LOCAL_URL."""
+    env = {key: value for key, value in os.environ.items() if key in _ENV_ALLOW_EXACT}
+    if "LLM_LOCAL_URL" in env:
+        env["LLM_LOCAL_URL"] = validate_local_url(env["LLM_LOCAL_URL"])
+    return env
 
 
 def resolve_llm_local_binary(binary: str = "llm-local") -> str:
@@ -1430,7 +1476,7 @@ def main(argv: list[str] | None = None, runner=None) -> int:
                     wait_seconds=args.wait,
                     call_timeout=args.timeout,
                 )
-            except FileNotFoundError as exc:
+            except (FileNotFoundError, InputValidationError) as exc:
                 print(f"error: {exc}", file=sys.stderr)
                 return 2
 

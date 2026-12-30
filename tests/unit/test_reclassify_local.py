@@ -172,9 +172,15 @@ def test_envelope_model_and_call_id_sanitization_and_matching(rc):
     with pytest.raises(rc.ResponseValidationError, match="call_id"):
         rc.parse_and_validate_response(bad_cid, expected_id=101, requested_model="gemma4:12b")
 
+    # Bare non-envelope JSON is rejected because --envelope is required (Daybreak R6-2)
+    bare = json.dumps(good_inner)
+    with pytest.raises(rc.ResponseValidationError, match="--envelope"):
+        rc.parse_and_validate_response(bare, expected_id=101, requested_model="gemma4:12b")
+
 
 def test_duplicate_json_keys_rejected(rc):
-    raw = '{"id": 101, "verdict": "safe", "verdict": "unsafe", "category": "safe", "reason": "dup"}'
+    inner_dup = '{"id": 101, "verdict": "safe", "verdict": "unsafe", "category": "safe", "reason": "dup"}'
+    raw = json.dumps({"call_id": "abc123", "model": "gemma4:12b", "response": inner_dup})
     with pytest.raises(rc.ResponseValidationError, match="duplicate JSON key"):
         rc.parse_and_validate_response(raw, expected_id=101, requested_model="gemma4:12b")
 
@@ -249,7 +255,7 @@ def test_per_call_random_boundary_prevents_static_delimiter_breakout(rc):
     assert seen_materials[0].count("<<<MESSAGE_END_") == 1
 
 
-def test_sanitized_env_blocks_secret_llm_local_prefix(rc, monkeypatch):
+def test_sanitized_env_blocks_secret_llm_local_prefix_and_remote_urls(rc, monkeypatch):
     monkeypatch.setenv("LLM_LOCAL_API_KEY", "super-secret-token")
     monkeypatch.setenv("LLM_LOCAL_URL", "http://127.0.0.1:11434")
     monkeypatch.setenv("DISCORD_TOKEN", "bot-secret")
@@ -257,6 +263,22 @@ def test_sanitized_env_blocks_secret_llm_local_prefix(rc, monkeypatch):
     assert "LLM_LOCAL_API_KEY" not in env
     assert "DISCORD_TOKEN" not in env
     assert env.get("LLM_LOCAL_URL") == "http://127.0.0.1:11434"
+
+    # Remote cloud / public URL rejected before spawning llm-local (Daybreak R6-1)
+    for bad_url in (
+        "https://api.openai.com",
+        "http://8.8.8.8:11434",
+        "https://example.com/v1",
+        "http://user:pass@127.0.0.1:11434",
+    ):
+        monkeypatch.setenv("LLM_LOCAL_URL", bad_url)
+        with pytest.raises(rc.InputValidationError, match="LLM_LOCAL_URL"):
+            rc._sanitized_env()
+
+    # Private / local addresses accepted
+    for good_url in ("http://192.168.1.50:11434", "http://ollama.lan:11434", "http://localhost:11434"):
+        monkeypatch.setenv("LLM_LOCAL_URL", good_url)
+        assert rc._sanitized_env()["LLM_LOCAL_URL"] == good_url
 
 
 def test_run_bounded_subprocess_caps_stdout_and_stderr_memory(rc):
@@ -537,10 +559,12 @@ def test_non_finite_confidence_and_duplicate_ids_refused(rc, tmp_path):
     with pytest.raises(rc.InputValidationError, match="non-finite confidence"):
         rc.load_rows_from_json(huge_int_file)
 
-    # Uppercase categories are lowercased consistently
+    # Uppercase categories are lowercased consistently; control chars rejected (Daybreak R6-3)
     row = rc.normalize_row({"id": 1, "category": "Hate_Speech", "corrected_category": "Harassment"}, 0)
     assert row["original_category"] == "hate_speech"
     assert row["corrected_category"] == "harassment"
+    with pytest.raises(rc.InputValidationError, match="unsafe category"):
+        rc.normalize_row({"id": 1, "category": "spam\x1b[2J"}, 0)
 
     dup = _sample_rows()[:1] * 2
     bad = tmp_path / "dup.json"

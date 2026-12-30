@@ -1222,10 +1222,8 @@ def _make_rich_message(
 
 
 async def test_passive_context_captures_exempt_mods_and_bots_without_scanning(cog, monkeypatch):
-    import cogs.ai_moderation as module
-
     clock = [1000.0]
-    monkeypatch.setattr(module.time, 'monotonic', lambda: clock[0])
+    monkeypatch.setattr('cogs.ai_moderation.time.monotonic', lambda: clock[0])
 
     cog.ignored_roles = {PING_ROLE}
     cog.analyzer = RecordingAnalyzer(SAFE_RESULT)
@@ -1391,10 +1389,8 @@ async def test_mention_resolution_preserves_raw_content_for_regex_and_guard(cog)
 
 
 async def test_context_freshness_window_and_deeper_ring(cog, monkeypatch):
-    import cogs.ai_moderation as module
-
     clock = [2000.0]
-    monkeypatch.setattr(module.time, 'monotonic', lambda: clock[0])
+    monkeypatch.setattr('cogs.ai_moderation.time.monotonic', lambda: clock[0])
 
     cog.context_max_age = 900.0
     cog.analyzer = RecordingAnalyzer(SAFE_RESULT)
@@ -1434,10 +1430,8 @@ async def test_context_freshness_window_and_deeper_ring(cog, monkeypatch):
 
 
 async def test_reciprocity_mutual_vs_one_sided_and_pile_on(tier_cog, monkeypatch):
-    import cogs.ai_moderation as module
-
     clock = [5000.0]
-    monkeypatch.setattr(module.time, 'monotonic', lambda: clock[0])
+    monkeypatch.setattr('cogs.ai_moderation.time.monotonic', lambda: clock[0])
 
     tier_cog.analyzer = RecordingAnalyzer(SAFE_RESULT)
     tier_cog.db = FakeDB()
@@ -1536,10 +1530,8 @@ async def test_channel_topic_and_thread_title_and_confirmed_only_infraction_quer
 
 
 async def test_cold_start_backfill_runs_once_and_handles_errors(cog, monkeypatch):
-    import cogs.ai_moderation as module
-
     clock = [6000.0]
-    monkeypatch.setattr(module.time, 'monotonic', lambda: clock[0])
+    monkeypatch.setattr('cogs.ai_moderation.time.monotonic', lambda: clock[0])
 
     cog.analyzer = RecordingAnalyzer(SAFE_RESULT)
     cog.db = FakeDB()
@@ -1701,10 +1693,8 @@ async def test_mention_resolution_blocks_clean_content_injection_bypass(cog):
 
 
 async def test_one_sided_harassment_never_labeled_mutual_exchange(tier_cog, monkeypatch):
-    import cogs.ai_moderation as module
-
     clock = [7000.0]
-    monkeypatch.setattr(module.time, 'monotonic', lambda: clock[0])
+    monkeypatch.setattr('cogs.ai_moderation.time.monotonic', lambda: clock[0])
 
     tier_cog.analyzer = RecordingAnalyzer(SAFE_RESULT)
     tier_cog.db = FakeDB()
@@ -1757,10 +1747,8 @@ async def test_one_sided_harassment_never_labeled_mutual_exchange(tier_cog, monk
 
 
 async def test_passive_capture_does_not_suppress_backfill_and_skips_unwatched(cog, monkeypatch):
-    import cogs.ai_moderation as module
-
     clock = [8000.0]
-    monkeypatch.setattr(module.time, 'monotonic', lambda: clock[0])
+    monkeypatch.setattr('cogs.ai_moderation.time.monotonic', lambda: clock[0])
 
     cog.analyzer = RecordingAnalyzer(SAFE_RESULT)
     cog.db = FakeDB()
@@ -1914,10 +1902,9 @@ async def test_daybreak_regressions_cross_channel_unrelated_bot_human_and_concur
     tier_cog, monkeypatch,
 ):
     import asyncio
-    import cogs.ai_moderation as module
 
     clock = [9000.0]
-    monkeypatch.setattr(module.time, 'monotonic', lambda: clock[0])
+    monkeypatch.setattr('cogs.ai_moderation.time.monotonic', lambda: clock[0])
 
     tier_cog.analyzer = RecordingAnalyzer(SAFE_RESULT)
     tier_cog.db = FakeDB()
@@ -2033,10 +2020,9 @@ async def test_daybreak_r2_regressions_repeated_attacks_after_mention_and_evicti
     tier_cog, monkeypatch,
 ):
     import asyncio
-    import cogs.ai_moderation as module
 
     clock = [10000.0]
-    monkeypatch.setattr(module.time, 'monotonic', lambda: clock[0])
+    monkeypatch.setattr('cogs.ai_moderation.time.monotonic', lambda: clock[0])
 
     tier_cog.analyzer = RecordingAnalyzer(SAFE_RESULT)
     tier_cog.db = FakeDB()

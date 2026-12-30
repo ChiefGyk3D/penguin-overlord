@@ -425,35 +425,27 @@ class ArchBanter(commands.Cog):
         # Update cooldown tracker
         self.recent_responses[user_id] = current_time
 
+        # Fail closed before any rare/house/LLM/static roast path if the
+        # operator blocklist is configured but unreadable.
+        try:
+            extra_terms = _load_operator_blocklist()
+        except OperatorListError as err:
+            logger.error(f"Operator blocklist error in banter cog: {err}")
+            return
+
         # The house joke surfaces on its own rotation - "once in a while",
         # even when the AI path is on and would otherwise always answer.
         joke = None
         used_ai = False
-        unloaded = object()
-        extra_terms = unloaded
-
-        def _get_extra_terms():
-            nonlocal extra_terms
-            if extra_terms is unloaded:
-                try:
-                    extra_terms = _load_operator_blocklist()
-                except OperatorListError as err:
-                    logger.error(f"Operator blocklist error in banter cog: {err}")
-                    extra_terms = None
-            return extra_terms
 
         # Rare spawns fire verbatim on a low chance (without LLM truncation),
         # falling through cleanly when absent (e.g. arch.json / nix.json).
         rare_fallbacks = self.OMARCHY_RARE_FALLBACKS if distro == "omarchy" else self._roast_data[distro].rare_fallbacks
         if rare_fallbacks and random.random() < self.RARE_FALLBACK_CHANCE:
-            loaded_terms = _get_extra_terms()
-            if loaded_terms is None:
-                logger.warning("Operator blocklist unreadable; skipping rare fallback")
-                return
             candidates = list(rare_fallbacks)
             random.shuffle(candidates)
             for candidate in candidates:
-                if not find_blocked_terms(candidate, extra_terms=loaded_terms):
+                if not find_blocked_terms(candidate, extra_terms=extra_terms):
                     joke = candidate
                     break
 
@@ -469,14 +461,10 @@ class ArchBanter(commands.Cog):
                 house_chance = 0.0
 
             if house_jokes and random.random() < house_chance:
-                loaded_terms = _get_extra_terms()
-                if loaded_terms is None:
-                    logger.warning("Operator blocklist unreadable; skipping house joke")
-                    return
                 candidates = list(house_jokes)
                 random.shuffle(candidates)
                 for candidate in candidates:
-                    if not find_blocked_terms(candidate, extra_terms=loaded_terms):
+                    if not find_blocked_terms(candidate, extra_terms=extra_terms):
                         joke = candidate
                         break
 
@@ -495,10 +483,6 @@ class ArchBanter(commands.Cog):
                 joke = None
 
         if not joke:
-            loaded_terms = _get_extra_terms()
-            if loaded_terms is None:
-                logger.warning("Operator blocklist unreadable; skipping static banter reply")
-                return
             joke_banks = {
                 "arch": self.ARCH_JOKES,
                 "nix": self.NIX_JOKES,
@@ -515,7 +499,7 @@ class ArchBanter(commands.Cog):
 
             random.shuffle(available_jokes)
             for candidate in available_jokes[:16]:
-                if not find_blocked_terms(candidate, extra_terms=loaded_terms):
+                if not find_blocked_terms(candidate, extra_terms=extra_terms):
                     joke = candidate
                     break
             if not joke:
@@ -546,6 +530,17 @@ class ArchBanter(commands.Cog):
         except Exception as e:
             logger.error(f"Error sending Arch banter: {e}")
 
+    def _total_jokes_available(self) -> int:
+        """Count static jokes across all advertised distro banks."""
+        return (
+            len(self.ARCH_JOKES)
+            + len(self.HOUSE_JOKES)
+            + len(self.NIX_JOKES)
+            + len(self.OMARCHY_JOKES)
+            + len(self.OMARCHY_HOUSE_JOKES)
+            + len(self.OMARCHY_RARE_FALLBACKS)
+        )
+
     @commands.hybrid_command(name="arch_banter_stats", description="Show Arch banter statistics")
     async def arch_banter_stats(self, ctx: commands.Context):
         """Show statistics about the Arch banter feature."""
@@ -555,7 +550,11 @@ class ArchBanter(commands.Cog):
             color=0x1793D1,  # Arch Linux blue
         )
 
-        embed.add_field(name="🎲 Total Jokes Available", value=f"{len(self.ARCH_JOKES)} unique roasts", inline=True)
+        embed.add_field(
+            name="🎲 Total Jokes Available",
+            value=f"{self._total_jokes_available()} unique roasts",
+            inline=True,
+        )
 
         embed.add_field(name="⏱️ Cooldown", value=f"{self.cooldown_seconds // 60} minutes per user", inline=True)
 
@@ -624,7 +623,7 @@ class ArchBanter(commands.Cog):
             value=(
                 f"**Total Roasts:** {self.stats['total_roasts']}\n"
                 f"**Unique Victims:** {len(self.stats['users'])}\n"
-                f"**Jokes Used:** {len(self.ARCH_JOKES)} available"
+                f"**Jokes Used:** {self._total_jokes_available()} available"
             ),
             inline=False,
         )

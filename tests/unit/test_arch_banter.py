@@ -93,8 +93,6 @@ async def test_omarchy_wins_over_arch_and_nix(banter):
 
 
 async def test_omarchy_rare_fallback_fires_verbatim_even_with_llm_on(monkeypatch, tmp_path):
-    import cogs.arch_banter as module
-
     monkeypatch.setenv("DATA_DIR", str(tmp_path))
     cog = ArchBanter(bot=bot_with_config(ARCH_BANTER_LLM="true"))
     cog.cooldown_seconds = 0
@@ -106,7 +104,7 @@ async def test_omarchy_rare_fallback_fires_verbatim_even_with_llm_on(monkeypatch
         raise AssertionError("LLM roaster should not be called on rare fallback spawn")
 
     monkeypatch.setattr(cog, "_get_roaster", fail_if_called)
-    monkeypatch.setattr(module.random, "random", lambda: 0.0)
+    monkeypatch.setattr("cogs.arch_banter.random.random", lambda: 0.0)
     msg = make_message("omarchy btw", user_id=50)
     await cog.on_message(msg)
     assert not called
@@ -116,10 +114,8 @@ async def test_omarchy_rare_fallback_fires_verbatim_even_with_llm_on(monkeypatch
 
 
 async def test_omarchy_house_joke_surfaces_on_its_rotation(banter, monkeypatch):
-    import cogs.arch_banter as module
-
     rolls = iter([0.99, 0.0])  # skip rare_fallbacks (5%), hit house_jokes (12%)
-    monkeypatch.setattr(module.random, "random", lambda: next(rolls))
+    monkeypatch.setattr("cogs.arch_banter.random.random", lambda: next(rolls))
     msg = make_message("omarchy btw", user_id=51)
     await banter.on_message(msg)
     joke = msg.sent[0].replace("<@51> ", "")
@@ -191,9 +187,7 @@ async def test_arch_wins_when_both_are_mentioned(banter):
 
 
 async def test_house_joke_surfaces_on_its_rotation(banter, monkeypatch):
-    import cogs.arch_banter as module
-
-    monkeypatch.setattr(module.random, "random", lambda: 0.0)  # force the gag
+    monkeypatch.setattr("cogs.arch_banter.random.random", lambda: 0.0)  # force the gag
     msg = make_message("arch is the best distro", user_id=50)
     await banter.on_message(msg)
     joke = msg.sent[0]
@@ -316,7 +310,7 @@ async def test_stats_embed_still_counts_jokes(banter):
     ctx = types.SimpleNamespace(send=send)
     await banter.arch_banter_stats.callback(banter, ctx)
     values = [f.value for f in sent[0].fields]
-    assert "150 unique roasts" in values
+    assert "307 unique roasts" in values
 
 
 async def test_roaster_gets_the_cogs_data_and_settings(monkeypatch, tmp_path):
@@ -724,7 +718,6 @@ async def test_override_fallback_blocks_deny_list_terms(monkeypatch, tmp_path):
 
 async def test_omarchy_override_blocks_deny_list_terms(monkeypatch, tmp_path):
     import json
-    import cogs.arch_banter as module
     from tests.unit.test_roast_data import good
 
     (tmp_path / "ov").mkdir()
@@ -739,7 +732,7 @@ async def test_omarchy_override_blocks_deny_list_terms(monkeypatch, tmp_path):
     )
     monkeypatch.setenv("DATA_DIR", str(tmp_path))
     # Force rare_fallbacks (0.0 < 0.05) and house_jokes (0.0 < 1.0) deterministically
-    monkeypatch.setattr(module.random, "random", lambda: 0.0)
+    monkeypatch.setattr("cogs.arch_banter.random.random", lambda: 0.0)
     cog = ArchBanter(bot=bot_with_config(ARCH_BANTER_DATA_DIR=str(tmp_path / "ov")))
     cog.cooldown_seconds = 0
     msg = make_message("just installed omarchy", user_id=71)
@@ -747,9 +740,9 @@ async def test_omarchy_override_blocks_deny_list_terms(monkeypatch, tmp_path):
     assert msg.sent == []
 
 
-async def test_omarchy_unreadable_blocklist_fails_closed_without_calling_llm(monkeypatch, tmp_path):
+@pytest.mark.parametrize("roll", [0.0, 0.99])
+async def test_omarchy_unreadable_blocklist_fails_closed_without_calling_llm(monkeypatch, tmp_path, roll):
     import os
-    import cogs.arch_banter as module
 
     target = tmp_path / "real.txt"
     target.write_text("badterm\n")
@@ -766,7 +759,7 @@ async def test_omarchy_unreadable_blocklist_fails_closed_without_calling_llm(mon
         raise AssertionError("LLM must not be called when operator blocklist is unreadable")
 
     monkeypatch.setattr(cog, "_get_roaster", fail_if_called)
-    monkeypatch.setattr(module.random, "random", lambda: 0.0)
+    monkeypatch.setattr("cogs.arch_banter.random.random", lambda: roll)
     msg = make_message("omarchy btw", user_id=72)
     await cog.on_message(msg)
     assert msg.sent == []

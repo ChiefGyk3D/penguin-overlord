@@ -496,6 +496,21 @@ def test_wal_sqlite_read_only_snapshot_and_non_sqlite_rejected(rc, tmp_path):
     rows = rc.load_rows_from_db(db_path)
     assert [r["id"] for r in rows] == [101, 102, 103]
 
+    # Live uncheckpointed WAL database with open writer and -wal sidecar fails closed (Daybreak R4-1)
+    live_conn = sqlite3.connect(db_path)
+    try:
+        live_conn.execute("PRAGMA journal_mode=WAL")
+        live_conn.execute(
+            "INSERT INTO mod_infractions VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+            (999, "u_wal", "spam", 0.9, "uncheckpointed wal row", None, None, "2026-12-01T12:15:00Z"),
+        )
+        live_conn.commit()
+        assert Path(f"{db_path}-wal").exists()
+        with pytest.raises(rc.InputValidationError, match="active WAL sidecar"):
+            rc.load_rows_from_db(db_path)
+    finally:
+        live_conn.close()
+
     # Non-SQLite file rejected before creating snapshot
     not_db = tmp_path / "not_a_db.bin"
     not_db.write_bytes(b"definitely not sqlite")
@@ -579,6 +594,26 @@ def test_atomic_write_pair_leaves_first_target_unchanged_if_second_is_symlink_or
     assert json.loads(res_path.read_text(encoding="utf-8")) == {"old": True}
     assert [p.name for p in out_dir.glob(".*.tmp")] == []
     assert [p.name for p in out_dir.glob(".*.bak")] == []
+
+    # Simulate rollback failure too: recovery .bak file must be preserved on disk (Daybreak R4-2)
+    dis_dir.rmdir()
+    calls_rb = {"n": 0}
+
+    def failing_replace_and_rollback(src, dst):
+        calls_rb["n"] += 1
+        if calls_rb["n"] == 2 and Path(dst) == dis_dir:
+            raise OSError("second replace failed")
+        if calls_rb["n"] == 3 and Path(dst) == res_path:
+            raise OSError("rollback replace failed")
+        return real_replace(src, dst)
+
+    monkeypatch.setattr(os, "replace", failing_replace_and_rollback)
+    with pytest.raises(OSError, match="recovery backup preserved"):
+        rc.atomic_write_json_pair(res_path, {"new": True}, dis_dir, {"new": True})
+    backups = list(out_dir.glob(".*.bak"))
+    assert len(backups) == 1
+    assert json.loads(backups[0].read_text(encoding="utf-8")) == {"old": True}
+    monkeypatch.setattr(os, "replace", real_replace)
 
     # Group/world-writable output directory is refused
     wide_dir = tmp_path / "wide_out"

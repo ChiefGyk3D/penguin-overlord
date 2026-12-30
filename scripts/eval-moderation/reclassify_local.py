@@ -291,17 +291,34 @@ def _sqlite_immutable_uri(path: Path) -> str:
     return f"file:{encoded}?mode=ro&immutable=1"
 
 
+def _check_no_wal_sidecar(path: Path) -> None:
+    """Fail closed if a companion -wal file exists alongside a SQLite database."""
+    wal_path = Path(f"{path}-wal")
+    try:
+        os.lstat(wal_path)
+    except FileNotFoundError:
+        return
+    raise InputValidationError(
+        f"refusing SQLite DB with active WAL sidecar ({wal_path.name}); "
+        "create a checkpointed offline backup (sqlite3 '.backup') or export JSON and use --json"
+    )
+
+
 def load_rows_from_db(path: Path, max_bytes: int = MAX_INPUT_BYTES) -> list[dict[str, object]]:
     """Load and validate mod_infractions rows from a local read-only SQLite DB.
 
     Reads the entire validated regular file directly from the O_NOFOLLOW file
     descriptor and queries an immutable snapshot inside a private 0700 temp
     directory. SQLite never opens the user-supplied path, eliminating any
-    xFullPathname / path-swap TOCTOU window.
+    xFullPathname / path-swap TOCTOU window. Fails closed if a companion `-wal`
+    sidecar exists before or after reading so committed WAL rows can never be
+    silently omitted.
     """
+    _check_no_wal_sidecar(path)
     fd = _open_regular_readonly(path, max_bytes)
     with os.fdopen(fd, "rb") as fh:
         data = fh.read(max_bytes + 1)
+    _check_no_wal_sidecar(path)
     if len(data) > max_bytes:
         raise InputValidationError(f"input exceeds max size ({max_bytes} bytes): {path}")
     if not data.startswith(b"SQLite format 3\x00"):
@@ -1161,11 +1178,20 @@ def atomic_write_json_pair(
         try:
             os.replace(tmp_b, path_b)
             tmp_b = None
-        except OSError:
+        except OSError as replace_exc:
             if replaced_a:
                 if bak_a is not None:
-                    os.replace(bak_a, path_a)
-                    bak_a = None
+                    recovery_path = bak_a
+                    try:
+                        os.replace(recovery_path, path_a)
+                        bak_a = None
+                    except OSError as rb_exc:
+                        # Keep recovery backup on disk for manual recovery; do not unlink in finally.
+                        bak_a = None
+                        raise OSError(
+                            f"failed replacing {path_b} ({replace_exc}) and rollback failed ({rb_exc}); "
+                            f"recovery backup preserved at {recovery_path}"
+                        ) from replace_exc
                 else:
                     try:
                         os.unlink(path_a)

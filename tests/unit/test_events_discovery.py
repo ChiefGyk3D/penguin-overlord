@@ -385,3 +385,75 @@ async def test_check_near_duplicate_local_gemma4():
     assert verdict == 'same'
     assert mgr.seen[0][0] == 'events' and mgr.seen[0][2] is True
     assert '=== UNTRUSTED EVENT COMPARISON ===' in mgr.seen[0][1]
+
+
+# -- security & parser hardening regressions (Daybreak R1 + independent review) -
+
+def test_html_parser_handles_deep_nesting_linearly_and_nested_event_divs():
+    # R1-1: thousands of nested <li> tags must stay bounded and fast (no O(N^2) blowup).
+    nested = '<ul>' + ('<li>item ' * 2500) + ('</li>' * 2500) + '</ul>'
+    rows, blocks = ed._parse_html_structures(nested)
+    assert rows == []
+    assert len(blocks) <= ed._MAX_HTML_BLOCKS
+
+    # Independent #2: nested inner <div> tags inside <div class="event-card"> must
+    # not prematurely close the card, and <script>/<style> content must be ignored.
+    nested_card_html = (
+        '<div class="event-card">'
+        '<div class="title"><a href="https://bsidesfoo.example.org">BSides Columbus 2027</a></div>'
+        '<script>var fake = "2027-01-01 | Miami, FL";</script>'
+        '<style>.event-card { color: red; }</style>'
+        '<div class="meta"> | 2027-10-15 | Columbus, OH</div>'
+        '</div>'
+    )
+    src = ed.DiscoverySource(
+        key='infosecmap', name='InfoSec Map', url='https://infosecmap.com/',
+        topic='cyber', countries=('US', 'CA'), parser='infosecmap', extract='parser', enabled=True,
+    )
+    raw = ed.parse_infosecmap(nested_card_html, src, el.load_regions())
+    cands, _, _ = ed.normalize_candidates(raw, src, regions=el.load_regions(), today=date(2027, 1, 15))
+    assert len(cands) == 1
+    assert cands[0].title == 'BSides Columbus 2027'
+    assert cands[0].start_date == '2027-10-15'
+    assert cands[0].city == 'Columbus' and cands[0].region_code == 'US-OH'
+
+
+def test_ambiguous_two_letter_place_tokens_are_not_misassigned():
+    # R1-2: unfamiliar cities with ambiguous 2-letter codes (CA=California vs Canada,
+    # DE=Delaware vs Germany) must stay unresolved rather than silently misassigned.
+    regions = el.load_regions()
+    assert ed._resolve_location_text('Unknownville, CA', regions) == ('Unknownville', None, None, 'regional')
+    assert ed._resolve_location_text('Unknownville, DE', regions) == ('Unknownville', None, None, 'regional')
+    # Known cities disambiguate cleanly.
+    assert ed._resolve_location_text('Pasadena, CA', regions) == ('Pasadena', 'US-CA', 'US', 'regional')
+    assert ed._resolve_location_text('Toronto, CA', regions) == ('Toronto', 'CA-ON', 'CA', 'regional')
+    assert ed._resolve_location_text('Berlin, DE', regions) == ('Berlin', None, 'DE', 'national')
+    # Unambiguous US/CA subdivisions still resolve for any city name.
+    assert ed._resolve_location_text('Xenia, OH', regions) == ('Xenia', 'US-OH', 'US', 'regional')
+    assert ed._resolve_location_text('Brampton, ON', regions) == ('Brampton', 'CA-ON', 'CA', 'regional')
+
+
+def test_table_rows_with_time_tag_exclude_date_cell_from_location_and_parse_endash():
+    # R1-4: <time datetime="..."> cells must be excluded from loc_text in any column order.
+    html = (
+        '<table>'
+        '<tr><td><a href="https://hamvention.org">Dayton Hamvention 2027</a></td>'
+        '<td><time datetime="2027-05-21">May 21, 2027</time></td><td>Xenia, OH</td></tr>'
+        '<tr><td><a href="https://bsidescle.com">BSides Cleveland 2027</a></td>'
+        '<td>Cleveland, OH</td><td><time datetime="2027-06-19">Jun 19, 2027</time></td></tr>'
+        '</table>'
+    )
+    src = ed.DiscoverySource(
+        key='arrl_hamfests', name='ARRL', url='https://www.arrl.org/hamfests',
+        topic='ham', countries=('US', 'CA'), parser='arrl_hamfests', extract='parser', enabled=True,
+    )
+    raw = ed.parse_arrl_hamfests(html, src, el.load_regions())
+    cands, _, _ = ed.normalize_candidates(raw, src, regions=el.load_regions(), today=date(2027, 1, 15))
+    assert [(c.title, c.city, c.region_code, c.start_date) for c in cands] == [
+        ('Dayton Hamvention 2027', 'Xenia', 'US-OH', '2027-05-21'),
+        ('BSides Cleveland 2027', 'Cleveland', 'US-OH', '2027-06-19'),
+    ]
+
+    # Scraped en-dash separator in third-party HTML date ranges.
+    assert ed.parse_date_range_text('May 15' + chr(0x2013) + '17, 2027') == ('2027-05-15', '2027-05-17')
+    assert ed.parse_date_range_text('15' + chr(0x2013) + '17 May 2027') == ('2027-05-15', '2027-05-17')

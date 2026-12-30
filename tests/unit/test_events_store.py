@@ -718,3 +718,37 @@ async def test_merge_into_existing_backfills_missing_metadata_and_audits(store):
     # Second merge attempt is a clean no-op.
     merged_again, _, _ = await store.merge_into_existing(pending_id, target_id, moderator_id=77)
     assert merged_again is False
+
+
+async def test_merge_refuses_rejected_or_cancelled_target_and_strips_inferred_note(store):
+    rejected_target = await store.insert(
+        event(title='Old Con', fingerprint='old con:2027', start_date='2027-05-01',
+              end_date='2027-05-01', status='rejected'),
+        actor_id=7, action='reject',
+    )
+    cancelled_target = await store.insert(
+        event(title='Can Con', fingerprint='can con:2027', start_date='2027-05-02',
+              end_date='2027-05-02', status='cancelled'),
+        actor_id=7, action='cancel',
+    )
+    approved_target = await store.insert(
+        event(title='Good Con', fingerprint='good con:2027', start_date='2027-05-03',
+              end_date='2027-05-03', status='approved', source_note=None),
+        actor_id=7, action='import',
+    )
+    pending_id = await store.insert(
+        event(title='Good Con Detroit', fingerprint='good con detroit:2027',
+              start_date='2027-05-03', end_date='2027-05-03', status='pending',
+              source_note='discovery:infosecmap | auto-inferred location - verify'),
+        actor_id=0, action='discover',
+    )
+
+    ok_rej, _, _ = await store.merge_into_existing(pending_id, rejected_target, moderator_id=77)
+    assert ok_rej is False
+    ok_can, _, _ = await store.merge_into_existing(pending_id, cancelled_target, moderator_id=77)
+    assert ok_can is False
+    assert (await store.get(pending_id))['status'] == 'pending'
+
+    ok_app, _, after_target = await store.merge_into_existing(pending_id, approved_target, moderator_id=77)
+    assert ok_app is True
+    assert after_target['source_note'] == 'discovery:infosecmap'

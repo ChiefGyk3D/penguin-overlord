@@ -731,8 +731,13 @@ class Events(commands.Cog):
             return None
         merge_target_id = None
         if near_duplicates:
-            top = near_duplicates[0]
-            merge_target_id = top.event_id if hasattr(top, 'event_id') else top.get('event_id')
+            for cand_dup in near_duplicates:
+                dup_status = cand_dup.status if hasattr(cand_dup, 'status') else cand_dup.get('status')
+                if dup_status in ('approved', 'pending'):
+                    merge_target_id = (
+                        cand_dup.event_id if hasattr(cand_dup, 'event_id') else cand_dup.get('event_id')
+                    )
+                    break
         try:
             message = await channel.send(
                 embed=self._card(event, ai_relevance=ai_relevance, near_duplicates=near_duplicates),
@@ -763,10 +768,28 @@ class Events(commands.Cog):
         channel = await self._channel(self.cfg.review_channel_id)
         if channel is None or not event.get('review_message_id'):
             return
+        near_dups = None
+        merge_target_id = None
+        if event['status'] == 'pending':
+            start_str = event.get('start_date') or ''
+            if len(start_str) >= 4 and start_str[:4].isdigit():
+                existing_rows = await self.store.list_candidates_for_dedupe(
+                    event['guild_id'], year=int(start_str[:4])
+                )
+                near_dups = find_near_duplicates(event, existing_rows) or None
+                if near_dups:
+                    for dup in near_dups:
+                        if dup.status in ('approved', 'pending'):
+                            merge_target_id = dup.event_id
+                            break
         try:
             message = await channel.fetch_message(event['review_message_id'])
-            view = review_view(event['id']) if event['status'] == 'pending' else None
-            await message.edit(embed=self._card(event), view=view)
+            view = (
+                review_view(event['id'], merge_target_id=merge_target_id)
+                if event['status'] == 'pending'
+                else None
+            )
+            await message.edit(embed=self._card(event, near_duplicates=near_dups), view=view)
         except discord.HTTPException as e:
             logger.warning('Event #%d: card refresh failed: %s', event['id'], e)
 
@@ -786,6 +809,12 @@ class Events(commands.Cog):
         target = await self.store.get(target_id)
         if target is None or target['guild_id'] != pending['guild_id']:
             await self._reply(interaction, f'Target event #{target_id} no longer exists.')
+            return
+        if target['status'] not in ('approved', 'pending'):
+            await self._reply(
+                interaction,
+                f"Cannot merge into #{target_id} because its status is {target['status']}.",
+            )
             return
         merged, after_pending, after_target = await self.store.merge_into_existing(
             event_id, target_id, moderator_id=interaction.user.id
@@ -1402,10 +1431,11 @@ class Events(commands.Cog):
                 continue
             probe_fp = fingerprint(seed.title, date(target_year, seed.usual_month, 1))
             existing = await self.store.find_fingerprint(guild_id, probe_fp)
-            if existing is not None and not (
-                existing['status'] == 'pending' and existing.get('date_status') == 'estimated'
-            ):
-                continue
+            if existing is not None:
+                if not (existing['status'] == 'pending' and existing.get('date_status') == 'estimated'):
+                    continue
+                if await self.store.has_open_proposal(existing['id']):
+                    continue
             seed_checked += 1
             try:
                 extraction = await ai_extract.extract_event_from_url(
@@ -1756,6 +1786,8 @@ class Events(commands.Cog):
         if guild_id is None:
             logger.warning('Discovery: no events channel guild resolved; discovery skipped')
             EVENTS_DISCOVERY.labels(source=source or 'hackertracker', outcome='no_guild').inc()
+            if source:
+                result['error'] = 'No events channel guild resolved; discovery skipped.'
             return result
 
         selected = (source or '').strip().lower() or None
@@ -1782,14 +1814,19 @@ class Events(commands.Cog):
             if own_session:
                 ht_session = client_session(timeout=aiohttp.ClientTimeout(total=20),
                                             headers={'Accept': 'application/json'})
+            confs = None
+            ht_source = 'failed'
+            ht_error = None
             try:
                 confs, ht_source = await hackertracker.fetch_or_cache(ht_session, self.discovery_cache_path())
             except hackertracker.HackerTrackerError as e:
                 logger.warning('Hacker Tracker: discovery failed: %s', e)
                 EVENTS_DISCOVERY.labels(source='hackertracker', outcome='failed').inc()
-                await self.store.finish_discovery_run(ht_run_id, error=str(e))
-                confs = None
-                ht_source = 'failed'
+                ht_error = str(e)
+            except Exception as e:
+                logger.exception('Hacker Tracker: unexpected discovery crash')
+                EVENTS_DISCOVERY.labels(source='hackertracker', outcome='failed').inc()
+                ht_error = f'{type(e).__name__}: {e}'
             finally:
                 if own_session and ht_session is not None:
                     await ht_session.close()
@@ -1797,31 +1834,44 @@ class Events(commands.Cog):
                 result['source'] = ht_source
                 result['fetched'] = len(confs)
                 EVENTS_DISCOVERY.labels(source='hackertracker', outcome=ht_source).inc()
-                for conf in confs:
-                    if conf.hidden or conf.end_date < today:
-                        result['skipped'] += 1
-                        continue
-                    outcome = await self._reconcile_conference(
-                        conf,
-                        guild_id,
-                        today,
-                        can_queue=(queued_total < max_queue),
-                        ai_manager=ai_manager,
-                    )
-                    result[outcome] += 1
-                    if outcome == 'new':
-                        queued_total += 1
+                try:
+                    for conf in confs:
+                        if conf.hidden or conf.end_date < today:
+                            result['skipped'] += 1
+                            continue
+                        outcome = await self._reconcile_conference(
+                            conf,
+                            guild_id,
+                            today,
+                            can_queue=(queued_total < max_queue),
+                            ai_manager=ai_manager,
+                        )
+                        result[outcome] += 1
+                        if outcome == 'new':
+                            queued_total += 1
+                except Exception as e:
+                    logger.exception('Hacker Tracker: conference reconciliation failed')
+                    ht_error = f'{type(e).__name__}: {e}'
                 await self.store.finish_discovery_run(
                     ht_run_id,
                     candidates=result['fetched'],
                     queued=result['new'],
                     dup_skipped=result['linked'] + result['skipped'],
+                    error=ht_error,
                 )
+            else:
+                await self.store.finish_discovery_run(ht_run_id, error=ht_error)
 
         if agg_sources:
             agg_results: dict[str, dict] = {}
             for src in agg_sources:
                 remaining = max(0, max_queue - queued_total)
+                if remaining <= 0:
+                    logger.info(
+                        'Discovery queue cap (%d) reached; skipping remaining source %s',
+                        max_queue, src.key,
+                    )
+                    break
                 src_summary = await self._run_aggregator_source(
                     src,
                     guild_id=guild_id,

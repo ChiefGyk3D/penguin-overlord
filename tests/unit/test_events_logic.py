@@ -574,3 +574,48 @@ def test_find_near_duplicates_catches_real_variants_and_avoids_distinct_cities()
         existing,
     )
     assert far_month == []
+
+
+def test_find_near_duplicates_guards_brand_topic_location_and_prioritizes_active():
+    existing = [
+        {'id': 10, 'title': 'ARRL State Convention', 'start_date': '2027-09-05',
+         'end_date': '2027-09-05', 'status': 'approved', 'topic': 'ham',
+         'region_code': 'US-TX', 'country_code': 'US'},
+        {'id': 11, 'title': 'BSides Columbus', 'start_date': '2027-10-15',
+         'end_date': '2027-10-15', 'status': 'approved', 'topic': 'cyber',
+         'region_code': 'US-OH', 'country_code': 'US'},
+        {'id': 12, 'title': 'Ohio Ham Radio Conference', 'start_date': '2027-10-20',
+         'end_date': '2027-10-20', 'status': 'approved', 'topic': 'ham',
+         'region_code': 'US-OH', 'country_code': 'US'},
+        {'id': 13, 'title': 'GrrCON', 'start_date': '2027-09-23',
+         'end_date': '2027-09-24', 'status': 'rejected', 'topic': 'cyber',
+         'region_code': 'US-MI', 'country_code': 'US'},
+        {'id': 14, 'title': 'GrrCON Grand Rapids', 'start_date': '2027-09-23',
+         'end_date': '2027-09-24', 'status': 'approved', 'topic': 'cyber',
+         'region_code': 'US-MI', 'country_code': 'US'},
+    ]
+    # Stopword-only canonical title in a conflicting state must NOT match.
+    assert el.find_near_duplicates(
+        {'title': 'ARRL State Convention', 'start_date': '2027-09-05', 'topic': 'ham',
+         'region_code': 'US-OH', 'country_code': 'US'},
+        existing,
+    ) == []
+    # Distinct brand ('bsides') vs non-brand ('Columbus Con') must NOT match.
+    assert el.find_near_duplicates(
+        {'title': 'Columbus Con', 'start_date': '2027-10-15', 'topic': 'cyber',
+         'region_code': 'US-OH', 'country_code': 'US'},
+        existing,
+    ) == []
+    # Conflicting non-other topics ('cyber' vs 'ham') must NOT match on generic words.
+    assert el.find_near_duplicates(
+        {'title': 'Ohio Security Conference', 'start_date': '2027-10-20', 'topic': 'cyber',
+         'region_code': 'US-OH', 'country_code': 'US'},
+        existing,
+    ) == []
+    # Active ('approved') match sorts ahead of 'rejected' match even with slightly lower score.
+    ranked = el.find_near_duplicates(
+        {'title': 'GrrCON', 'start_date': '2027-09-23', 'topic': 'cyber',
+         'region_code': 'US-MI', 'country_code': 'US'},
+        existing,
+    )
+    assert [m.event_id for m in ranked] == [14, 13]

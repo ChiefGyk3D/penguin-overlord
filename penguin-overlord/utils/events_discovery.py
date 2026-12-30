@@ -51,6 +51,10 @@ _SOURCE_KEY_RE = re.compile(r'^[a-z0-9_-]{1,40}$')
 _EXTRACT_MODES = frozenset({'parser', 'llm'})
 _MAX_DISCOVERY_CANDIDATES = 100
 _MAX_LLM_LIST_ITEMS = 25
+_MAX_BLOCK_DEPTH = 16
+_MAX_HTML_ROWS = 500
+_MAX_HTML_BLOCKS = 500
+_MAX_BLOCK_TEXT_CHARS = 1000
 
 _MONTHS: Mapping[str, int] = {
     'jan': 1, 'january': 1,
@@ -246,7 +250,7 @@ def load_discovery_sources(
 
 def parse_date_range_text(text: str) -> tuple[Optional[str], Optional[str]]:
     """Parse common ISO, US MM/DD/YYYY, and English text date ranges into ISO strings."""
-    cleaned = clean_single_line(text)
+    cleaned = clean_single_line(text).replace(chr(0x2013), '-').replace(chr(0x2014), '-')
     if not cleaned:
         return None, None
 
@@ -315,12 +319,16 @@ def parse_date_range_text(text: str) -> tuple[Optional[str], Optional[str]]:
 def _resolve_location_text(
     text: Optional[str],
     regions: Regions,
-    *,
-    preferred_countries: Sequence[str] = (),
 ) -> tuple[Optional[str], Optional[str], Optional[str], str]:
     """Parse free-text places like 'Columbus, OH', 'Huntsville, AL',
     'Toronto, ON, Canada', 'Brussels, Belgium', or 'Online' into
-    (city, region_code, country_code, scope)."""
+    (city, region_code, country_code, scope).
+
+    Never uses a source's country filter to guess ambiguous two-letter codes
+    that overlap between US/CA subdivisions and ISO-2 countries (e.g. CA, DE,
+    IN, IL, AR, NL, AL, NC): unless the city itself disambiguates the token,
+    ambiguous codes are left unresolved rather than misassigned.
+    """
     cleaned = clean_single_line(text)
     if not cleaned:
         return None, None, None, 'regional'
@@ -332,37 +340,33 @@ def _resolve_location_text(
 
     country_code: Optional[str] = None
     region_code: Optional[str] = None
-    pref_set = {c.upper() for c in preferred_countries}
 
-    # For two-part 'City, XX' strings where XX is a 2-letter code, US/CA
-    # state/province codes overlap with ISO-2 country codes (AL=Alabama vs
-    # Albania, NC=North Carolina vs New Caledonia, DE=Delaware vs Germany,
-    # IN=Indiana vs India, CA=California vs Canada). Disambiguate cleanly.
     if len(parts) == 2 and len(parts[1]) == 2 and parts[1].isalpha():
         code = parts[1].upper()
         city_candidate = parts[0][:MAX_CITY]
         # 1) If the city itself uniquely resolves via infer_location, trust a
-        #    matching US/CA region or country.
+        #    matching US/CA region or country (e.g. Pasadena, CA -> US-CA;
+        #    Berlin, DE -> DE; Huntsville, AL -> US-AL; Raleigh, NC -> US-NC).
         city_hint = infer_location(city_candidate, regions=regions)
         if city_hint is not None:
-            h_city, h_reg, h_cty, h_scope = city_hint
+            _, h_reg, h_cty, h_scope = city_hint
             if h_reg and h_reg.endswith(f'-{code}'):
                 return city_candidate, h_reg, h_cty, h_scope
-            if h_cty == code and not h_reg:
-                return city_candidate, None, h_cty, 'national'
-        # 2) Prefer US/CA region code when the source covers US/CA and the
-        #    2-letter token is not itself an explicitly preferred country.
-        if (not pref_set or 'US' in pref_set) and f'US-{code}' in regions.regions and code not in pref_set:
-            return city_candidate, f'US-{code}', 'US', 'regional'
-        if (not pref_set or 'CA' in pref_set) and f'CA-{code}' in regions.regions and code not in pref_set:
-            return city_candidate, f'CA-{code}', 'CA', 'regional'
-        # 3) Explicit country code in regions.
-        if regions.has_country(code):
-            return city_candidate, None, code, 'national'
+            if h_cty == code:
+                return city_candidate, h_reg, h_cty, h_scope
+        # 2) Count how many valid interpretations exist for this 2-letter code.
+        matches: list[tuple[Optional[str], str, str]] = []
         if f'US-{code}' in regions.regions:
-            return city_candidate, f'US-{code}', 'US', 'regional'
+            matches.append((f'US-{code}', 'US', 'regional'))
         if f'CA-{code}' in regions.regions:
-            return city_candidate, f'CA-{code}', 'CA', 'regional'
+            matches.append((f'CA-{code}', 'CA', 'regional'))
+        if regions.has_country(code):
+            matches.append((None, code, 'national'))
+        if len(matches) == 1:
+            reg, cty, scope = matches[0]
+            return city_candidate, reg, cty, scope
+        # Ambiguous two-letter code with an unfamiliar city: leave unresolved.
+        return city_candidate, None, None, 'regional'
 
     # Check trailing token for country first (e.g. 'Toronto, ON, Canada' or 'Brussels, Belgium').
     last_country = ai_extract._normalize_country_code(parts[-1], regions)
@@ -402,58 +406,89 @@ def _safe_candidate_url(raw_url: Optional[str], base_url: str) -> Optional[str]:
     return cleaned
 
 
+_BLOCK_IGNORED_TAGS = frozenset({'script', 'style', 'noscript', 'template', 'svg'})
+
+
 class _TableAndBlockParser(HTMLParser):
-    """Stdlib HTMLParser collecting table rows (<td>/<th>) and event blocks (<article>/<li>/<div>)."""
+    """Bounded stdlib HTMLParser collecting table rows (<td>/<th>) and event blocks (<article>/<li>/<div>).
+
+    Caps stack nesting depth, per-block text length, and total collected rows/blocks,
+    skips script/style content, tracks nested same-tag depth inside event divs so
+    inner </div> tags never close a card prematurely, and writes text/links/times
+    strictly to the active innermost block (O(N) linear work).
+    """
 
     def __init__(self) -> None:
         super().__init__(convert_charrefs=True)
         self.rows: list[list[dict[str, Any]]] = []
         self.blocks: list[dict[str, Any]] = []
+        self._ignore_depth = 0
         self._in_tr = False
         self._cur_row: list[dict[str, Any]] = []
         self._in_cell = False
         self._cell_text: list[str] = []
+        self._cell_len = 0
         self._cell_links: list[tuple[str, str]] = []
         self._cell_times: list[str] = []
         self._in_link = False
         self._link_href: Optional[str] = None
         self._link_text: list[str] = []
+        self._link_len = 0
         self._block_stack: list[dict[str, Any]] = []
 
     def handle_starttag(self, tag: str, attrs: list[tuple[str, Optional[str]]]) -> None:
         t = tag.lower()
+        if t in _BLOCK_IGNORED_TAGS:
+            self._ignore_depth += 1
+            return
+        if self._ignore_depth > 0:
+            return
         attr_map = {k.lower(): (v or '').strip() for k, v in attrs if k}
         if t == 'tr':
-            self._in_tr = True
-            self._cur_row = []
+            if len(self.rows) < _MAX_HTML_ROWS:
+                self._in_tr = True
+                self._cur_row = []
             return
         if t in ('td', 'th') and self._in_tr:
-            self._in_cell = True
-            self._cell_text = []
-            self._cell_links = []
-            self._cell_times = []
+            if len(self._cur_row) < 20:
+                self._in_cell = True
+                self._cell_text = []
+                self._cell_len = 0
+                self._cell_links = []
+                self._cell_times = []
             return
-        if t in ('article', 'li') or (
+        is_event_div = (
             t == 'div' and any(
                 kw in attr_map.get('class', '').lower()
                 for kw in ('event', 'conference', 'hamfest', 'con-card', 'listing')
             )
-        ):
-            self._block_stack.append({
-                'tag': t,
-                'attrs': attr_map,
-                'text': [],
-                'links': [],
-                'times': [],
-            })
+        )
+        if t in ('article', 'li') or is_event_div:
+            if len(self.blocks) < _MAX_HTML_BLOCKS and len(self._block_stack) < _MAX_BLOCK_DEPTH:
+                self._block_stack.append({
+                    'tag': t,
+                    'depth': 1,
+                    'attrs': attr_map,
+                    'text': [],
+                    'text_len': 0,
+                    'links': [],
+                    'times': [],
+                })
+            elif self._block_stack and self._block_stack[-1]['tag'] == t:
+                self._block_stack[-1]['depth'] += 1
+            return
+        if t == 'div' and self._block_stack and self._block_stack[-1]['tag'] == 'div':
+            # Track nested non-event <div> tags so their closing </div> does not
+            # close the enclosing event card prematurely.
+            self._block_stack[-1]['depth'] += 1
             return
         if t == 'time':
             dt_val = attr_map.get('datetime')
             if dt_val:
-                if self._in_cell:
+                if self._in_cell and len(self._cell_times) < 8:
                     self._cell_times.append(dt_val)
-                for blk in self._block_stack:
-                    blk['times'].append(dt_val)
+                if self._block_stack and len(self._block_stack[-1]['times']) < 8:
+                    self._block_stack[-1]['times'].append(dt_val)
             return
         if t == 'a':
             href = attr_map.get('href')
@@ -461,19 +496,27 @@ class _TableAndBlockParser(HTMLParser):
                 self._in_link = True
                 self._link_href = href
                 self._link_text = []
+                self._link_len = 0
 
     def handle_endtag(self, tag: str) -> None:
         t = tag.lower()
+        if t in _BLOCK_IGNORED_TAGS:
+            if self._ignore_depth > 0:
+                self._ignore_depth -= 1
+            return
+        if self._ignore_depth > 0:
+            return
         if t == 'a' and self._in_link:
             label = clean_single_line(''.join(self._link_text))
             if self._link_href:
-                if self._in_cell:
+                if self._in_cell and len(self._cell_links) < 10:
                     self._cell_links.append((label, self._link_href))
-                for blk in self._block_stack:
-                    blk['links'].append((label, self._link_href))
+                if self._block_stack and len(self._block_stack[-1]['links']) < 10:
+                    self._block_stack[-1]['links'].append((label, self._link_href))
             self._in_link = False
             self._link_href = None
             self._link_text = []
+            self._link_len = 0
             return
         if t in ('td', 'th') and self._in_cell:
             self._cur_row.append({
@@ -484,26 +527,36 @@ class _TableAndBlockParser(HTMLParser):
             self._in_cell = False
             return
         if t == 'tr' and self._in_tr:
-            if self._cur_row:
+            if self._cur_row and len(self.rows) < _MAX_HTML_ROWS:
                 self.rows.append(self._cur_row)
             self._in_tr = False
             self._cur_row = []
             return
         if self._block_stack and self._block_stack[-1]['tag'] == t:
-            blk = self._block_stack.pop()
-            blk['text_joined'] = clean_single_line(' '.join(blk['text']))
-            if blk['text_joined']:
-                self.blocks.append(blk)
+            self._block_stack[-1]['depth'] -= 1
+            if self._block_stack[-1]['depth'] <= 0:
+                blk = self._block_stack.pop()
+                blk['text_joined'] = clean_single_line(' '.join(blk['text']))
+                if blk['text_joined'] and len(self.blocks) < _MAX_HTML_BLOCKS:
+                    self.blocks.append(blk)
 
     def handle_data(self, data: str) -> None:
-        if not data:
+        if not data or self._ignore_depth > 0:
             return
-        if self._in_link:
-            self._link_text.append(data)
-        if self._in_cell:
-            self._cell_text.append(data)
-        for blk in self._block_stack:
-            blk['text'].append(data)
+        if self._in_link and self._link_len < MAX_TITLE * 2:
+            piece = data[:(MAX_TITLE * 2) - self._link_len]
+            self._link_text.append(piece)
+            self._link_len += len(piece)
+        if self._in_cell and self._cell_len < _MAX_BLOCK_TEXT_CHARS:
+            piece = data[:_MAX_BLOCK_TEXT_CHARS - self._cell_len]
+            self._cell_text.append(piece)
+            self._cell_len += len(piece)
+        if self._block_stack:
+            top = self._block_stack[-1]
+            if top['text_len'] < _MAX_BLOCK_TEXT_CHARS:
+                piece = data[:_MAX_BLOCK_TEXT_CHARS - top['text_len']]
+                top['text'].append(piece)
+                top['text_len'] += len(piece)
 
 
 def _parse_html_structures(html_text: str) -> tuple[list[list[dict[str, Any]]], list[dict[str, Any]]]:
@@ -636,20 +689,23 @@ def _extract_from_rows_and_blocks(
         title = all_links[0][0] if all_links and all_links[0][0] else texts[0]
         url = _safe_candidate_url(all_links[0][1], base_url) if all_links else None
         start_date = end_date = None
+        date_cell_indices: set[int] = set()
+        for idx, cell in enumerate(row):
+            if cell['times']:
+                date_cell_indices.add(idx)
         if all_times:
             start_date = ai_extract._extract_iso_date(all_times[0])
             end_date = ai_extract._extract_iso_date(all_times[1]) if len(all_times) > 1 else start_date
-        date_cell_idx = -1
         if not start_date:
             for idx, cell_text in enumerate(texts):
                 s, e = parse_date_range_text(cell_text)
                 if s:
                     start_date, end_date = s, e
-                    date_cell_idx = idx
+                    date_cell_indices.add(idx)
                     break
         loc_parts = [
             cell_text for idx, cell_text in enumerate(texts)
-            if idx != 0 and idx != date_cell_idx and cell_text
+            if idx != 0 and idx not in date_cell_indices and cell_text
             and cell_text.lower() != title.lower()
         ]
         loc_text = ', '.join(loc_parts) if loc_parts else None
@@ -851,9 +907,7 @@ def normalize_candidates(
         if not (city and (region_code or country_code or city.lower() == 'online')):
             loc_text = raw.get('location_text')
             if isinstance(loc_text, str) and loc_text.strip():
-                p_city, p_reg, p_cty, p_scope = _resolve_location_text(
-                    loc_text, regions, preferred_countries=source.countries
-                )
+                p_city, p_reg, p_cty, p_scope = _resolve_location_text(loc_text, regions)
                 if p_city and not city:
                     city = p_city
                 if p_reg and not region_code:

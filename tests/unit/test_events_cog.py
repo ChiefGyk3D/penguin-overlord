@@ -2422,9 +2422,10 @@ async def test_submit_surfaces_near_dup_merge_button_and_graceful_local_ai(cog, 
     card = channels[6000].sent[-1]
     fields = {f.name: f.value for f in card.embed.fields}
     assert fields['AI triage'] == 'Off-topic'
-    assert f'Possible duplicate of #{existing_id} (BSides San Francisco 2027, Mar 20 to 21, 2027) [AI: same]' in (
-        fields['Possible duplicate']
-    )
+    assert (
+        f'Possible duplicate of #{existing_id} (BSides San Francisco 2027, Mar 20 to 21, 2027) '
+        '[approved] [AI: same]'
+    ) in fields['Possible duplicate']
     custom_ids = [b.custom_id for b in card.view.children]
     assert f'eventmerge:{pid}:{existing_id}' in custom_ids
 
@@ -2512,3 +2513,102 @@ async def test_discover_command_single_source_unknown_source_and_status_runs(cog
     status_text = mod_status.response.sent[-1].content
     assert 'recent discovery:' in status_text
     assert '- bsides: queued=0, dup=0, offtopic=0, error=HTTP 503' in status_text
+
+
+async def test_review_card_omits_merge_button_for_rejected_dup_and_preserves_after_edit(cog):
+    guild, channels = wire(cog)
+    cog.today = lambda: dt.date(2027, 1, 15)
+
+    # Rejected near-duplicate: card warns with [rejected] status, but MUST NOT attach Merge button.
+    rej_id = await cog.store.insert(
+        event(title='BSides Detroit', fingerprint='bsides detroit:2027',
+              start_date='2027-05-29', end_date='2027-05-29', city='Detroit',
+              region_code='US-MI', country_code='US', status='rejected'),
+        actor_id=7, action='reject',
+    )
+    sub = interaction(user_id=42, guild=guild)
+    await cog.events_submit.callback(
+        cog, sub, title='BSidesDet 2027', topic='cyber', start='2027-05-29',
+        city='Detroit', where='US-MI', url='https://bsidesdetroit.org',
+    )
+    card = channels[6000].sent[-1]
+    fields = {f.name: f.value for f in card.embed.fields}
+    assert f'Possible duplicate of #{rej_id} (BSides Detroit, May 29, 2027) [rejected]' in (
+        fields['Possible duplicate']
+    )
+    assert not any(b.custom_id.startswith('eventmerge:') for b in card.view.children)
+
+    # Handle direct stale click targeting a rejected event cleanly.
+    mod = interaction(user_id=7, mod=True, guild=guild, client=cog.bot)
+    pending_id = (await cog.store.list_pending(GUILD))[0]['id']
+    await cog.handle_merge_button(mod, pending_id, rej_id)
+    assert 'status is rejected' in mod.response.sent[-1].content
+
+    # When an approved near-dup exists, editing the pending card preserves the warning + Merge button.
+    app_id = await cog.store.insert(
+        event(title='BSides Detroit 2027 Official', fingerprint='bsides detroit official:2027',
+              start_date='2027-05-29', end_date='2027-05-29', city='Detroit',
+              region_code='US-MI', country_code='US', status='approved'),
+        actor_id=7, action='import',
+    )
+    await cog.apply_edit(interaction(user_id=7, mod=True, guild=guild), pending_id, {'notes': 'edited'})
+    edited = channels[6000].messages[card.id].edits[-1]
+    assert f'eventmerge:{pending_id}:{app_id}' in [b.custom_id for b in edited.view.children]
+
+
+async def test_run_discovery_isolates_ht_crash_and_stops_fetching_after_queue_cap(cog, monkeypatch):
+    from utils import events_discovery as ed
+    guild, _ = wire(cog)
+    cog.cfg = cog.cfg.__class__(**{**cog.cfg.__dict__, 'discovery_max_queue': 1})
+
+    async def crash_ht(session, cache):
+        raise ValueError('corrupt cache')
+
+    monkeypatch.setattr(ht, 'fetch_or_cache', crash_ht)
+    fetched_keys: list[str] = []
+
+    async def fake_fetch_source(source, **kwargs):
+        fetched_keys.append(source.key)
+        return ed.SourceFetchReport(
+            source_key=source.key,
+            fetched_bytes=256,
+            candidates=(
+                ed.DiscoveredCandidate(
+                    title=f'Con From {source.key} 2027', start_date='2027-09-10', end_date='2027-09-10',
+                    city='Columbus', region_code='US-OH', country_code='US', scope='regional',
+                    url='https://example.org', topic='cyber',
+                    source_key=source.key, source_url=source.url,
+                ),
+            ),
+            invalid_count=0,
+            filtered_count=0,
+            error=None,
+        )
+
+    monkeypatch.setattr(ed, 'fetch_source_candidates', fake_fetch_source)
+    s1 = ed.DiscoverySource(
+        key='infosecmap', name='InfoSec Map', url='https://infosecmap.com/',
+        topic='cyber', countries=('US',), parser='infosecmap', extract='parser', enabled=True,
+    )
+    s2 = ed.DiscoverySource(
+        key='bsides', name='BSides', url='https://bsides.org/',
+        topic='cyber', countries=('US',), parser='bsides', extract='parser', enabled=True,
+    )
+
+    result = await cog.run_discovery(today=dt.date(2027, 1, 15), sources=(s1, s2))
+    # HT crash was recorded in event_discovery_runs and did not stop infosecmap;
+    # once infosecmap filled max_queue=1, bsides was NOT fetched.
+    assert fetched_keys == ['infosecmap']
+    assert result['queued'] == 1
+    runs = await cog.store.recent_discovery_runs(limit=5)
+    by_src = {r['source_key']: r for r in runs}
+    assert by_src['hackertracker']['finished_at'] is not None
+    assert 'ValueError' in (by_src['hackertracker']['error'] or '')
+    assert by_src['infosecmap']['queued'] == 1
+
+    # /events discover <source> with no guild reports an error rather than 'Discovery complete.'
+    wire(cog, channels={})
+    cog._discovery_sources = lambda: (s1,)
+    mod = interaction(user_id=7, mod=True, guild=guild)
+    await cog.events_discover.callback(cog, mod, source='infosecmap')
+    assert 'no events channel guild resolved' in mod.response.sent[-1].content.lower()

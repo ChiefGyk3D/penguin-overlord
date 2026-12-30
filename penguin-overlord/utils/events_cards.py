@@ -167,8 +167,14 @@ def review_card(
             m_start = match.start_date if hasattr(match, 'start_date') else match['start_date']
             m_end = match.end_date if hasattr(match, 'end_date') else match.get('end_date', m_start)
             m_dates = _format_near_dup_dates(m_start, m_end)
+            m_status = match.status if hasattr(match, 'status') else match.get('status')
             verdict = match.ai_verdict if hasattr(match, 'ai_verdict') else match.get('ai_verdict')
-            suffix = f' [AI: {verdict}]' if verdict else ''
+            tags = []
+            if m_status:
+                tags.append(f'[{clean_single_line(str(m_status))}]')
+            if verdict:
+                tags.append(f'[AI: {verdict}]')
+            suffix = (' ' + ' '.join(tags)) if tags else ''
             dup_lines.append(f'Possible duplicate of #{eid} ({m_title}, {m_dates}){suffix}')
         embed.add_field(name='Possible duplicate', value='\n'.join(dup_lines)[:1024], inline=False)
     # Plain names, not mentions: the review channel must never ping.

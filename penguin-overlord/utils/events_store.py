@@ -16,7 +16,7 @@ from collections.abc import Sequence
 from datetime import date, datetime, timedelta, timezone
 
 from utils.database import ModerationDatabase
-from utils.events_logic import clean_single_line, fingerprint
+from utils.events_logic import clean_single_line, fingerprint, strip_inferred_location_note
 
 logger = logging.getLogger(__name__)
 
@@ -181,7 +181,7 @@ class EventsStore:
                 return False, pending, target
             if pending['guild_id'] != target['guild_id']:
                 return False, pending, target
-            if pending['status'] != 'pending' or target['status'] == 'retired':
+            if pending['status'] != 'pending' or target['status'] not in ('approved', 'pending'):
                 return False, pending, target
             now = _utcnow()
             reason = f'Merged into #{target_id}'
@@ -197,11 +197,14 @@ class EventsStore:
                     await self._conn.rollback()
                     return False, await self._get_unlocked(pending_id), target
 
-                backfill = {
-                    col: pending[col]
-                    for col in MERGE_BACKFILL_COLUMNS
-                    if not target.get(col) and pending.get(col)
-                }
+                backfill = {}
+                for col in MERGE_BACKFILL_COLUMNS:
+                    if not target.get(col) and pending.get(col):
+                        val = pending[col]
+                        if col == 'source_note':
+                            val = strip_inferred_location_note(val)
+                        if val:
+                            backfill[col] = val
                 if backfill:
                     backfill['updated_at'] = now
                     assignments = ', '.join(f'{col} = ?' for col in backfill)
@@ -686,6 +689,13 @@ class EventsStore:
         except (ValueError, TypeError):
             out['proposed'] = {}
         return out
+
+    async def has_open_proposal(self, event_id: int) -> bool:
+        cursor = await self._conn.execute(
+            "SELECT 1 FROM event_proposals WHERE event_id = ? AND status = 'open' LIMIT 1",
+            (event_id,),
+        )
+        return await cursor.fetchone() is not None
 
     async def get_proposal(self, proposal_id: int) -> dict | None:
         cursor = await self._conn.execute('SELECT * FROM event_proposals WHERE id = ?', (proposal_id,))

@@ -487,6 +487,8 @@ _CITY_HINTS: Mapping[str, tuple[str, Optional[str], str]] = {
     'san diego': ('San Diego', 'US-CA', 'US'),
     'st louis': ('St. Louis', 'US-MO', 'US'),
     'san jose': ('San Jose', 'US-CA', 'US'),
+    'pasadena': ('Pasadena', 'US-CA', 'US'),
+    'san ramon': ('San Ramon', 'US-CA', 'US'),
     'new york': ('New York', 'US-NY', 'US'),
     'washington dc': ('Washington, D.C.', 'US-DC', 'US'),
     'albuquerque': ('Albuquerque', 'US-NM', 'US'),
@@ -954,6 +956,11 @@ def format_source_note(base_note: Optional[str], *, inferred_location: bool) -> 
 
 # -- fuzzy near-duplicate detection --------------------------------------------
 
+_SERIES_BRANDS = frozenset({
+    'bsides', 'defcon', 'owasp', 'sans', 'blackhat', 'rsa',
+    'linuxfest', 'hamfest', 'arrl',
+})
+
 _SERIES_STOPWORDS = frozenset({
     'the', 'and', 'for', 'with', 'of', 'in', 'at', 'on', 'annual',
     'conference', 'con', 'summit', 'expo', 'event', 'events', 'fest',
@@ -1096,6 +1103,22 @@ def _locations_conflict(cand: Mapping, existing: Mapping) -> bool:
     return False
 
 
+def _extract_brands(tokens: Sequence[str]) -> set[str]:
+    brands = {t for t in tokens if t in _SERIES_BRANDS}
+    joined = ' '.join(tokens)
+    if 'def con' in joined:
+        brands.add('defcon')
+    if 'black hat' in joined:
+        brands.add('blackhat')
+    return brands
+
+
+def _topics_conflict(cand: Mapping, existing: Mapping) -> bool:
+    t1 = str(cand.get('topic') or '').strip().lower()
+    t2 = str(existing.get('topic') or '').strip().lower()
+    return bool(t1 and t2 and t1 != 'other' and t2 != 'other' and t1 != t2)
+
+
 def _score_near_duplicate(cand: Mapping, existing: Mapping) -> Optional[tuple[float, str]]:
     cand_title = str(cand.get('title') or '')
     exist_title = str(existing.get('title') or '')
@@ -1111,7 +1134,7 @@ def _score_near_duplicate(cand: Mapping, existing: Mapping) -> Optional[tuple[fl
     # Exact canonical / compact match (catches 'DEF CON' vs 'DEFCON',
     # 'BSidesSF' vs 'BSides San Francisco', 'CircleCityCon' vs 'Circle City Con').
     if canon_a == canon_b or compact_a == compact_b:
-        if loc_conflict and (disc_a or disc_b):
+        if loc_conflict:
             return None
         return 1.0, 'canonical title match'
 
@@ -1133,20 +1156,21 @@ def _score_near_duplicate(cand: Mapping, existing: Mapping) -> Optional[tuple[fl
 
     # Both have discriminating tokens: never collide distinct series cities
     # (e.g. 'BSides Austin' vs 'BSides Boston' has disc {'austin'} vs {'boston'}).
-    if loc_conflict:
+    if loc_conflict or _topics_conflict(cand, existing):
+        return None
+
+    brands_a = _extract_brands(toks_a)
+    brands_b = _extract_brands(toks_b)
+    if brands_a != brands_b:
         return None
 
     # Subset of discriminating tokens (catches 'BSides RDU (Raleigh-Durham)' vs
     # 'BSides RDU', 'GrrCON' vs 'GrrCON Grand Rapids', 'Dayton Hamvention' vs 'Hamvention').
     if set_a <= set_b or set_b <= set_a:
-        # Ensure series words don't conflict when both name a different series.
-        series_a = {t for t in toks_a if t in _SERIES_STOPWORDS and len(t) >= 4}
-        series_b = {t for t in toks_b if t in _SERIES_STOPWORDS and len(t) >= 4}
-        if not (series_a and series_b and not (series_a & series_b)):
-            smaller = min(len(set_a), len(set_b))
-            larger = max(len(set_a), len(set_b))
-            score = 0.85 + 0.14 * (smaller / larger)
-            return round(score, 3), 'token subset match'
+        smaller = min(len(set_a), len(set_b))
+        larger = max(len(set_a), len(set_b))
+        score = 0.85 + 0.14 * (smaller / larger)
+        return round(score, 3), 'token subset match'
 
     # Fuzzy similarity on the discriminating part only (so shared 'bsides '
     # prefix never inflates the ratio of 'BSides Austin' vs 'BSides Boston').
@@ -1203,5 +1227,6 @@ def find_near_duplicates(
             score=score,
             reason=reason,
         ))
-    matches.sort(key=lambda m: (-m.score, m.event_id))
+    status_rank = {'approved': 0, 'pending': 1, 'cancelled': 2, 'rejected': 3}
+    matches.sort(key=lambda m: (status_rank.get(m.status, 9), -m.score, m.event_id))
     return matches[:limit]

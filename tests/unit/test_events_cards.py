@@ -418,7 +418,7 @@ def test_review_card_displays_ai_triage_and_near_duplicate_warning(regions):
     )
     fields = {f.name: f.value for f in embed.fields}
     assert fields['AI triage'] == 'Relevant'
-    assert 'Possible duplicate of #9 (BSides San Francisco 2027, Mar 20 to 21, 2027) [AI: same]' in (
+    assert 'Possible duplicate of #9 (BSides San Francisco 2027, Mar 20 to 21, 2027) [approved] [AI: same]' in (
         fields['Possible duplicate']
     )
     blob = (embed.title or '') + (embed.description or '') + ''.join(f.value for f in embed.fields)

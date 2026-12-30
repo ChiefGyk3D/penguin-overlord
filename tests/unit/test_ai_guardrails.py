@@ -283,3 +283,12 @@ def test_operator_blocklist_repeated_chars_has_no_regex_backtracking(monkeypatch
     elapsed = time.monotonic() - started
     assert elapsed < 0.25, f'regex matching took too long: {elapsed:.3f}s'
     assert find_blocked_terms('a' * 16) == ['a' * 16]
+
+
+def test_operator_blocklist_fails_closed_when_term_cap_exceeded(monkeypatch, tmp_path):
+    from ai.guardrails import _MAX_OPERATOR_LIST_TERMS, find_blocked_terms
+
+    monkeypatch.setenv('DATA_DIR', str(tmp_path))
+    lines = '\n'.join(f'term{i}' for i in range(_MAX_OPERATOR_LIST_TERMS + 1)) + '\n'
+    (tmp_path / 'blocklist.txt').write_text(lines, encoding='utf-8')
+    assert find_blocked_terms('harmless text') == ['operator-blocklist-unreadable']

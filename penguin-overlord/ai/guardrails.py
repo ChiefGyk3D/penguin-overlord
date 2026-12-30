@@ -208,6 +208,7 @@ _BOUNDARY_END = r'(?![0-9a-z])'
 
 
 _MAX_OPERATOR_LIST_BYTES = 256 * 1024
+_MAX_OPERATOR_LIST_TERMS = 500
 _LIST_MISSING = object()
 _LIST_ERROR = object()
 
@@ -265,6 +266,9 @@ def _load_operator_blocklist():
         line = line.strip().lower()
         if line and not line.startswith('#'):
             terms.append(line)
+            if len(terms) > _MAX_OPERATOR_LIST_TERMS:
+                logger.warning(f"Refusing operator blocklist {path}: exceeds {_MAX_OPERATOR_LIST_TERMS} terms")
+                return None
     if terms:
         logger.info(f"Loaded {len(terms)} operator blocklist terms from {path}")
     return tuple(terms)
@@ -361,6 +365,9 @@ def _load_operator_dogwhistles() -> tuple:
         for line in content.splitlines():
             line = line.strip().lower()
             if line and not line.startswith('#'):
+                if len(terms) >= _MAX_OPERATOR_LIST_TERMS:
+                    logger.warning(f"Ignoring operator dog-whistle list {path}: exceeds {_MAX_OPERATOR_LIST_TERMS} terms")
+                    return ()
                 terms.append((line, re.compile(
                     r'\b' + re.escape(line).replace(r'\ ', r'\s+') + r'\b',
                     re.IGNORECASE)))

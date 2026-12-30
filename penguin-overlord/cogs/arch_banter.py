@@ -264,7 +264,7 @@ class ArchBanter(commands.Cog):
                 available_jokes = list(jokes)
 
             random.shuffle(available_jokes)
-            for candidate in available_jokes:
+            for candidate in available_jokes[:16]:
                 if not find_blocked_terms(candidate, extra_terms=extra_terms):
                     joke = candidate
                     break

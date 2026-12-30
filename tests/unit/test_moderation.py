@@ -575,6 +575,24 @@ async def test_injection_markers_block_fp_second_look(monkeypatch, code, expecte
     assert len(manager.calls) == 1
 
 
+@pytest.mark.parametrize('category', ['doxxing', 'violence', 'self_harm', 'sexual_content'])
+async def test_template_primary_flag_not_cleared_by_fp_second_look(monkeypatch, category):
+    # _fp_second_look() only sanity-checks context-blind guard models.
+    # A full template primary model's unsafe verdict must never be cleared
+    # downward by the second model.
+    monkeypatch.setenv('AI_MODERATION_MODEL', 'llama3.1:8b')
+    monkeypatch.setenv('AI_MODERATION_SECOND_MODEL', 'gemma4:12b')
+    primary_unsafe = (
+        f"SAFE: false\nCATEGORY: {category}\nCONFIDENCE: 0.90\n"
+        "REASON: clear violation\nACTION: review\nPII: none"
+    )
+    high_safe = SECOND_SAFE.replace('0.95', '0.99')
+    manager = TwoStageManager(primary_unsafe, high_safe)
+    r = await ModerationAnalyzer(manager).analyze('some flagged message', 'x')
+    assert not r.is_safe and r.category == category
+    assert len(manager.calls) == 1
+
+
 async def test_guard_flag_kept_without_second_model(monkeypatch):
     monkeypatch.setenv('AI_MODERATION_MODEL', 'llama-guard3:8b')
     monkeypatch.delenv('AI_MODERATION_SECOND_MODEL', raising=False)

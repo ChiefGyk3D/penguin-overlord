@@ -554,7 +554,8 @@ class ModerationAnalyzer:
 
         safe_content = sanitize_input(message_content, max_length=1500)
 
-        if _moderation_uses_guard_model(self._ai):
+        uses_guard = _moderation_uses_guard_model(self._ai)
+        if uses_guard:
             # Llama Guard's chat template wraps whatever we send in its own
             # classification task and assesses the ENTIRE user turn as the
             # conversation. Any metadata we add — username wrapper, channel
@@ -608,7 +609,8 @@ class ModerationAnalyzer:
             )
             if second is not None:
                 return second
-        elif (not result.denylist_hit
+        elif (uses_guard
+                and not result.denylist_hit
                 and not find_injection_markers(message_content)
                 and result.category in (FP_SECOND_LOOK_CATEGORIES
                                         | _second_opinion_categories(self.moderation))):

@@ -101,6 +101,8 @@ def test_main_quadlet_has_required_sections_and_directives():
     service = unit["Service"]
     assert service.get("Restart") == "on-failure"
     assert service.get("RestartSec") == "30"
+    assert service.get("MemoryMax") == "512M"
+    assert service.get("CPUQuota") == "100%"
 
 
 def test_news_template_quadlet_and_timer_consistency():
@@ -150,17 +152,19 @@ def test_news_template_quadlet_and_timer_consistency():
 def test_macvlan_network_examples_do_not_set_network_level_dns(path: Path):
     text = path.read_text(encoding="utf-8")
     # Netavark rejects --dns on macvlan networks; DNS= belongs in [Container].
+    # Match both active [Network] blocks (in docs) and commented # [Network]
+    # template snippets (in deploy/podman/penguin-overlord.container).
     network_blocks = re.findall(
-        r"\[Network\]\n(.*?)(?:\n\s*#?\s*\n|\n```|\n\s*(?:#\s*)?\[|\Z)",
+        r"^[ \t]*#?[ \t]*\[Network\][ \t]*\n(.*?)(?:\n[ \t]*#?[ \t]*\n|\n```|\n[ \t]*#?[ \t]*\[|\Z)",
         text,
-        flags=re.DOTALL,
+        flags=re.DOTALL | re.MULTILINE,
     )
-    assert network_blocks, f"Expected [Network] macvlan example in {path.relative_to(REPO_ROOT)}"
-    for block in network_blocks:
-        if "Driver=macvlan" in block:
-            assert not re.search(r"^\s*#?\s*DNS=", block, flags=re.MULTILINE), (
-                f"macvlan [Network] block in {path.relative_to(REPO_ROOT)} must not set DNS="
-            )
+    macvlan_blocks = [block for block in network_blocks if "Driver=macvlan" in block]
+    assert macvlan_blocks, f"Expected [Network] macvlan example in {path.relative_to(REPO_ROOT)}"
+    for block in macvlan_blocks:
+        assert not re.search(r"^\s*#?\s*DNS=", block, flags=re.MULTILINE), (
+            f"macvlan [Network] block in {path.relative_to(REPO_ROOT)} must not set DNS="
+        )
 
 
 @pytest.mark.parametrize(
@@ -191,6 +195,8 @@ def test_entrypoint_mentions_docker_and_podman_and_passes_syntax_checks():
     assert "UserNS=keep-id:uid=" in text
     assert ":z" in text
     assert "docker " in text
+    assert "docker compose restart" in text
+    assert "docker-compose restart" in text
 
     bash_check = subprocess.run(
         ["bash", "-n", str(ENTRYPOINT)],

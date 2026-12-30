@@ -78,6 +78,9 @@ HealthOnFailure=none
 Restart=on-failure
 RestartSec=30
 TimeoutStartSec=300
+# Match docker-compose.yml resource limits (1.0 CPU, 512M RAM).
+MemoryMax=512M
+CPUQuota=100%
 
 [Install]
 WantedBy=default.target

@@ -102,7 +102,9 @@ What this does:
 sudo chown -R "${USER}:${USER}" ~/penguin-overlord/data
 
 # If migrating from a Docker named volume (penguin-overlord_penguin-data),
-# export its contents into ~/penguin-overlord/data first:
+# run the final cold export AFTER stopping the Docker bot and timers in
+# Section 8 Step C so SQLite WAL/SHM and JSON state files are consistent and
+# no writes occur after the copy:
 mkdir -p ~/penguin-overlord/data
 docker run --rm \
   -v penguin-overlord_penguin-data:/src:ro \
@@ -312,6 +314,9 @@ sudo systemctl disable --now penguin-overlord.service
 } | sort -u | while read -r unit; do
   [ -n "$unit" ] && sudo systemctl disable --now "$unit"
 done
+
+# If migrating from a Docker named volume, run the cold volume export from
+# Section 3 now (while Docker is stopped) before fixing ownership below.
 
 # Fix data ownership for your unprivileged user
 sudo chown -R "${USER}:${USER}" ~/penguin-overlord/data

@@ -42,7 +42,7 @@ if [ -d "/app/data" ]; then
             echo ""
             echo -e "${CYAN}  # Docker - OR if using a host bind mount (./data):${NC}"
             echo -e "  sudo chown -R ${PENGUIN_UID}:${PENGUIN_GID} ./data"
-            echo -e "  docker compose restart"
+            echo -e "  docker compose restart   # or: docker-compose restart"
             echo ""
             echo -e "${CYAN}  # Rootless Podman / Quadlet - map your host user to ${PENGUIN_UID}:${PENGUIN_GID} and label SELinux:${NC}"
             echo -e "  # Use UserNS=keep-id:uid=${PENGUIN_UID},gid=${PENGUIN_GID} and mount ./data:/app/data:z"

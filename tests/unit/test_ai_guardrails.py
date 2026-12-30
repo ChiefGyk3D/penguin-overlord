@@ -247,17 +247,26 @@ def test_homoglyph_detection_respects_multilingual_chat():
     assert find_evasion_markers('καλημέρα σε όλους') == []
 
 
-def test_operator_blocklist_refuses_fifo_and_symlink(monkeypatch, tmp_path):
+def test_operator_blocklist_fails_closed_on_fifo_symlink_oversize_and_bad_utf8(monkeypatch, tmp_path):
     import os
-    from ai.guardrails import find_blocked_terms
+    from ai.guardrails import _MAX_OPERATOR_LIST_BYTES, find_blocked_terms
 
     monkeypatch.setenv('DATA_DIR', str(tmp_path))
-    fifo = tmp_path / 'blocklist.txt'
-    os.mkfifo(fifo)
     assert find_blocked_terms('harmless text') == []
 
-    fifo.unlink()
+    bl = tmp_path / 'blocklist.txt'
+    os.mkfifo(bl)
+    assert find_blocked_terms('harmless text') == ['operator-blocklist-unreadable']
+
+    bl.unlink()
     real = tmp_path / 'real.txt'
     real.write_text('customterm\n', encoding='utf-8')
-    os.symlink(real, tmp_path / 'blocklist.txt')
-    assert find_blocked_terms('customterm') == []
+    os.symlink(real, bl)
+    assert find_blocked_terms('customterm') == ['operator-blocklist-unreadable']
+
+    bl.unlink()
+    bl.write_bytes(b'x' * (_MAX_OPERATOR_LIST_BYTES + 1))
+    assert find_blocked_terms('harmless text') == ['operator-blocklist-unreadable']
+
+    bl.write_bytes(b'\xff\xfe')
+    assert find_blocked_terms('harmless text') == ['operator-blocklist-unreadable']

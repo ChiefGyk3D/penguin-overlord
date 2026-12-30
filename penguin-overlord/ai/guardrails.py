@@ -207,22 +207,28 @@ _BOUNDARY_END = r'(?![0-9a-z])'
 
 
 _MAX_OPERATOR_LIST_BYTES = 256 * 1024
+_LIST_MISSING = object()
+_LIST_ERROR = object()
 
 
 def _read_regular_text(path: Path, max_bytes: int = _MAX_OPERATOR_LIST_BYTES):
-    """Read a small regular UTF-8 file without following symlinks or blocking on a FIFO."""
+    """Read a small regular UTF-8 file without following symlinks or blocking on a FIFO.
+
+    Returns the file text, `_LIST_MISSING` when the optional file does not exist,
+    or `_LIST_ERROR` when the path exists but cannot be safely read.
+    """
     flags = os.O_RDONLY | getattr(os, 'O_NOFOLLOW', 0) | getattr(os, 'O_NONBLOCK', 0)
     try:
         fd = os.open(os.fspath(path), flags)
     except FileNotFoundError:
-        return None
+        return _LIST_MISSING
     except OSError as e:
         logger.error(f"Could not open operator list {path}: {type(e).__name__}")
-        return None
+        return _LIST_ERROR
     try:
         if not stat.S_ISREG(os.fstat(fd).st_mode):
-            logger.warning(f"Ignoring non-regular operator list {path}")
-            return None
+            logger.warning(f"Refusing non-regular operator list {path}")
+            return _LIST_ERROR
         chunks, total = [], 0
         while total <= max_bytes:
             chunk = os.read(fd, min(65536, max_bytes + 1 - total))
@@ -231,22 +237,28 @@ def _read_regular_text(path: Path, max_bytes: int = _MAX_OPERATOR_LIST_BYTES):
             chunks.append(chunk)
             total += len(chunk)
         if total > max_bytes:
-            logger.warning(f"Ignoring oversize operator list {path} (limit {max_bytes} bytes)")
-            return None
+            logger.warning(f"Refusing oversize operator list {path} (limit {max_bytes} bytes)")
+            return _LIST_ERROR
         return b''.join(chunks).decode('utf-8')
     except (OSError, UnicodeDecodeError) as e:
         logger.error(f"Could not read operator list {path}: {type(e).__name__}")
-        return None
+        return _LIST_ERROR
     finally:
         os.close(fd)
 
 
-def _load_operator_blocklist() -> tuple:
-    """Optional operator-extended blocklist: one term per line, # comments."""
+def _load_operator_blocklist():
+    """Optional operator-extended blocklist: one term per line, # comments.
+
+    Returns a tuple of terms (empty when absent), or None when a configured
+    blocklist exists but could not be safely read (callers fail closed).
+    """
     path = Path(resolve_data_dir()) / 'blocklist.txt'
     content = _read_regular_text(path)
-    if content is None:
+    if content is _LIST_MISSING:
         return ()
+    if content is _LIST_ERROR:
+        return None
     terms = []
     for line in content.splitlines():
         line = line.strip().lower()
@@ -341,7 +353,7 @@ def _load_operator_dogwhistles() -> tuple:
     matched with word boundaries; # comments."""
     path = Path(resolve_data_dir()) / 'dogwhistles.txt'
     content = _read_regular_text(path)
-    if content is None:
+    if content in (_LIST_MISSING, _LIST_ERROR):
         return ()
     try:
         terms = []
@@ -437,7 +449,12 @@ def find_blocked_terms(text: str, extra_terms: tuple = None) -> list:
     folded = _fold(text)
     leet = folded.translate(_LEET_MAP)
 
-    terms = _DENY_TERMS + (extra_terms if extra_terms is not None else _load_operator_blocklist())
+    if extra_terms is None:
+        loaded = _load_operator_blocklist()
+        if loaded is None:
+            return ['operator-blocklist-unreadable']
+        extra_terms = loaded
+    terms = _DENY_TERMS + extra_terms
     hits = []
     for term, pattern, use_leet in _compiled_terms(terms):
         if pattern.search(leet if use_leet else folded):

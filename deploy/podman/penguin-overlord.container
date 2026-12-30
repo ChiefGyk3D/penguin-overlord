@@ -1,0 +1,83 @@
+# Penguin Overlord - Rootless Podman Quadlet Unit
+#
+# Install for your unprivileged user (recommended):
+#   mkdir -p ~/.config/containers/systemd
+#   cp deploy/podman/penguin-overlord.container ~/.config/containers/systemd/
+#   # Adjust %h/penguin-overlord paths below if your checkout lives elsewhere.
+#   systemctl --user daemon-reload
+#   systemctl --user start penguin-overlord.service
+#
+# Enable linger once so user services start on boot and keep running after logout:
+#   loginctl enable-linger "$USER"
+#
+# See docs/deployment/PODMAN.md for full setup, migration, and rollback steps.
+
+[Unit]
+Description=Penguin Overlord Discord Bot (Podman Quadlet)
+After=network-online.target
+Wants=network-online.target
+
+[Container]
+ContainerName=penguin-overlord
+Image=ghcr.io/chiefgyk3d/penguin-overlord:latest
+
+# Secrets and configuration (.env containing DISCORD_BOT_TOKEN or DOPPLER_TOKEN).
+# Replace %h/penguin-overlord with your actual directory if stored elsewhere.
+EnvironmentFile=%h/penguin-overlord/.env
+
+# Persistent cog state and feed caches.
+# The lowercase :z label applies a shared SELinux context so both the main bot
+# and oneshot timer containers (penguin-news@.container) can write to /app/data.
+Volume=%h/penguin-overlord/data:/app/data:z
+
+# Map the invoking host user's UID/GID to container UID/GID 999:999 (penguin).
+# Files written inside /app/data stay owned by your host user on disk, and
+# timer containers using the same UserNS setting never fight over ownership.
+UserNS=keep-id:uid=999,gid=999
+
+# Stream container stdout/stderr directly into systemd-journald (no json-file).
+LogDriver=journald
+
+# Healthcheck: checks http://127.0.0.1:${METRICS_PORT:-9200}/metrics when
+# METRICS_ENABLED=true and exits 0 as a liveness no-op otherwise.
+HealthCmd=python scripts/healthcheck.py
+HealthInterval=30s
+HealthTimeout=10s
+HealthStartPeriod=30s
+HealthRetries=3
+# Default to none so a transient metrics/gateway blip does not kill-loop before
+# METRICS_ENABLED=true is tuned. Switch to HealthOnFailure=kill once verified.
+HealthOnFailure=none
+
+# Optional: enable automatic registry updates via podman-auto-update.timer.
+# Uncomment the line below and run:
+#   systemctl --user enable --now podman-auto-update.timer
+# AutoUpdate=registry
+
+# Optional: rootful macvlan / dedicated VLAN static IP placement.
+# Rootless Podman uses pasta or slirp4netns for outbound traffic and cannot
+# attach directly to a host macvlan NIC. If you require a dedicated VLAN IP,
+# install this unit under /etc/containers/systemd/ (rootful), create a matching
+# /etc/containers/systemd/penguin-vlan.network file, and uncomment the lines
+# below using your own subnet (RFC 5737 documentation IPs shown):
+#
+#   /etc/containers/systemd/penguin-vlan.network:
+#     [Network]
+#     Driver=macvlan
+#     Subnet=192.0.2.0/24
+#     Gateway=192.0.2.1
+#     DNS=192.0.2.1
+#     Options=parent=eth0
+#
+#   In this [Container] section:
+# Network=penguin-vlan.network
+# IP=192.0.2.54
+# DNS=192.0.2.1
+
+[Service]
+Restart=on-failure
+RestartSec=30
+TimeoutStartSec=300
+
+[Install]
+WantedBy=default.target

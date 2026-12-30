@@ -175,6 +175,15 @@ docker run -d \
   penguin-overlord:local
 ```
 
+## 🦭 Rootless Podman and systemd Quadlet
+
+For daemonless, rootless container deployments managed natively by systemd,
+use the Quadlet templates under `deploy/podman/` and follow the migration
+and setup guide in [PODMAN.md](PODMAN.md). It covers `loginctl enable-linger`,
+deterministic `UID/GID 999:999` mapping via `UserNS=keep-id:uid=999,gid=999`,
+shared `:z` SELinux volume labeling across the bot and timer containers,
+`journald` logging, Quadlet healthchecks, and networking tradeoffs.
+
 ## 🐍 Python Deployment
 
 ### Manual Setup

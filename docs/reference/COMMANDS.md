@@ -17,7 +17,7 @@ the same PR.
 - *Gate* is the `.env` flag the cog needs; without it the command is
   absent or answers "off".
 
-Totals: 101 commands in 28 cogs (67 hybrid, 27 slash-only, 7 prefix-only).
+Totals: 104 commands in 28 cogs (67 hybrid, 30 slash-only, 7 prefix-only).
 Six more cogs have no commands and are listed at the end.
 
 ## Help and admin
@@ -193,16 +193,19 @@ Reminders tag the picker roles for the event's topic, region and country.
 
 | Command | Arguments | What it does | Who |
 | --- | --- | --- | --- |
-| `/events list [topic] [where] [page]` | topic: cyber, ham, foss, other; where: a state, province, country or Online | Approved events in the next year, five per page. | everyone |
-| `/events next` | | The next 30 days. | everyone |
-| `/events search <query>` | title or city | Search approved events. | everyone |
+| `/events list [topic] [where] [page]` | topic: cyber, ham, foss, other; where: a state, province, country or Online | Approved events in the next year, five per page, with interactive Previous/Next buttons. | everyone |
+| `/events next [topic]` | optional topic filter | The next 30 days, paginated with Previous/Next buttons. | everyone |
+| `/events search <query>` | title or city | Search approved events, paginated ephemerally. | everyone |
+| `/events info <id>` | event id | Full event details, Google Calendar link, `.ics` hint, and recent audit trail for moderators. | everyone |
+| `/events ical [topic] [where]` | optional topic and place filters | Download matching upcoming approved events as a `con-recon-events.ics` file. | everyone |
 | `/events submit <title> <topic> <start> <city> <where> [end] [url] [notes] [national]` | dates as YYYY-MM-DD; title up to 120 characters, city up to 80, notes up to 500 | Propose an event; it lands in the review queue. Up to three open submissions per member. | everyone |
 | `/events mine` | | Your submissions and their status. | everyone |
-| `/events pending [repost]` | repost: re-send the review cards | The review queue. | moderators |
+| `/events pending [repost]` | repost: re-send the review cards | Paginated review queue with review-card jump links and `Location TBD` badges. | moderators |
 | `/events approve <id>`, `/events reject <id> <reason>` | | Decide a pending event (the card's buttons do the same). | moderators |
-| `/events edit <id>` | | Open the edit modal for any live event. | moderators |
+| `/events confirm <id>` | event id | Flip an event's estimated dates to confirmed and refresh its review card. | moderators |
+| `/events edit <id> [topic] [recurrence] [date_status]` | optional quick-edit fields | Open the edit modal when no field overrides are given, or update topic, recurrence, or date status directly. | moderators |
 | `/events cancel <id> <reason>` | | Cancel an approved event; members who were told about it get one notice. | moderators |
-| `/events discover` | | Reads Hacker Tracker now and queues unknown cons for review; reports fetched, new, linked, mismatches, skipped. | moderators |
+| `/events discover` | | Reads Hacker Tracker now (1-hour per-server cooldown, works even when the Monday auto-schedule is off) and queues unknown cons for review. | moderators |
 | `/events status` | | Config, counts, next post and sweep, missing roles, discovery on or off, and whether the bot may mention roles and post embeds in the events and review channels. | moderators |
 
 ## Fun and utilities (hybrid, everyone)

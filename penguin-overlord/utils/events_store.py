@@ -12,6 +12,7 @@ event_audit row in the same call, so the trail cannot drift from the data.
 
 import json
 import logging
+from collections.abc import Sequence
 from datetime import datetime, timedelta, timezone
 
 from utils.database import ModerationDatabase
@@ -172,7 +173,7 @@ class EventsStore:
         cursor = await self._conn.execute(sql, params)
         return [dict(r) for r in await cursor.fetchall()]
 
-    async def search(self, guild_id: int, query: str, *, today: str, limit: int = 10) -> list[dict]:
+    async def search(self, guild_id: int, query: str, *, today: str, limit: int = 50) -> list[dict]:
         like = f'%{_like_escape(query.strip().lower())}%'
         cursor = await self._conn.execute(
             r"""SELECT * FROM events
@@ -190,7 +191,7 @@ class EventsStore:
 
     # -- moderation ---------------------------------------------------------
 
-    async def list_pending(self, guild_id: int, limit: int = 15) -> list[dict]:
+    async def list_pending(self, guild_id: int, limit: int = 200) -> list[dict]:
         cursor = await self._conn.execute(
             """SELECT * FROM events WHERE guild_id = ? AND status = 'pending'
                ORDER BY id ASC LIMIT ?""", (guild_id, limit))
@@ -330,19 +331,33 @@ class EventsStore:
             await self._conn.commit()
             return cursor.rowcount
 
-    async def dated_reminder_sent(self, event_id: int) -> bool:
-        """Has a 30/7/1-style window actually gone out? Decides whether a
-        change or cancellation is worth a notice: nobody saw an event that
-        was never announced. An explicit allowlist rather than excluding
-        'changed'/'cancelled' by name: a change notice for a second edit is
-        scoped to its own window (`changed:<start_date>:<city>|<region>`, so
-        a repeat edit, including a venue move that keeps the date, is not
-        swallowed by the UNIQUE index on the first claim), and that scoped
-        window must not be mistaken for a dated reminder either."""
-        cursor = await self._conn.execute(
-            """SELECT 1 FROM event_reminders
-               WHERE event_id = ? AND posted_at IS NOT NULL AND window IN ('30', '7', '1')
-               LIMIT 1""", (event_id,))
+    async def dated_reminder_sent(self, event_id: int, windows: Sequence[int] | None = None) -> bool:
+        """Has a dated countdown reminder actually gone out? Decides whether
+        a change or cancellation is worth a notice: nobody saw an event that
+        was never announced.
+
+        When `windows` is provided, only those numeric countdown windows
+        count. When omitted, any non-empty all-digit window counts (e.g.
+        '30', '14', '7', '3', '1'), while non-numeric windows such as
+        'changed', 'changed:<date>:<place>', 'cancelled', or 'digest:<date>'
+        are strictly excluded."""
+        if windows is not None:
+            keys = sorted({str(int(w)) for w in windows})
+            if not keys:
+                return False
+            marks = ', '.join('?' for _ in keys)
+            cursor = await self._conn.execute(
+                f"""SELECT 1 FROM event_reminders
+                    WHERE event_id = ? AND posted_at IS NOT NULL AND window IN ({marks})
+                    LIMIT 1""",  # noqa: S608  # placeholders only, values are bound
+                (event_id, *keys))
+        else:
+            cursor = await self._conn.execute(
+                """SELECT 1 FROM event_reminders
+                   WHERE event_id = ? AND posted_at IS NOT NULL
+                     AND window != '' AND window NOT GLOB '*[^0-9]*'
+                   LIMIT 1""",
+                (event_id,))
         return await cursor.fetchone() is not None
 
     async def approved_between(self, start: str, end: str) -> list[dict]:

@@ -259,6 +259,22 @@ async def test_dated_reminder_sent_ignores_a_scoped_changed_window(store):
     assert await store.dated_reminder_sent(ids['grr']) is False
 
 
+async def test_dated_reminder_sent_accepts_custom_numeric_windows(store):
+    ids = await _seed(store)
+    rid = await store.claim_reminder(ids['grr'], '14', channel_id=99)
+    await store.mark_reminder_sent(rid, message_id=1, roles_mentioned='')
+    assert await store.dated_reminder_sent(ids['grr']) is True
+    assert await store.dated_reminder_sent(ids['grr'], windows=(14, 3)) is True
+    assert await store.dated_reminder_sent(ids['grr'], windows=(30, 7, 1)) is False
+    assert await store.dated_reminder_sent(ids['grr'], windows=()) is False
+    # Non-numeric windows like digest or cancelled never match.
+    rid_cancel = await store.claim_reminder(ids['ham'], 'cancelled', channel_id=99)
+    await store.mark_reminder_sent(rid_cancel, message_id=2, roles_mentioned='')
+    rid_digest = await store.claim_reminder(ids['ham'], 'digest:2026-09-07', channel_id=99)
+    await store.mark_reminder_sent(rid_digest, message_id=3, roles_mentioned='')
+    assert await store.dated_reminder_sent(ids['ham']) is False
+
+
 async def test_approved_between_spans_guilds(store):
     await _seed(store)
     await store.insert(event(guild_id=2, title='Other', fingerprint='other:2026',

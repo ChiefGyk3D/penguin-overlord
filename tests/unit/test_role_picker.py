@@ -295,6 +295,17 @@ def test_provision_check_passes_when_fine():
 
 # -- the events system depends on these role names --------------------------------
 
+def test_country_panel_splits_into_two_groups_with_key_hubs():
+    panel = rp.load_panels()['country']
+    assert len(panel.groups) == 2
+    for group in panel.groups:
+        assert 1 <= len(group.options) <= 25
+    roles = set(panel.role_names())
+    for hub in ('United Arab Emirates', 'Singapore', 'Belgium', 'Switzerland',
+                'Austria', 'South Korea', 'Taiwan', 'Saudi Arabia', 'International'):
+        assert hub in roles, hub
+
+
 def test_every_region_role_name_exists_in_exactly_one_panel():
     from utils.events_logic import TOPIC_ROLES, load_regions
     panels = rp.load_panels()
@@ -304,6 +315,8 @@ def test_every_region_role_name_exists_in_exactly_one_panel():
             owners.setdefault(name, []).append(key)
     regions = load_regions()
     wanted = list(regions.regions.values()) + list(regions.countries.values()) + list(TOPIC_ROLES.values())
+    if regions.fallback_role:
+        wanted.append(regions.fallback_role)
     problems = {name: owners.get(name, []) for name in wanted if len(owners.get(name, [])) != 1}
     assert not problems, f'role names not owned by exactly one panel: {problems}'
 

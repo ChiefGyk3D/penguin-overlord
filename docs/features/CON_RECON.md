@@ -31,12 +31,20 @@ reminds the roles that opted in.
   Missing roles are logged once a day and counted in
   `penguin_events_role_missing_total`. A reminder that failed to send is
   retried the next day; one that was sent is never sent again.
-- **Digest.** Mondays at the same time, a list of the next 30 days with no
-  mentions at all (`EVENTS_DIGEST_ENABLED`).
+- **Digest.** Mondays at the same time, a topic-grouped list (`Cybersecurity`,
+  `Ham Radio`, `FOSS`, `Other`) of the next 30 days with no mentions at all
+  (`EVENTS_DIGEST_ENABLED`).
+- **Browse & Export.** `/events list`, `/events next [topic]`, `/events search`,
+  and `/events pending` paginate with interactive Previous/Next buttons.
+  `/events info <id>` shows full event details, a Google Calendar link, and
+  recent audit history for moderators. `/events ical [topic] [where]` exports
+  matching upcoming approved events as an RFC 5545 `.ics` file.
 - **Sweep.** 03:00 local nightly: ended events retire; annual ones that
   ended come back as a pending row one year later, marked estimated, for a
-  moderator to confirm or reject. Expired and old rejected rows are pruned.
-- **Cancel or reschedule.** `/events cancel` and the Edit button post one
+  moderator to confirm (`/events confirm <id>`) or reject. Expired and old
+  rejected rows are pruned.
+- **Cancel or reschedule.** `/events cancel`, `/events edit` (modal or quick
+  `topic`/`recurrence`/`date_status` parameters), and the Edit button post one
   notice to the channel if the event had already been announced.
 
 ## Configuration
@@ -60,24 +68,41 @@ channel or the role tags render as plain text.
 
 ## Roles
 
-Reminders resolve role names from `assets/events/regions.json` (regions and
-countries, the same names the role picker provisions) and the topic panel
+Reminders resolve role names from `assets/events/regions.json` (regions,
+dedicated countries, and the `International` fallback role for any other
+valid ISO-3166-1 alpha-2 country code) and the topic panel
 `assets/role_panels/event_topics.json`. Post the topic panel with
 `/roles post event_topics`. `/events status` lists every role the guild
 is missing.
 
 ## One-time import
 
-The old CSV calendar (`events/security_and_ham_events_2026_with_types.csv`)
-imports as approved annual events. Run it once with the bot stopped.
+The shipped CSV seeds (`events/security_and_ham_events_2027_with_types.csv`
+for 2027 cybersecurity, ham radio, and FOSS events, or the legacy 2026 seed)
+import as approved annual events. Run it once with the bot stopped.
 
 **Use the same `-v` and the same `--env-file` your bot service uses.**
 Otherwise the rows land in a database the bot never opens: the script still
-prints `inserted 29`, the calendar stays empty, and a second run prints
-`skipped 29`, which reads like confirmation that the data is there.
+prints `inserted N`, the calendar stays empty, and a second run prints
+`skipped N`, which reads like confirmation that the data is there.
 
-On the systemd deployment (what `scripts/install-systemd.sh` generates, and
-the production path), the bot's unit runs
+On the rootless Podman Quadlet deployment (`docs/deployment/PODMAN.md`), stop
+the user service first and run the import with `keep-id` UID/GID `999:999`
+and `:z` so `/app/data` ownership and SELinux labels stay intact:
+
+```bash
+systemctl --user stop penguin-overlord.service
+podman run --rm --userns=keep-id:uid=999,gid=999 \
+  --env-file ~/penguin-overlord/.env \
+  -v ~/penguin-overlord/data:/app/data:z \
+  ghcr.io/chiefgyk3d/penguin-overlord:latest \
+  python scripts/import-events-csv.py --guild <guild id> \
+    --csv events/security_and_ham_events_2027_with_types.csv
+systemctl --user start penguin-overlord.service
+```
+
+On the Docker systemd deployment (what `scripts/install-systemd.sh` generates),
+the bot's unit runs
 `--env-file /path/to/penguin-overlord/.env -v /path/to/penguin-overlord/data:/app/data`,
 so the import is:
 
@@ -86,7 +111,7 @@ docker run --rm --env-file /path/to/penguin-overlord/.env \
   -v /path/to/penguin-overlord/data:/app/data \
   ghcr.io/chiefgyk3d/penguin-overlord:latest \
   python scripts/import-events-csv.py --guild <guild id> \
-    --csv events/security_and_ham_events_2026_with_types.csv
+    --csv events/security_and_ham_events_2027_with_types.csv
 ```
 
 On the docker-compose deployment the data lives in the named volume
@@ -99,12 +124,12 @@ The script prints the database it opened before its result:
 
 ```
 Database: /app/data/penguin_overlord.db
-OK: inserted 29, skipped 0 (already present)
+OK: inserted 36, skipped 0 (already present)
 ```
 
 That path must match the bot's own startup line,
 `Moderation database ready: <path>`. If the two differ, the import went
-somewhere the bot will not read. A second run skips all 29. Rows whose
+somewhere the bot will not read. A second run skips all 36. Rows whose
 dates have already passed retire on the first sweep and come back as
 pending rows for the next year, marked estimated, for moderators to
 confirm, so expect a batch of review cards the morning after the first
@@ -147,7 +172,8 @@ claim about itself.
 
 Discovery runs on Mondays inside the nightly sweep, gated by
 `EVENTS_DISCOVERY_ENABLED` (default off). A moderator can also run
-`/events discover` for an immediate check without waiting for Monday.
+`/events discover` manually (once per hour per server) even while the
+automatic Monday schedule is off.
 
 A discovered row lands as `pending` with provenance `hackertracker`. The
 review card shows a "Location TBD" city, the con's own site as the title

@@ -25,9 +25,6 @@ python-dateutil==2.9.0.post0
 # Async HTTP client (all feed fetching and API calls)
 aiohttp==3.14.5
 
-# Chart generation for GOES X-Ray Flux
-matplotlib==3.10.9
-
 # Hardened XML parsing for untrusted RSS/Atom feed content
 defusedxml==0.7.1
 

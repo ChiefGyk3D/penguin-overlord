@@ -78,6 +78,7 @@ MAX_CALL_TIMEOUT = 3600
 EX_BUSY = 75
 EX_TRUNCATED = 3
 EX_OVER_CAP = 4
+EX_OUTPUT_CAP = 125
 
 _CONTROL_CHAR_RE = re.compile(r"[\x00-\x1f\x7f]")
 _SAFE_LABEL_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:/-]{0,99}$")
@@ -183,13 +184,6 @@ def _open_regular_readonly(path: Path, max_bytes: int) -> int:
     return fd
 
 
-def _sqlite_ro_uri(path: Path) -> str:
-    """Encode a local filesystem path as a SQLite read-only file URI."""
-    raw = str(path.resolve(strict=True))
-    encoded = raw.replace("%", "%25").replace("?", "%3F").replace("#", "%23")
-    return f"file:{encoded}?mode=ro"
-
-
 def normalize_row(raw: dict[str, object], index: int) -> dict[str, object]:
     """Validate and normalize one mod_infractions row, dropping usernames."""
     if not isinstance(raw, dict):
@@ -235,7 +229,10 @@ def normalize_row(raw: dict[str, object], index: int) -> dict[str, object]:
     if confidence is not None:
         if isinstance(confidence, bool) or not isinstance(confidence, (int, float)):
             raise InputValidationError(f"row #{row_id} has invalid confidence")
-        confidence = float(confidence)
+        try:
+            confidence = float(confidence)
+        except OverflowError as exc:
+            raise InputValidationError(f"row #{row_id} has non-finite confidence") from exc
         if not math.isfinite(confidence):
             raise InputValidationError(f"row #{row_id} has non-finite confidence")
 
@@ -288,21 +285,20 @@ def load_rows_from_json(path: Path, max_bytes: int = MAX_INPUT_BYTES) -> list[di
 def load_rows_from_db(path: Path, max_bytes: int = MAX_INPUT_BYTES) -> list[dict[str, object]]:
     """Load and validate mod_infractions rows from a local read-only SQLite DB.
 
-    Keeps the O_NOFOLLOW descriptor open and opens via `/proc/self/fd/<fd>` on
-    Linux so the validated inode and the queried SQLite file are identical.
+    Keeps the O_NOFOLLOW descriptor open and opens via `/proc/self/fd/<fd>` so
+    the validated regular-file inode and the queried SQLite file are identical.
+    Fails closed if `/proc/self/fd` is unavailable (use `--json` on platforms
+    without descriptor-bound SQLite paths).
     """
     fd = _open_regular_readonly(path, max_bytes)
     conn = None
     try:
-        st_open = os.fstat(fd)
         proc_fd = Path(f"/proc/self/fd/{fd}")
-        if proc_fd.exists():
-            uri = f"file:/proc/self/fd/{fd}?mode=ro"
-        else:
-            uri = _sqlite_ro_uri(path)
-            st_path = os.stat(path, follow_symlinks=False)
-            if (st_path.st_dev, st_path.st_ino) != (st_open.st_dev, st_open.st_ino):
-                raise InputValidationError(f"input path changed while opening: {path}")
+        if not proc_fd.exists():
+            raise InputValidationError(
+                "descriptor-bound read-only SQLite open requires /proc/self/fd; export to JSON and use --json"
+            )
+        uri = f"file:/proc/self/fd/{fd}?mode=ro"
         conn = sqlite3.connect(uri, uri=True, timeout=5.0)
         conn.execute("PRAGMA query_only = ON")
         conn.row_factory = sqlite3.Row
@@ -553,7 +549,7 @@ def run_bounded_subprocess(
                             proc.kill()
                             proc.wait(timeout=5)
                             return RunnerResult(
-                                returncode=125,
+                                returncode=EX_OUTPUT_CAP,
                                 stdout="",
                                 stderr=f"subprocess stdout exceeded {max_stdout_bytes} byte cap",
                             )
@@ -571,7 +567,7 @@ def run_bounded_subprocess(
                             proc.kill()
                             proc.wait(timeout=5)
                             return RunnerResult(
-                                returncode=125,
+                                returncode=EX_OUTPUT_CAP,
                                 stdout="",
                                 stderr=f"subprocess stderr exceeded {max_stderr_bytes} byte cap",
                             )
@@ -747,6 +743,18 @@ def classify_one_pass(
                     "attempts": attempts,
                     "discrepancies": discrepancies,
                     "error": "over-cap (exit 4)",
+                }
+            if res.returncode == EX_OUTPUT_CAP:
+                return {
+                    "status": "error",
+                    "verdict": None,
+                    "category": None,
+                    "reason": None,
+                    "model": model,
+                    "call_id": None,
+                    "attempts": attempts,
+                    "discrepancies": discrepancies,
+                    "error": "output-cap (exit 125)",
                 }
             last_error = f"llm-local exit {res.returncode}: {sanitize_single_line(res.stderr, 200) or 'no stderr'}"
             if res.returncode == EX_BUSY and attempt < max_retries:
@@ -1030,8 +1038,12 @@ def _stage_temp_json(path: Path, payload: dict[str, object]) -> Path:
     if path.parent.is_symlink():
         raise OSError(f"refusing to write inside symlinked directory: {path.parent}")
     path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
-    if path.is_symlink():
-        raise OSError(f"refusing to overwrite symlink: {path}")
+    try:
+        dest_st = os.lstat(path)
+    except FileNotFoundError:
+        dest_st = None
+    if dest_st is not None and not stat.S_ISREG(dest_st.st_mode):
+        raise OSError(f"refusing to overwrite non-regular path (symlink/directory/special): {path}")
 
     tmp_path = path.parent / f".{path.name}.{secrets.token_hex(8)}.tmp"
     flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW

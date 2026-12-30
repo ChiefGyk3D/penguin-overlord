@@ -180,7 +180,11 @@ def test_duplicate_json_keys_rejected(rc):
 
 
 def test_truncated_and_over_cap_exits_do_not_retry(rc):
-    for exit_code, expected_label in ((rc.EX_TRUNCATED, "truncated"), (rc.EX_OVER_CAP, "over-cap")):
+    for exit_code, expected_label in (
+        (rc.EX_TRUNCATED, "truncated"),
+        (rc.EX_OVER_CAP, "over-cap"),
+        (rc.EX_OUTPUT_CAP, "output-cap"),
+    ):
         seen = []
 
         def runner(model, prompt, material, code=exit_code):
@@ -463,6 +467,36 @@ def test_symlink_input_refused_for_json_and_db(rc, tmp_path):
         rc.load_rows_from_db(link)
 
 
+def test_wal_sqlite_read_only_via_proc_self_fd(rc, tmp_path):
+    db_path = tmp_path / "wal_mod.db"
+    conn = sqlite3.connect(db_path)
+    conn.execute("PRAGMA journal_mode=WAL")
+    conn.execute(
+        "CREATE TABLE mod_infractions ("
+        "id INTEGER PRIMARY KEY, username TEXT, category TEXT, confidence REAL, "
+        "excerpt TEXT, human_verdict TEXT, corrected_category TEXT, created_at TEXT)"
+    )
+    for r in _sample_rows():
+        conn.execute(
+            "INSERT INTO mod_infractions VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+            (
+                r["id"],
+                r["username"],
+                r["category"],
+                r["confidence"],
+                r["excerpt"],
+                r["human_verdict"],
+                r["corrected_category"],
+                r["created_at"],
+            ),
+        )
+    conn.commit()
+    conn.close()
+
+    rows = rc.load_rows_from_db(db_path)
+    assert [r["id"] for r in rows] == [101, 102, 103]
+
+
 def test_non_finite_confidence_and_duplicate_ids_refused(rc, tmp_path):
     # JSON 1e999 becomes inf in Python json.loads; must be rejected at ingest (Daybreak F8)
     inf_file = tmp_path / "inf.json"
@@ -472,6 +506,15 @@ def test_non_finite_confidence_and_duplicate_ids_refused(rc, tmp_path):
     )
     with pytest.raises(rc.InputValidationError, match="non-finite confidence"):
         rc.load_rows_from_json(inf_file)
+
+    # Huge JSON integer exceeding float range raises OverflowError -> InputValidationError (Daybreak R2-4)
+    huge_int_file = tmp_path / "huge_int.json"
+    huge_int_file.write_text(
+        f'[{{"id": 1, "category": "spam", "confidence": {10**309}, "excerpt": "hi", "human_verdict": null}}]',
+        encoding="utf-8",
+    )
+    with pytest.raises(rc.InputValidationError, match="non-finite confidence"):
+        rc.load_rows_from_json(huge_int_file)
 
     # Uppercase categories are lowercased consistently
     row = rc.normalize_row({"id": 1, "category": "Hate_Speech", "corrected_category": "Harassment"}, 0)
@@ -485,7 +528,7 @@ def test_non_finite_confidence_and_duplicate_ids_refused(rc, tmp_path):
         rc.load_rows_from_json(bad)
 
 
-def test_atomic_write_pair_leaves_first_target_unchanged_if_second_is_symlink(rc, tmp_path):
+def test_atomic_write_pair_leaves_first_target_unchanged_if_second_is_symlink_or_dir(rc, tmp_path):
     res_path = tmp_path / "results.json"
     res_path.write_text('{"old": true}\n', encoding="utf-8")
     real_other = tmp_path / "other.json"
@@ -493,12 +536,20 @@ def test_atomic_write_pair_leaves_first_target_unchanged_if_second_is_symlink(rc
     dis_link = tmp_path / "disagreements.json"
     dis_link.symlink_to(real_other)
 
-    with pytest.raises(OSError, match="symlink"):
+    with pytest.raises(OSError, match="non-regular"):
         rc.atomic_write_json_pair(res_path, {"new": True}, dis_link, {"new": True})
 
-    # Existing results.json was NOT overwritten when disagreements.json failed validation (Daybreak F7)
+    # Existing results.json was NOT overwritten when disagreements.json was a symlink (Daybreak F7)
     assert json.loads(res_path.read_text(encoding="utf-8")) == {"old": True}
-    # No leftover temp files in tmp_path
+    assert [p.name for p in tmp_path.glob(".*.tmp")] == []
+
+    # Existing results.json is ALSO not overwritten when disagreements.json is an existing directory (Daybreak R2-3)
+    dis_link.unlink()
+    dis_dir = tmp_path / "disagreements.json"
+    dis_dir.mkdir()
+    with pytest.raises(OSError, match="non-regular"):
+        rc.atomic_write_json_pair(res_path, {"new": True}, dis_dir, {"new": True})
+    assert json.loads(res_path.read_text(encoding="utf-8")) == {"old": True}
     assert [p.name for p in tmp_path.glob(".*.tmp")] == []
 
 

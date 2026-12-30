@@ -1647,7 +1647,8 @@ async def test_adjudicator_receives_enriched_context_signals(tier_cog):
     parent = types.SimpleNamespace(id=WATCHED_CHANNEL, name='general', topic='Friendly hangout')
     replied = _make_rich_message(
         'welcome back friend lol', msg_id=801, author_id=901, display_name='mod_sam',
-        moderate_members=True,
+        moderate_members=True, channel_id=900002, channel_name='banter-thread',
+        parent=parent, is_thread=True,
     )
     tier_cog._record_context_entry(replied, replied.content)
 
@@ -1656,7 +1657,7 @@ async def test_adjudicator_receives_enriched_context_signals(tier_cog):
         msg_id=802, author_id=902, display_name='vet_alex', joined_days=400,
         channel_id=900002, channel_name='banter-thread', parent=parent, is_thread=True,
         mentions=[replied.author],
-        reference=types.SimpleNamespace(message_id=801, channel_id=WATCHED_CHANNEL, resolved=replied),
+        reference=types.SimpleNamespace(message_id=801, channel_id=900002, resolved=replied),
     )
     detections = await run_scan(tier_cog, msg)
     assert detections == []
@@ -1907,3 +1908,122 @@ async def test_reply_ignores_deleted_and_cross_channel_resolved_and_bot_reply_no
     await cog.on_message(m_user)
     note = cog.analyzer.call_kwargs[-1]['conversation_note']
     assert 'Mutual exchange' in note and 'ArchBot [bot]' in note
+
+
+async def test_daybreak_regressions_cross_channel_unrelated_bot_human_and_concurrent_backfill(
+    tier_cog, monkeypatch,
+):
+    import asyncio
+    import cogs.ai_moderation as module
+
+    clock = [9000.0]
+    monkeypatch.setattr(module.time, 'monotonic', lambda: clock[0])
+
+    tier_cog.analyzer = RecordingAnalyzer(SAFE_RESULT)
+    tier_cog.db = FakeDB()
+    tier_cog.user_cooldown = 0.0
+
+    # F1: Cached reply to a DIFFERENT watched channel must be rejected.
+    second_watched = 202020202020202020
+    tier_cog.watched_channels.add(second_watched)
+    other_chan_msg = _make_rich_message(
+        'text from another watched channel',
+        msg_id=1001, author_id=601, display_name='alice', channel_id=second_watched,
+    )
+    cross_watched_ref = types.SimpleNamespace(
+        message_id=1001, channel_id=second_watched, resolved=other_chan_msg,
+    )
+    m_f1 = _make_rich_message(
+        'replying across two watched channels',
+        msg_id=1002, author_id=602, display_name='bob', reference=cross_watched_ref,
+    )
+    await tier_cog._scan_message(m_f1, m_f1.content)
+    assert tier_cog.analyzer.call_kwargs[-1]['reply_to'] is None
+
+    # F2: Unrelated post by target after author mentioned them is NOT Mutual exchange.
+    target_b = types.SimpleNamespace(
+        id=611, display_name='target_b', bot=False,
+        joined_at=datetime.now(timezone.utc) - timedelta(days=400), roles=[],
+    )
+    m_a1 = _make_rich_message(
+        '<@611> leave already nobody likes you',
+        msg_id=1010, author_id=610, display_name='bully_a', joined_days=400,
+        mentions=[target_b],
+    )
+    await tier_cog._scan_message(m_a1, m_a1.content)
+
+    clock[0] = 9010.0
+    m_b_unrelated = _make_rich_message(
+        'anyone know a good mechanical keyboard switch?',
+        msg_id=1011, author_id=611, display_name='target_b', joined_days=400,
+    )
+    await tier_cog._scan_message(m_b_unrelated, m_b_unrelated.content)
+
+    clock[0] = 9020.0
+    m_a2 = _make_rich_message(
+        '<@611> seriously get out of here',
+        msg_id=1012, author_id=610, display_name='bully_a', joined_days=400,
+        mentions=[target_b],
+    )
+    await tier_cog._scan_message(m_a2, m_a2.content)
+    note_f2 = tier_cog.analyzer.call_kwargs[-1]['conversation_note']
+    assert 'Mutual exchange' not in note_f2
+    assert 'One-sided targeting' in note_f2
+
+    # F3: Replying to a bot while mentioning a quiet newcomer prioritizes the newcomer.
+    bot_msg = _make_rich_message(
+        'nice Arch install', msg_id=1020, author_id=203, display_name='ArchBot', bot=True,
+    )
+    await tier_cog.on_message(bot_msg)
+    quiet_newbie = types.SimpleNamespace(
+        id=620, display_name='quiet_new', bot=False,
+        joined_at=datetime.now(timezone.utc) - timedelta(days=1), roles=[],
+    )
+    m_f3 = _make_rich_message(
+        '<@620> get out of this server right now',
+        msg_id=1021, author_id=610, display_name='bully_a', joined_days=400,
+        mentions=[quiet_newbie],
+        reference=types.SimpleNamespace(
+            message_id=1020, channel_id=WATCHED_CHANNEL, resolved=bot_msg,
+        ),
+    )
+    await tier_cog._scan_message(m_f3, m_f3.content)
+    note_f3 = tier_cog.analyzer.call_kwargs[-1]['conversation_note']
+    assert 'One-sided targeting' in note_f3
+    assert 'quiet_new (new member)' in note_f3
+
+    # F4: Concurrent cold-channel scans wait for backfill so Scan B sees history too.
+    cold_chan = 303030303030303030
+    tier_cog.watched_channels.add(cold_chan)
+    gate = asyncio.Event()
+    started = asyncio.Event()
+    now_utc = datetime.now(timezone.utc)
+    hist_item = _make_rich_message(
+        'backfilled setup line from mod', msg_id=1100, author_id=201,
+        display_name='mod_alice', moderate_members=True, channel_id=cold_chan,
+        created_at=now_utc - timedelta(seconds=15),
+    )
+
+    async def slow_history(*, limit, before):
+        started.set()
+        await gate.wait()
+        yield hist_item
+
+    scan_a_msg = _make_rich_message(
+        'first concurrent message in cold channel', msg_id=1101, author_id=631,
+        display_name='user_a', channel_id=cold_chan, history=slow_history,
+    )
+    scan_b_msg = _make_rich_message(
+        'second concurrent message in cold channel', msg_id=1102, author_id=632,
+        display_name='user_b', channel_id=cold_chan, history=slow_history,
+    )
+    task_a = asyncio.create_task(tier_cog._scan_message(scan_a_msg, scan_a_msg.content))
+    await started.wait()
+    task_b = asyncio.create_task(tier_cog._scan_message(scan_b_msg, scan_b_msg.content))
+    await asyncio.sleep(0)
+    gate.set()
+    await asyncio.gather(task_a, task_b)
+
+    last_two_ctx = [kw['context_messages'] for kw in tier_cog.analyzer.call_kwargs[-2:]]
+    for ctx in last_two_ctx:
+        assert any('backfilled setup line from mod' in line for line in ctx)

@@ -64,6 +64,7 @@ hate_speech / doxxing / self_harm / violence and every kick/ban proposal
 always page a human — they are never auto-actioned in any configuration.
 """
 
+import asyncio
 import logging
 import re
 import time
@@ -275,6 +276,7 @@ class AIModeration(commands.Cog):
         self._user_last_scan = {}          # user_id -> monotonic time
         self._context = {}                 # channel_id -> deque[ContextEntry]
         self._backfilled_channels = set()  # channel_ids already backfilled
+        self._backfill_locks = {}          # channel_id -> asyncio.Lock
         self._scan_count = 0
         self._alert_count = 0
 
@@ -765,6 +767,7 @@ class AIModeration(commands.Cog):
                 evicted = next(iter(self._context))
                 self._context.pop(evicted, None)
                 self._backfilled_channels.discard(evicted)
+                self._backfill_locks.pop(evicted, None)
             context = deque(maxlen=MOD_CONTEXT_RING_SIZE)
             self._context[channel_id] = context
         return context
@@ -895,15 +898,15 @@ class AIModeration(commands.Cog):
         return forward_enum is not None and ref_type == forward_enum
 
     def _resolve_cached_reply_target(self, message):
-        """Synchronously resolve *message.reference.resolved* with channel isolation."""
+        """Synchronously resolve *message.reference.resolved*, strictly confined
+        to the same channel as *message*."""
         ref = getattr(message, 'reference', None)
         if ref is None or self._is_forwarded_reference(ref):
             return None
 
         ref_chan_id = getattr(ref, 'channel_id', None)
         if ref_chan_id is not None and ref_chan_id != message.channel.id:
-            if ref_chan_id == self.alert_channel_id or ref_chan_id not in self.watched_channels:
-                return None
+            return None
 
         resolved = getattr(ref, 'resolved', None)
         if isinstance(resolved, discord.DeletedReferencedMessage):
@@ -915,8 +918,7 @@ class AIModeration(commands.Cog):
         ):
             r_chan = getattr(resolved, 'channel', None)
             if r_chan is not None and getattr(r_chan, 'id', None) != message.channel.id:
-                if not self._in_watched_channel(r_chan):
-                    return None
+                return None
             return resolved
         return None
 
@@ -939,7 +941,7 @@ class AIModeration(commands.Cog):
         if not callable(fetch_fn):
             return None
         try:
-            return await fetch_fn(msg_id)
+            return await asyncio.wait_for(fetch_fn(msg_id), timeout=5.0)
         except Exception as e:
             logger.debug('Reply target fetch failed for message %s in channel %s: %s',
                          msg_id, message.channel.id, type(e).__name__)
@@ -1072,78 +1074,88 @@ class AIModeration(commands.Cog):
     async def _maybe_backfill_context(self, message, now: float) -> None:
         """One-time bounded channel.history backfill on a cold channel.
 
-        Runs once per channel even if a passive mod/bot message already landed
-        in the ring, merges backfilled entries chronologically before newer
-        entries, deduplicates by message_id, and never aborts scanning on error.
+        Serialized per channel with a bounded 5s REST timeout so concurrent
+        first scans wait for the backfill result instead of running blind,
+        and always marks the channel backfilled on exit so it never loops.
         """
         channel_id = message.channel.id
         if channel_id in self._backfilled_channels:
             return
 
-        # Mark before awaiting so concurrent scans never duplicate REST calls.
-        self._backfilled_channels.add(channel_id)
-        history_fn = getattr(message.channel, 'history', None)
-        if not callable(history_fn):
-            return
+        lock = self._backfill_locks.setdefault(channel_id, asyncio.Lock())
+        async with lock:
+            if channel_id in self._backfilled_channels:
+                return
+            try:
+                history_fn = getattr(message.channel, 'history', None)
+                if not callable(history_fn):
+                    return
 
-        fetched = []
-        try:
-            async for hist_msg in history_fn(limit=MOD_BACKFILL_LIMIT, before=message):
-                fetched.append(hist_msg)
-        except Exception as e:
-            logger.debug('Cold-start backfill skipped for channel %s: %s',
-                         channel_id, type(e).__name__)
-            return
+                async def _collect_history():
+                    items = []
+                    async for hist_msg in history_fn(limit=MOD_BACKFILL_LIMIT, before=message):
+                        items.append(hist_msg)
+                    return items
 
-        if not fetched:
-            return
+                try:
+                    fetched = await asyncio.wait_for(_collect_history(), timeout=5.0)
+                except Exception as e:
+                    logger.debug('Cold-start backfill skipped for channel %s: %s',
+                                 channel_id, type(e).__name__)
+                    return
 
-        context = self._context_for(channel_id)
-        existing_ids = {
-            e.message_id for e in context
-            if isinstance(e, ContextEntry) and e.message_id is not None
-        }
-        cur_msg_id = getattr(message, 'id', None)
-        now_wall = datetime.now(timezone.utc)
-        total = len(fetched)
-        backfilled = []
-        for idx, hist_msg in enumerate(reversed(fetched)):
-            hist_id = getattr(hist_msg, 'id', None)
-            if hist_id is not None and (hist_id == cur_msg_id or hist_id in existing_ids):
-                continue
-            created_at = getattr(hist_msg, 'created_at', None)
-            if isinstance(created_at, datetime):
-                if created_at.tzinfo is None:
-                    created_at = created_at.replace(tzinfo=timezone.utc)
-                age_sec = max(0.0, (now_wall - created_at).total_seconds())
-                if age_sec > self.context_max_age:
-                    continue
-                entry_ts = now - age_sec
-            else:
-                entry_ts = now - float(total - idx)
+                if not fetched:
+                    return
 
-            rendered = self._render_message_text(
-                hist_msg, getattr(hist_msg, 'content', '') or '',
-            )
-            if rendered.strip():
-                entry = self._build_context_entry(hist_msg, rendered, now=entry_ts)
-                if entry is not None:
-                    backfilled.append(entry)
-                    if entry.message_id is not None:
-                        existing_ids.add(entry.message_id)
+                context = self._context_for(channel_id)
+                existing_ids = {
+                    e.message_id for e in context
+                    if isinstance(e, ContextEntry) and e.message_id is not None
+                }
+                cur_msg_id = getattr(message, 'id', None)
+                now_wall = datetime.now(timezone.utc)
+                total = len(fetched)
+                backfilled = []
+                for idx, hist_msg in enumerate(reversed(fetched)):
+                    hist_id = getattr(hist_msg, 'id', None)
+                    if hist_id is not None and (hist_id == cur_msg_id or hist_id in existing_ids):
+                        continue
+                    created_at = getattr(hist_msg, 'created_at', None)
+                    if isinstance(created_at, datetime):
+                        if created_at.tzinfo is None:
+                            created_at = created_at.replace(tzinfo=timezone.utc)
+                        age_sec = max(0.0, (now_wall - created_at).total_seconds())
+                        if age_sec > self.context_max_age:
+                            continue
+                        entry_ts = now - age_sec
+                    else:
+                        entry_ts = now - float(total - idx)
 
-        if not backfilled:
-            return
+                    rendered = self._render_message_text(
+                        hist_msg, getattr(hist_msg, 'content', '') or '',
+                    )
+                    if rendered.strip():
+                        entry = self._build_context_entry(hist_msg, rendered, now=entry_ts)
+                        if entry is not None:
+                            backfilled.append(entry)
+                            if entry.message_id is not None:
+                                existing_ids.add(entry.message_id)
 
-        # Merge chronologically so concurrently arriving messages stay in
-        # oldest-first order after backfilled history.
-        existing_items = list(context)
-        structured = backfilled + [e for e in existing_items if isinstance(e, ContextEntry)]
-        plain_str = [e for e in existing_items if isinstance(e, str)]
-        structured.sort(key=lambda e: e.monotonic_ts)
-        merged = (plain_str + structured)[-MOD_CONTEXT_RING_SIZE:]
-        context.clear()
-        context.extend(merged)
+                if not backfilled:
+                    return
+
+                # Merge chronologically so concurrently arriving messages stay in
+                # oldest-first order after backfilled history.
+                existing_items = list(context)
+                structured = backfilled + [e for e in existing_items if isinstance(e, ContextEntry)]
+                plain_str = [e for e in existing_items if isinstance(e, str)]
+                structured.sort(key=lambda e: e.monotonic_ts)
+                merged = (plain_str + structured)[-MOD_CONTEXT_RING_SIZE:]
+                context.clear()
+                context.extend(merged)
+            finally:
+                self._backfilled_channels.add(channel_id)
+                self._backfill_locks.pop(channel_id, None)
 
     def _fresh_context_entries(self, channel_id: int, now: float, *,
                                exclude_message_id: Optional[int] = None) -> list:
@@ -1206,18 +1218,25 @@ class AIModeration(commands.Cog):
         target_name = ''
         target_member = None
         target_is_bot = False
+        bot_reply_target = None
 
         if replied_msg is not None and getattr(replied_msg, 'author', None) is not None:
             r_author = replied_msg.author
             if getattr(r_author, 'id', None) not in (None, author_id):
-                target_id = r_author.id
-                target_name = (
-                    getattr(r_author, 'display_name', '')
-                    or getattr(r_author, 'name', '')
-                    or 'user'
-                )
-                target_member = r_author
-                target_is_bot = bool(getattr(r_author, 'bot', False))
+                if bool(getattr(r_author, 'bot', False)):
+                    # Keep bot reply as fallback only if no human is mentioned,
+                    # so replying to a bot while targeting a quiet newcomer still
+                    # surfaces the human targeting signal.
+                    bot_reply_target = r_author
+                else:
+                    target_id = r_author.id
+                    target_name = (
+                        getattr(r_author, 'display_name', '')
+                        or getattr(r_author, 'name', '')
+                        or 'user'
+                    )
+                    target_member = r_author
+                    target_is_bot = False
 
         if target_id is None:
             mentions = getattr(message, 'mentions', None)
@@ -1245,6 +1264,16 @@ class AIModeration(commands.Cog):
                     )
                     target_member = u
                     target_is_bot = False
+
+        if target_id is None and bot_reply_target is not None:
+            target_id = bot_reply_target.id
+            target_name = (
+                getattr(bot_reply_target, 'display_name', '')
+                or getattr(bot_reply_target, 'name', '')
+                or 'bot'
+            )
+            target_member = bot_reply_target
+            target_is_bot = True
 
         if target_id is None:
             return ''
@@ -1277,6 +1306,9 @@ class AIModeration(commands.Cog):
         }
         recent_targeters.add(author_id)
 
+        # Require direct engagement (target replied to or mentioned author)
+        # before calling an exchange mutual - unrelated posts by target in the
+        # same channel must never count as reciprocity.
         target_engaged_author = any(
             e.reply_to_author_id == author_id or author_id in e.mentioned_ids
             for e in target_entries
@@ -1285,13 +1317,12 @@ class AIModeration(commands.Cog):
             e for e in author_entries
             if e.reply_to_author_id == target_id or target_id in e.mentioned_ids
         ]
-        target_replied_after_contact = bool(author_targeted_entries) and any(
-            e.monotonic_ts > min(a.monotonic_ts for a in author_targeted_entries)
-            for e in target_entries
-        )
         target_is_new = self._target_is_new(target_member)
         new_suffix = ' (new member)' if target_is_new else ''
-        is_reply = replied_msg is not None and getattr(getattr(replied_msg, 'author', None), 'id', None) == target_id
+        is_reply = (
+            replied_msg is not None
+            and getattr(getattr(replied_msg, 'author', None), 'id', None) == target_id
+        )
 
         # Pile-on check first: >= 2 other users plus current author targeting
         # someone who has not engaged back.
@@ -1308,9 +1339,18 @@ class AIModeration(commands.Cog):
                 f'spoken in this channel in the last {window_mins}m.'
             )
 
-        # Repeated unreciprocated targeting by the same author (target has not
-        # responded since the author started addressing them).
-        if author_targeted_entries and not target_engaged_author and not target_replied_after_contact:
+        if target_engaged_author:
+            traded_count = len(author_entries) + len(target_entries) + 1
+            oldest_ts = min(e.monotonic_ts for e in (author_entries + target_entries))
+            span_mins = max(1, min(window_mins, int((now - oldest_ts + 59) // 60)))
+            return (
+                f'Mutual exchange: {safe_author} and {safe_target} have '
+                f'traded {traded_count} messages in the last {span_mins}m.'
+            )
+
+        # Repeated unreciprocated targeting by the same author (target never
+        # replied to or mentioned author).
+        if author_targeted_entries:
             oldest_contact = min(a.monotonic_ts for a in author_targeted_entries)
             span_mins = max(1, min(window_mins, int((now - oldest_contact + 59) // 60)))
             count = len(author_targeted_entries) + 1
@@ -1320,28 +1360,6 @@ class AIModeration(commands.Cog):
                 f'{span_mins}m without a reply.'
             )
 
-        # True interleaved alternation (non-new targets only): target spoke both
-        # before and after author in the window, avoiding false "Mutual exchange"
-        # when author merely spoke earlier on an unrelated topic.
-        interleaved = (
-            not target_is_new
-            and len(author_entries) >= 1
-            and len(target_entries) >= 2
-            and min(e.monotonic_ts for e in target_entries)
-            < max(e.monotonic_ts for e in author_entries)
-            < max(e.monotonic_ts for e in target_entries)
-        )
-
-        traded_count = len(author_entries) + len(target_entries) + 1
-        oldest_ts = min(e.monotonic_ts for e in (author_entries + target_entries))
-        span_mins = max(1, min(window_mins, int((now - oldest_ts + 59) // 60)))
-
-        if target_engaged_author or target_replied_after_contact or interleaved:
-            return (
-                f'Mutual exchange: {safe_author} and {safe_target} have '
-                f'traded {traded_count} messages in the last {span_mins}m.'
-            )
-
         if target_is_new:
             verb = 'Single reply to' if is_reply else 'Single mention of'
             return (
@@ -1349,11 +1367,13 @@ class AIModeration(commands.Cog):
                 f'(no prior back-and-forth with {safe_author}).'
             )
 
+        oldest_ts = min(e.monotonic_ts for e in target_entries)
+        span_mins = max(1, min(window_mins, int((now - oldest_ts + 59) // 60)))
         action = 'is replying to' if is_reply else 'is addressing'
         return (
             f'Active thread: {safe_author} {action} {safe_target} '
             f'({len(target_entries)} recent message(s) in the last {span_mins}m; '
-            f'no prior back-and-forth yet).'
+            f'no direct back-and-forth yet).'
         )
 
     # --------------------------------------------------------------- actions

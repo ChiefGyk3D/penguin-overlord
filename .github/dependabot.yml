@@ -18,6 +18,22 @@ updates:
     commit-message:
       prefix: "deps"
       include: "scope"
+    # Group minor and patch bumps by dependency type; leave major updates individual
+    groups:
+      python-dev-minor-patch:
+        dependency-type: "development"
+        patterns:
+          - "*"
+        update-types:
+          - "minor"
+          - "patch"
+      python-prod-minor-patch:
+        dependency-type: "production"
+        patterns:
+          - "*"
+        update-types:
+          - "minor"
+          - "patch"
     # Ignore test dependencies for Docker
     ignore:
       - dependency-name: "pytest*"

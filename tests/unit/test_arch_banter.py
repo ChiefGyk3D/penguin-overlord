@@ -1336,7 +1336,7 @@ async def test_concurrent_replies_to_same_tracked_roast_fire_at_most_one_comebac
 async def test_per_distro_cooldown_isolates_arch_nix_and_omarchy(monkeypatch, tmp_path):
     monkeypatch.setenv("DATA_DIR", str(tmp_path))
     cog = ArchBanter(bot=bot_with_config(ARCH_BANTER_LLM="false"))
-    assert cog.cooldown_seconds == 60
+    assert cog.cooldown_seconds == 180
 
     now = [10_000.0]
     monkeypatch.setattr("cogs.arch_banter.time.time", lambda: now[0])
@@ -1347,7 +1347,7 @@ async def test_per_distro_cooldown_isolates_arch_nix_and_omarchy(monkeypatch, tm
     await cog.on_message(m_arch1)
     assert len(m_arch1.sent) == 1
 
-    # Immediate second Arch mention by same user is blocked by 60s cooldown
+    # Immediate second Arch mention by same user is blocked by 180s cooldown
     now[0] = 10_010.0
     m_arch2 = make_message("pacman -Syu broke again", user_id=950)
     await cog.on_message(m_arch2)
@@ -1362,8 +1362,14 @@ async def test_per_distro_cooldown_isolates_arch_nix_and_omarchy(monkeypatch, tm
     await cog.on_message(m_omarchy)
     assert len(m_omarchy.sent) == 1
 
-    # After 60s pass, Arch fires again for the same user
+    # Still blocked past the previous 60s default (within 180s window)
     now[0] = 10_061.0
+    m_arch_mid = make_message("i use arch btw", user_id=950)
+    await cog.on_message(m_arch_mid)
+    assert m_arch_mid.sent == []
+
+    # After 180s pass, Arch fires again for the same user
+    now[0] = 10_181.0
     m_arch3 = make_message("i use arch btw", user_id=950)
     await cog.on_message(m_arch3)
     assert len(m_arch3.sent) == 1

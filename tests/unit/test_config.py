@@ -590,7 +590,7 @@ def test_banter_roast_knob_defaults():
     from utils.config import load_section
     b = load_section('banter', {})
     assert b.arch_llm is False and b.roast_data_dir is None
-    assert b.arch_cooldown_seconds == 60
+    assert b.arch_cooldown_seconds == 180
     assert b.arch_static_chance == 0.35
     assert (b.roast_angles_per_call, b.roast_angle_window, b.roast_recent) == (2, 6, 12)
     assert b.roast_dup_threshold == 0.6
@@ -647,8 +647,15 @@ def test_banter_roast_knobs_reject_out_of_range_in_strict_load(name, value):
 
 def test_banter_roast_knobs_fall_back_to_defaults_in_lenient_load():
     from utils.config import load_section
-    b = load_section('banter', {'ARCH_BANTER_DUP_THRESHOLD': '9', 'ARCH_BANTER_MAX_TOKENS': 'lots'})
-    assert b.roast_dup_threshold == 0.6 and b.roast_max_tokens == 110
+    b = load_section(
+        'banter',
+        {
+            'ARCH_BANTER_COOLDOWN_SECONDS': 'fast',
+            'ARCH_BANTER_DUP_THRESHOLD': '9',
+            'ARCH_BANTER_MAX_TOKENS': 'lots',
+        },
+    )
+    assert b.arch_cooldown_seconds == 180 and b.roast_dup_threshold == 0.6 and b.roast_max_tokens == 110
 
 
 def test_mod_ignore_moderators_parses_and_validates():

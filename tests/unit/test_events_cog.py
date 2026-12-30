@@ -2466,6 +2466,14 @@ async def test_submit_surfaces_near_dup_merge_button_and_graceful_local_ai(cog, 
     fields2 = {f.name: f.value for f in card2.embed.fields}
     assert fields2['AI triage'] == 'AI unavailable'
 
+    # Refreshing the card (e.g. after edit) preserves the 'AI unavailable' badge while
+    # keeping ai_relevance NULL in SQLite.
+    offline_row = (await cog.store.list_pending(GUILD))[-1]
+    assert offline_row['ai_relevance'] is None
+    await cog.refresh_card(offline_row)
+    refreshed_fields = {f.name: f.value for f in channels[6000].messages[card2.id].edits[-1].embed.fields}
+    assert refreshed_fields['AI triage'] == 'AI unavailable'
+
 
 async def test_discover_command_single_source_unknown_source_and_status_runs(cog, monkeypatch):
     from utils import events_discovery as ed

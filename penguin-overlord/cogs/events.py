@@ -668,12 +668,20 @@ class Events(commands.Cog):
         else:
             line = PROVENANCE_LINES.get(prov, 'Unknown source').format(**event)
         decided = self.decided_line(event) if event['status'] != 'pending' else None
+        effective_ai = ai_relevance
+        if effective_ai is None and event.get('ai_relevance') is None:
+            ai_settings = getattr(getattr(self.bot, 'config', None), 'ai', None)
+            if (
+                prov in ('member', 'ai', 'hackertracker')
+                and events_triage.is_events_ai_enabled(ai_settings)
+            ):
+                effective_ai = 'unavailable'
         return cards.review_card(
             event,
             self.regions,
             provenance_line=line,
             decided=decided,
-            ai_relevance=ai_relevance,
+            ai_relevance=effective_ai,
             near_duplicates=near_duplicates,
         )
 

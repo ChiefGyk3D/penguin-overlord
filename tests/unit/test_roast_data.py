@@ -198,12 +198,14 @@ def test_list_size_caps():
     bad('too many', exemplars=[f'e{i}' for i in range(roast_data.MAX_EXEMPLARS + 1)])
     bad('too many', banned_phrases=[f'b{i}' for i in range(roast_data.MAX_BANNED + 1)])
     bad('too many', fallback_jokes=[f'j{i}' for i in range(roast_data.MAX_FALLBACK + 1)])
+    bad('too many', rare_fallbacks=[f'r{i}' for i in range(roast_data.MAX_HOUSE + 1)])
     bad('too many', formats=[{'name': f'f{i}', 'instruction': ''} for i in range(roast_data.MAX_FORMATS + 1)])
 
 
 def test_duplicate_angles_and_jokes_rejected():
     bad('duplicate entry', angles=['same', 'same'])
     bad('duplicate entry', fallback_jokes=['same', 'same'])
+    bad('duplicate entry', rare_fallbacks=['same', 'same'])
 
 
 @pytest.mark.parametrize('placeholder', ['{angles}', '{format}', '{avoid}', '{exemplars}'])
@@ -262,6 +264,7 @@ def test_em_dash_is_stripped_from_text_that_can_reach_users():
         exemplars=[f'ex {EM_DASH} ample'],
         formats=[{'name': 'x', 'instruction': f'do {EM_DASH} this'}],
         house_jokes={'chance': 0.1, 'jokes': [f'h {EM_DASH} j']},
+        rare_fallbacks=[f'r {EM_DASH} f'],
     )
     data = parse_roast_data(dumps(doc))
     assert data.angles[0] == 'angle: one'
@@ -269,7 +272,8 @@ def test_em_dash_is_stripped_from_text_that_can_reach_users():
     assert data.exemplars == ('ex: ample',)
     assert data.formats[0].instruction == 'do: this'
     assert data.house_jokes.jokes == ('h: j',)
-    everything = ' '.join(data.angles + data.fallback_jokes + data.exemplars)
+    assert data.rare_fallbacks == ('r: f',)
+    everything = ' '.join(data.angles + data.fallback_jokes + data.exemplars + data.rare_fallbacks)
     assert EM_DASH not in everything
 
 

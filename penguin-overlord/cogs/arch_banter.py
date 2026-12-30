@@ -191,7 +191,7 @@ _ARCH_PATTERNS = tuple(
     )
 )
 
-_OMARCHY_PATTERNS = (re.compile(r"\bomarchy\b"),)
+_OMARCHY_PATTERNS = (re.compile(r"(?<![a-z0-9])omarchy(?![a-z0-9])"),)
 
 _NIX_PATTERNS = tuple(
     re.compile(pattern)
@@ -444,18 +444,18 @@ class ArchBanter(commands.Cog):
 
         # Rare spawns fire verbatim on a low chance (without LLM truncation),
         # falling through cleanly when absent (e.g. arch.json / nix.json).
-        rare_fallbacks = list(self._roast_data[distro].rare_fallbacks)
+        rare_fallbacks = self.OMARCHY_RARE_FALLBACKS if distro == "omarchy" else self._roast_data[distro].rare_fallbacks
         if rare_fallbacks and random.random() < self.RARE_FALLBACK_CHANCE:
             loaded_terms = _get_extra_terms()
             if loaded_terms is None:
                 logger.warning("Operator blocklist unreadable; skipping rare fallback")
-            else:
-                candidates = list(rare_fallbacks)
-                random.shuffle(candidates)
-                for candidate in candidates:
-                    if not find_blocked_terms(candidate, extra_terms=loaded_terms):
-                        joke = candidate
-                        break
+                return
+            candidates = list(rare_fallbacks)
+            random.shuffle(candidates)
+            for candidate in candidates:
+                if not find_blocked_terms(candidate, extra_terms=loaded_terms):
+                    joke = candidate
+                    break
 
         if not joke:
             if distro == "arch":
@@ -472,13 +472,13 @@ class ArchBanter(commands.Cog):
                 loaded_terms = _get_extra_terms()
                 if loaded_terms is None:
                     logger.warning("Operator blocklist unreadable; skipping house joke")
-                else:
-                    candidates = list(house_jokes)
-                    random.shuffle(candidates)
-                    for candidate in candidates:
-                        if not find_blocked_terms(candidate, extra_terms=loaded_terms):
-                            joke = candidate
-                            break
+                    return
+                candidates = list(house_jokes)
+                random.shuffle(candidates)
+                for candidate in candidates:
+                    if not find_blocked_terms(candidate, extra_terms=loaded_terms):
+                        joke = candidate
+                        break
 
         # Try an AI-generated roast (opt-in); the static list is the fallback
         roaster = None if joke else await self._get_roaster(distro)

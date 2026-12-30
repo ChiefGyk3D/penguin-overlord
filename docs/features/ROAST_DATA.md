@@ -39,7 +39,7 @@ entries and files over 256 KiB are rejected with a clear error.
 | `banned_phrases` | list of strings | no | Output containing one (case-insensitive) is rejected. |
 | `fallback_jokes` | list of strings | yes | The static bank used when AI is off or fails. Non-empty, up to 500. |
 | `house_jokes` | object | no | `{"chance": 0.12, "jokes": [...]}`. Arch and Omarchy today. Chance is 0 to 1. |
-| `rare_fallbacks` | list of strings | no | Optional rare spawn lines fired verbatim (~5% chance) without LLM truncation. Up to 50. |
+| `rare_fallbacks` | list of strings | no | Optional rare spawn lines fired verbatim (~5% chance) without LLM truncation. Up to 50 entries, 400 chars max per entry. |
 
 Each `formats` entry is `{"name": ..., "instruction": ..., "max_length": ...}`.
 `instruction` is text added to the prompt for that format (empty is fine).

@@ -819,8 +819,8 @@ def _titles_compatible(expected_title: Optional[str], candidate_title: Optional[
         return True
     if norm_exp == norm_got:
         return True
-    exp_tokens = {t for t in norm_exp.split() if len(t) >= 2 and t not in _TITLE_STOPWORDS}
-    got_tokens = {t for t in norm_got.split() if len(t) >= 2 and t not in _TITLE_STOPWORDS}
+    exp_tokens = {t for t in norm_exp.split() if len(t) >= 2 and not t.isdigit() and t not in _TITLE_STOPWORDS}
+    got_tokens = {t for t in norm_got.split() if len(t) >= 2 and not t.isdigit() and t not in _TITLE_STOPWORDS}
     if exp_tokens and got_tokens:
         return bool(exp_tokens & got_tokens)
     # If one side has discriminating tokens (e.g. 'singapore') and the other

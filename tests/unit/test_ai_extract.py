@@ -480,7 +480,7 @@ def test_build_proposal_diff_only_includes_genuine_changes(regions):
     )
     assert extract.build_proposal_diff(base, other_event) is None
 
-    # Same-series sibling (BSides Austin vs BSides Boston) is also incompatible.
+    # Same-series sibling (BSides Austin vs BSides Boston, with or without shared year) is incompatible.
     sibling_event = extract.ExtractionResult(
         data={**same.data, 'title': 'BSides Boston 2027'},
         source='jsonld',
@@ -488,6 +488,8 @@ def test_build_proposal_diff_only_includes_genuine_changes(regions):
         final_url='https://bsidesaustin.example.org',
     )
     assert extract.build_proposal_diff({**base, 'title': 'BSides Austin'}, sibling_event) is None
+    assert extract.build_proposal_diff({**base, 'title': 'BSides Austin 2027'}, sibling_event) is None
+    assert extract._titles_compatible('BSides Austin 2027', 'BSides Boston 2027') is False
     assert extract._titles_compatible('DEF CON 34', 'DEF CON Training Singapore') is False
     assert extract._titles_compatible('BSides Austin', 'BSides Austin 2027') is True
 

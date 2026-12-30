@@ -37,6 +37,9 @@ def regions():
     '100.100.100.100',
     'fc00::1',
     'fd12:3456:789a::1',
+    'fec0::1',
+    '64:ff9b::127.0.0.1',
+    '100::1',
     '::ffff:127.0.0.1',
     '::ffff:169.254.169.254',
     '::ffff:10.0.0.5',
@@ -83,6 +86,9 @@ def test_is_public_ip_accepts_public_unicast(good_ip):
     'http://[::1]/',
     'http://[fc00::1]/',
     'http://[::ffff:169.254.169.254]/',
+    'http://intranet/cfp',
+    'http://2130706433/',
+    'http://0x7f000001/',
     'https://example.com/bad space',
 ])
 def test_validate_fetch_url_rejects_unsafe_urls(bad_url):
@@ -110,9 +116,24 @@ async def test_pinned_resolver_serves_only_pinned_hosts():
     pinned.pin('grrcon.com', 443, [(socket.AF_INET, '93.184.216.34')])
     records = await pinned.resolve('grrcon.com', 443, socket.AF_INET)
     assert len(records) == 1 and records[0]['host'] == '93.184.216.34'
+    # IDN unicode and punycode resolve against the same pinned entry.
+    pinned.pin('café.example', 443, [(socket.AF_INET, '93.184.216.34')])
+    idn_records = await pinned.resolve('xn--caf-dma.example', 443, socket.AF_INET)
+    assert len(idn_records) == 1 and idn_records[0]['host'] == '93.184.216.34'
     with pytest.raises(OSError, match='Unpinned'):
         await pinned.resolve('evil.example', 443, socket.AF_INET)
     await pinned.close()
+
+
+async def test_resolve_and_validate_host_times_out_on_stalled_dns():
+    import asyncio
+
+    async def hanging_resolver(host, port):
+        await asyncio.sleep(5)
+        return []
+
+    with pytest.raises(extract.FetchError, match='timed out'):
+        await extract.resolve_and_validate_host('slow.example.org', 443, resolver=hanging_resolver, timeout=0.05)
 
 
 # -- Fake HTTP helpers for fetch_page -----------------------------------------
@@ -439,3 +460,71 @@ def test_build_proposal_diff_only_includes_genuine_changes(regions):
     assert cfp_diff['cfp_close_date'] == '2027-06-30'
     assert cfp_diff['ticket_url'] == 'https://grrcon.com/tickets'
     assert 'start_date' not in cfp_diff
+
+    # Omitting addressRegion on a US/CA regional event must NOT clear region_code or widen scope.
+    no_region = extract.ExtractionResult(
+        data={**same.data, 'region_code': None, 'country_code': 'US'},
+        source='jsonld',
+        used_remote_ai=False,
+        final_url='https://grrcon.com',
+    )
+    assert extract.build_proposal_diff(base, no_region) == {}
+
+    # Unrelated event title on the page must not propose its dates onto the target event.
+    other_event = extract.ExtractionResult(
+        data={**same.data, 'title': 'Totally Unrelated Expo 2027', 'start_date': '2027-12-01', 'end_date': '2027-12-02'},
+        source='jsonld',
+        used_remote_ai=False,
+        final_url='https://grrcon.com',
+    )
+    assert extract.build_proposal_diff(base, other_event) == {}
+
+
+async def test_jsonld_ignores_unrelated_sibling_event_and_atomic_location_merge(regions):
+    unrelated_html = """
+    <html><head><script type="application/ld+json">
+    {
+      "@type": "Event",
+      "name": "Other Unrelated Festival",
+      "startDate": "2027-11-01",
+      "endDate": "2027-11-02",
+      "location": {"@type": "Place", "address": {"addressLocality": "Miami", "addressRegion": "FL", "addressCountry": "US"}}
+    }
+    </script></head><body></body></html>
+    """
+    res = await extract.extract_event_from_html(
+        unrelated_html,
+        url='https://grrcon.com',
+        expected_title='GrrCON',
+        regions=regions,
+        ai_manager=None,
+        today=date(2027, 1, 15),
+    )
+    assert res is None
+
+    # Partial JSON-LD location (Berlin, DE, no dates) + AI returning (Detroit, US-MI, US)
+    # must overlay location atomically so region_code is never mixed across sources.
+    partial_html = """
+    <html><head><script type="application/ld+json">
+    {
+      "@type": "Event",
+      "name": "EuroSec 2027",
+      "location": {"@type": "Place", "address": {"addressLocality": "Berlin", "addressCountry": "DE"}}
+    }
+    </script></head><body><p>EuroSec 2027 happens 2027-06-10 to 2027-06-11.</p></body></html>
+    """
+    ai = _SpyAIManager(reply='{"title": "EuroSec 2027", "start_date": "2027-06-10", "end_date": "2099-12-31", "city": "Detroit", "region_code": "US-MI", "country_code": "US"}')
+    merged = await extract.extract_event_from_html(
+        partial_html,
+        url='https://eurosec.example.org',
+        expected_title='EuroSec',
+        regions=regions,
+        ai_manager=ai,
+        today=date(2027, 1, 15),
+    )
+    assert merged is not None
+    assert merged.data['city'] == 'Berlin'
+    assert merged.data['country_code'] == 'DE'
+    assert merged.data['region_code'] is None
+    # Out-of-range end_date (2099-12-31) is clamped to start_date.
+    assert merged.data['end_date'] == '2027-06-10'

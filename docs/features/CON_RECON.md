@@ -39,11 +39,12 @@ reminds the roles that opted in.
 - **Verify & 1-click proposals.** Sundays at 03:00 (`EVENTS_VERIFY_ENABLED`,
   default off), the bot safely fetches upcoming approved event URLs (SSRF-guarded
   with a streaming byte cap), extracts schema.org JSON-LD first without spending
-  remote quota, and falls back to the remote extraction key pool when needed.
-  Matching pages stamp `last_verified_at`; detected changes (including CFP or
-  ticket links, or Hacker Tracker date mismatches) open an `event_proposals`
-  card with persistent **Apply** / **Ignore** buttons so a moderator confirms
-  changes in one click.
+  remote quota (works even when no remote API keys are configured), and falls
+  back to the remote extraction key pool when configured and needed. Matching
+  pages stamp `last_verified_at` and close obsolete open proposals; detected
+  changes (including CFP or ticket links, or Hacker Tracker date mismatches)
+  open an `event_proposals` card with persistent **Apply** / **Ignore** buttons
+  so a moderator confirms changes in one click.
 - **Browse & Export.** `/events list`, `/events next [topic]`, `/events search`,
   and `/events pending` paginate with interactive Previous/Next buttons.
   `/events info <id>` shows full event details, a Google Calendar link, and
@@ -161,8 +162,9 @@ while approving.
    names it resolves look right, then set `EVENTS_DRY_RUN=false`.
 4. When you are ready for discovery: say hello in junctor's Discord, set
    `EVENTS_DISCOVERY_ENABLED=true`, run `/events discover` once, and work
-   the review queue; every discovered row needs its location set before
-   Approve accepts it.
+   the review queue; rows with recognizable cities or unambiguous timezones
+   pre-fill their location for one-click verification, while ambiguous rows
+   still require Edit before Approve accepts them.
 
 ## Metrics
 
@@ -187,15 +189,18 @@ Discovery runs on Mondays inside the nightly sweep, gated by
 `/events discover` manually (once per hour per server) even while the
 automatic Monday schedule is off.
 
-A discovered row lands as `pending` with provenance `hackertracker`. The
-review card shows a "Location TBD" city, the con's own site as the title
-link, and a second link, "On Hacker Tracker", to
-`https://hackertracker.app/<CODE>`. Approve refuses the row until the
-location is filled in through Edit (`/events edit <id>` or the card's Edit
-button); a moderator has to give it a city before it can go live. If a
-con is later hidden on Hacker Tracker or removed, discovery just stops
-mentioning it; the existing row stays until a moderator rejects or
-cancels it. Phase 2b's verify job will flag those.
+A discovered row lands as `pending` with provenance `hackertracker`. When
+the conference title or an unambiguous city-state/single-hub timezone
+identifies a location, Con Recon pre-fills it and marks `source_note` with
+`auto-inferred location - verify` so a moderator can confirm in one click.
+Otherwise the review card shows a "Location TBD" city, and Approve refuses
+the row until the location is filled in through Edit (`/events edit <id>`
+or the card's Edit button). Every card carries the con's own site as the
+title link and a second link, "On Hacker Tracker", to
+`https://hackertracker.app/<CODE>`. If a con is later hidden on Hacker
+Tracker or removed, discovery stops mentioning it and the existing row
+stays until a moderator rejects, cancels, or updates it via a verify
+proposal.
 
 If an approved row's organizer changes the dates on Hacker Tracker, the
 review channel gets a 1-click proposal card (`Apply` / `Ignore`) backed by

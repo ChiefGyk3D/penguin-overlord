@@ -611,3 +611,45 @@ async def test_cfps_closing_between_returns_only_approved_in_window(store):
     )
     rows = await store.cfps_closing_between('2026-09-03', '2026-09-17')
     assert [r['id'] for r in rows] == [in_win]
+
+
+async def test_open_proposals_do_not_starve_due_and_ignored_proposals_do_not_respam(store):
+    from datetime import datetime, timezone
+    now = datetime(2026, 9, 3, 12, 0, tzinfo=timezone.utc)
+    eid = await store.insert(
+        event(title='Alpha Con', fingerprint='alpha con:2026', start_date='2026-10-01',
+              end_date='2026-10-02', status='approved'),
+        actor_id=0, action='import',
+    )
+    pid = await store.insert_proposal(eid, {'start_date': '2026-10-05', 'end_date': '2026-10-06'})
+    assert pid is not None
+    # Fresh open proposal excludes the event from due_for_verification so it cannot starve others.
+    due = await store.due_for_verification(limit=25, stale_days=30, today='2026-09-03', now=now)
+    assert eid not in [r['id'] for r in due]
+
+    # Ignoring stamps last_verified_at and prevents re-inserting the same proposal payload.
+    decided, prop, _ = await store.decide_proposal(pid, 'ignore', actor_id=7)
+    assert decided is True and prop['status'] == 'ignored'
+    assert (await store.get(eid))['last_verified_at'] is not None
+    assert await store.insert_proposal(eid, {'start_date': '2026-10-05', 'end_date': '2026-10-06'}) is None
+
+    # A genuinely different proposal payload still inserts.
+    pid2 = await store.insert_proposal(eid, {'start_date': '2026-10-08', 'end_date': '2026-10-09'})
+    assert pid2 is not None
+
+    # mark_verified atomically supersedes any obsolete open proposal.
+    await store.mark_verified(eid)
+    assert (await store.get_proposal(pid2))['status'] == 'ignored'
+
+
+async def test_decide_proposal_refuses_inactive_event_and_rolls_back_on_failure(store):
+    eid = await store.insert(
+        event(title='Retired Con', fingerprint='retired con:2026', start_date='2026-10-01',
+              end_date='2026-10-02', status='approved'),
+        actor_id=0, action='import',
+    )
+    pid = await store.insert_proposal(eid, {'start_date': '2026-10-05', 'end_date': '2026-10-06'})
+    await store.cancel(eid, moderator_id=7, reason='cancelled')
+    decided, prop, row = await store.decide_proposal(pid, 'apply', actor_id=7)
+    assert decided is False and prop['status'] == 'open' and row['status'] == 'cancelled'
+    assert row['start_date'] == '2026-10-01'

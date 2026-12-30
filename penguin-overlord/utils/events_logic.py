@@ -628,56 +628,73 @@ _CITY_HINTS: Mapping[str, tuple[str, Optional[str], str]] = {
     'rome': ('Rome', None, 'IT'),
 }
 
-# Unambiguous single-city/country IANA timezones only. Multi-city US/CA zones
-# (e.g. America/New_York, America/Los_Angeles, America/Detroit) are excluded
-# on purpose so regional cons are never mis-assigned to the zone's anchor city.
+# Unambiguous city-state / single-hub IANA timezones only. Multi-city US/CA
+# zones (America/New_York, America/Los_Angeles, America/Detroit) and large
+# multi-city country zones (Europe/Berlin, Europe/London, Europe/Paris,
+# Asia/Tokyo) are excluded so regional cons are never mis-assigned to a
+# capital or anchor city.
 _UNAMBIGUOUS_TIMEZONE_LOCATIONS: Mapping[str, tuple[str, Optional[str], str, str]] = {
     'Asia/Singapore': ('Singapore', None, 'SG', 'national'),
     'Asia/Dubai': ('Dubai', None, 'AE', 'national'),
+    'Asia/Qatar': ('Doha', None, 'QA', 'national'),
+    'Asia/Hong_Kong': ('Hong Kong', None, 'HK', 'national'),
+    'Asia/Taipei': ('Taipei', None, 'TW', 'national'),
+    'Asia/Kuala_Lumpur': ('Kuala Lumpur', None, 'MY', 'national'),
+    'Asia/Bangkok': ('Bangkok', None, 'TH', 'national'),
     'Europe/Zurich': ('Zurich', None, 'CH', 'national'),
     'Europe/Brussels': ('Brussels', None, 'BE', 'national'),
     'Europe/Amsterdam': ('Amsterdam', None, 'NL', 'national'),
     'Europe/Vienna': ('Vienna', None, 'AT', 'national'),
     'Europe/Dublin': ('Dublin', None, 'IE', 'national'),
-    'Europe/London': ('London', None, 'GB', 'national'),
-    'Europe/Paris': ('Paris', None, 'FR', 'national'),
-    'Europe/Berlin': ('Berlin', None, 'DE', 'national'),
-    'Europe/Madrid': ('Madrid', None, 'ES', 'national'),
-    'Europe/Rome': ('Rome', None, 'IT', 'national'),
-    'Europe/Warsaw': ('Warsaw', None, 'PL', 'national'),
-    'Europe/Stockholm': ('Stockholm', None, 'SE', 'national'),
-    'Europe/Oslo': ('Oslo', None, 'NO', 'national'),
-    'Europe/Copenhagen': ('Copenhagen', None, 'DK', 'national'),
-    'Europe/Helsinki': ('Helsinki', None, 'FI', 'national'),
+    'Europe/Luxembourg': ('Luxembourg', None, 'LU', 'national'),
     'Europe/Prague': ('Prague', None, 'CZ', 'national'),
     'Europe/Tallinn': ('Tallinn', None, 'EE', 'national'),
     'Europe/Lisbon': ('Lisbon', None, 'PT', 'national'),
-    'Europe/Luxembourg': ('Luxembourg', None, 'LU', 'national'),
-    'Asia/Tokyo': ('Tokyo', None, 'JP', 'national'),
-    'Asia/Seoul': ('Seoul', None, 'KR', 'national'),
-    'Asia/Taipei': ('Taipei', None, 'TW', 'national'),
-    'Asia/Riyadh': ('Riyadh', None, 'SA', 'national'),
-    'Asia/Qatar': ('Doha', None, 'QA', 'national'),
-    'Asia/Jerusalem': ('Tel Aviv', None, 'IL', 'national'),
-    'Asia/Tel_Aviv': ('Tel Aviv', None, 'IL', 'national'),
-    'Asia/Hong_Kong': ('Hong Kong', None, 'HK', 'national'),
-    'Asia/Bangkok': ('Bangkok', None, 'TH', 'national'),
-    'Asia/Kuala_Lumpur': ('Kuala Lumpur', None, 'MY', 'national'),
     'Pacific/Auckland': ('Auckland', None, 'NZ', 'national'),
-    'Australia/Sydney': ('Sydney', None, 'AU', 'national'),
-    'Australia/Melbourne': ('Melbourne', None, 'AU', 'national'),
-    'Australia/Brisbane': ('Brisbane', None, 'AU', 'national'),
-    'Australia/Perth': ('Perth', None, 'AU', 'national'),
-    'Africa/Johannesburg': ('Johannesburg', None, 'ZA', 'national'),
-    'Africa/Lagos': ('Lagos', None, 'NG', 'national'),
-    'America/Argentina/Buenos_Aires': ('Buenos Aires', None, 'AR', 'national'),
-    'America/Sao_Paulo': ('Sao Paulo', None, 'BR', 'national'),
-    'America/Santiago': ('Santiago', None, 'CL', 'national'),
-    'America/Bogota': ('Bogota', None, 'CO', 'national'),
-    'America/Mexico_City': ('Mexico City', None, 'MX', 'national'),
+}
+
+# Broad IANA continent prefix -> countries plausibly in that continent, used to
+# avoid cross-continent city-name collisions (e.g. BSides Birmingham in
+# Europe/London must not resolve to Birmingham, Alabama).
+_CONTINENT_COUNTRIES: Mapping[str, frozenset[str]] = {
+    'America': frozenset(('US', 'CA', 'MX', 'BR', 'AR', 'CL', 'CO', 'PE', 'CR', 'PA', 'UY', 'EC')),
+    'Europe': frozenset((
+        'GB', 'IE', 'DE', 'FR', 'NL', 'BE', 'CH', 'AT', 'ES', 'IT', 'PL', 'SE', 'NO', 'DK', 'FI',
+        'CZ', 'EE', 'PT', 'LU', 'GR', 'HU', 'RO', 'UA', 'RS', 'HR', 'BG', 'SK', 'SI', 'LT', 'LV',
+    )),
+    'Asia': frozenset(('SG', 'AE', 'SA', 'QA', 'IL', 'IN', 'JP', 'KR', 'TW', 'HK', 'TH', 'MY', 'PH', 'ID', 'VN', 'CN')),
+    'Australia': frozenset(('AU',)),
+    'Pacific': frozenset(('NZ', 'AU', 'US')),
+    'Africa': frozenset(('ZA', 'NG', 'KE', 'EG', 'MA', 'GH')),
+}
+
+# City names shared across continents, disambiguated by IANA timezone continent.
+_AMBIGUOUS_CITIES: Mapping[str, Mapping[str, tuple[str, Optional[str], str]]] = {
+    'birmingham': {
+        'America': ('Birmingham', 'US-AL', 'US'),
+        'Europe': ('Birmingham', None, 'GB'),
+    },
+    'london': {
+        'Europe': ('London', None, 'GB'),
+        'America': ('London', 'CA-ON', 'CA'),
+    },
+    'victoria': {
+        'America': ('Victoria', 'CA-BC', 'CA'),
+        'Australia': ('Melbourne', None, 'AU'),
+    },
 }
 
 _SORTED_CITY_KEYS: tuple[str, ...] = tuple(sorted(_CITY_HINTS, key=len, reverse=True))
+
+
+def _tz_compatible(timezone_name: Optional[str], country_code: str) -> bool:
+    if not timezone_name or '/' not in timezone_name:
+        return True
+    continent = timezone_name.split('/', 1)[0]
+    allowed = _CONTINENT_COUNTRIES.get(continent)
+    if allowed is None:
+        return True
+    return country_code in allowed
 
 
 def _fold_ascii(text: str) -> str:
@@ -696,6 +713,8 @@ def infer_location(
     a conference title or unambiguous IANA timezone before falling back to
     Location TBD. Returns None when no reliable match exists."""
     loaded = regions or load_regions()
+    tz_key = (timezone_name or '').strip()
+    tz_continent = tz_key.split('/', 1)[0] if '/' in tz_key else None
     folded = _fold_ascii(title or '')
     if folded:
         tokens = folded.split()
@@ -703,13 +722,20 @@ def infer_location(
         for tok in tokens:
             if tok in _TITLE_ABBREV_LOCATIONS:
                 city, region_code, country_code = _TITLE_ABBREV_LOCATIONS[tok]
+                if not _tz_compatible(tz_key, country_code):
+                    continue
                 if region_code and region_code in loaded.regions:
                     return city, region_code, country_code, 'regional'
                 if loaded.has_country(country_code):
                     return city, None, country_code, 'national'
         for key in _SORTED_CITY_KEYS:
             if f' {key} ' in padded:
-                city, region_code, country_code = _CITY_HINTS[key]
+                if key in _AMBIGUOUS_CITIES and tz_continent in _AMBIGUOUS_CITIES[key]:
+                    city, region_code, country_code = _AMBIGUOUS_CITIES[key][tz_continent]
+                else:
+                    city, region_code, country_code = _CITY_HINTS[key]
+                if not _tz_compatible(tz_key, country_code):
+                    continue
                 if region_code and region_code in loaded.regions:
                     return city, region_code, country_code, 'regional'
                 if loaded.has_country(country_code):
@@ -718,7 +744,10 @@ def infer_location(
         for code, name in sorted(loaded.regions.items(), key=lambda kv: len(kv[1]), reverse=True):
             name_folded = _fold_ascii(name)
             if name_folded and len(name_folded) >= 4 and f' {name_folded} ' in padded:
-                return name, code, Regions.country_of(code), 'regional'
+                country_code = Regions.country_of(code)
+                if not _tz_compatible(tz_key, country_code):
+                    continue
+                return name, code, country_code, 'regional'
         # Match full country names (dedicated countries first, then ISO-2 fallback).
         all_countries = list(loaded.countries.items()) + [
             (c, n) for c, n in loaded.iso_countries.items() if c not in loaded.countries
@@ -726,9 +755,10 @@ def infer_location(
         for code, name in sorted(all_countries, key=lambda kv: len(kv[1]), reverse=True):
             name_folded = _fold_ascii(name)
             if name_folded and len(name_folded) >= 4 and f' {name_folded} ' in padded:
+                if not _tz_compatible(tz_key, code):
+                    continue
                 return name, None, code, 'national'
 
-    tz_key = (timezone_name or '').strip()
     if tz_key in _UNAMBIGUOUS_TIMEZONE_LOCATIONS:
         city, region_code, country_code, scope = _UNAMBIGUOUS_TIMEZONE_LOCATIONS[tz_key]
         if region_code and region_code in loaded.regions:
@@ -736,6 +766,14 @@ def infer_location(
         if loaded.has_country(country_code):
             return city, None, country_code, scope
     return None
+
+
+def strip_inferred_location_note(source_note: Optional[str]) -> Optional[str]:
+    """Remove the auto-inferred location marker once a moderator confirms or edits the place."""
+    if not source_note:
+        return None
+    parts = [p.strip() for p in source_note.split(' | ') if p.strip() and p.strip().lower() != AUTO_INFERRED_LOCATION_NOTE]
+    return ' | '.join(parts) or None
 
 
 def has_inferred_location(event: Mapping) -> bool:

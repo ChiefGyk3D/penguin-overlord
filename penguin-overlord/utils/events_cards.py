@@ -63,11 +63,15 @@ def format_dates(event: dict) -> str:
 
 
 def location(event: dict, regions) -> str:
-    parts = [clean_single_line(event.get('city'))]
+    city = clean_single_line(event.get('city'))
+    area = None
     if event.get('region_code'):
-        parts.append(regions.name(event['region_code']))
+        area = regions.name(event['region_code'])
     elif event.get('country_code'):
-        parts.append(regions.name(event['country_code']))
+        area = regions.name(event['country_code'])
+    parts = [city] if city else []
+    if area and (not city or area.casefold() != city.casefold()):
+        parts.append(area)
     text = ', '.join(p for p in parts if p)
     if event.get('scope') == 'national' and (event.get('region_code') or event.get('country_code')):
         text += ' (national)'

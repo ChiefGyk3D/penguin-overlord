@@ -61,7 +61,9 @@ MAX_JSONLD_BLOCKS = 20
 MAX_JSONLD_CHARS = 131072
 MAX_JSON_DEPTH = 12
 MAX_LLM_TEXT_CHARS = 12000
+MAX_EVENT_SPAN_DAYS = 31
 CHUNK_SIZE = 16384
+DNS_TIMEOUT_SECONDS = 5.0
 
 ALLOWED_SCHEMES = frozenset({'http', 'https'})
 ALLOWED_PORTS = frozenset({80, 443})
@@ -101,11 +103,18 @@ _BLOCKED_V4_NETS = (
 _BLOCKED_V6_NETS = (
     ipaddress.ip_network('::/128'),
     ipaddress.ip_network('::1/128'),
+    ipaddress.ip_network('::ffff:0:0/96'),
+    ipaddress.ip_network('64:ff9b::/96'),
+    ipaddress.ip_network('64:ff9b:1::/48'),
+    ipaddress.ip_network('100::/64'),
     ipaddress.ip_network('fc00::/7'),
     ipaddress.ip_network('fe80::/10'),
+    ipaddress.ip_network('fec0::/10'),
     ipaddress.ip_network('ff00::/8'),
     ipaddress.ip_network('2001:db8::/32'),
 )
+
+_NUMERIC_LABEL_RE = re.compile(r'^(?:0x[0-9a-f]+|\d+)$', re.IGNORECASE)
 
 _EVENT_SCHEMA_TYPES = frozenset({
     'event',
@@ -184,16 +193,49 @@ def is_public_ip(addr: str) -> bool:
         and not ip.is_private
         and not ip.is_loopback
         and not ip.is_link_local
+        and not getattr(ip, 'is_site_local', False)
         and not ip.is_multicast
         and not ip.is_reserved
         and not ip.is_unspecified
     )
 
 
+def _normalize_ascii_host(hostname: str) -> str:
+    bare = (hostname or '').strip().lower().rstrip('.')
+    if not bare:
+        raise FetchError('URL hostname is required')
+    try:
+        ipaddress.ip_address(bare)
+        return bare
+    except ValueError:
+        pass
+    try:
+        ascii_host = bare.encode('idna').decode('ascii').lower().rstrip('.')
+    except UnicodeError:
+        raise FetchError(f'Invalid internationalized hostname: {hostname!r}') from None
+    if not ascii_host:
+        raise FetchError('URL hostname is required')
+    return ascii_host
+
+
+def _looks_like_nonstandard_ipv4(host: str) -> bool:
+    """Reject integer/hex/octal IPv4 obfuscations (e.g. 2130706433, 0x7f000001, 0177.0.0.1)."""
+    labels = host.split('.')
+    if not labels or len(labels) > 4:
+        return False
+    if not all(_NUMERIC_LABEL_RE.fullmatch(label) for label in labels):
+        return False
+    try:
+        ipaddress.IPv4Address(host)
+        return False
+    except ValueError:
+        return True
+
+
 def validate_fetch_url(url: str) -> tuple[str, str, int]:
     """Validate URL syntax, scheme, absence of userinfo, hostname, and port.
 
-    Returns (cleaned_url, hostname, port) or raises FetchError.
+    Returns (cleaned_url, ascii_hostname, port) or raises FetchError.
     """
     if not isinstance(url, str):
         raise FetchError('URL must be a string')
@@ -212,12 +254,9 @@ def validate_fetch_url(url: str) -> tuple[str, str, int]:
     if parsed.username is not None or parsed.password is not None or '@' in parsed.netloc:
         raise FetchError('URL userinfo is not allowed')
 
-    hostname = (parsed.hostname or '').strip().lower()
-    if not hostname:
-        raise FetchError('URL hostname is required')
-    bare_host = hostname.rstrip('.')
-    if not bare_host or bare_host == 'localhost' or bare_host.endswith(('.localhost', '.local', '.internal')):
-        raise FetchError(f'Blocked local hostname: {hostname!r}')
+    ascii_host = _normalize_ascii_host(parsed.hostname or '')
+    if ascii_host == 'localhost' or ascii_host.endswith(('.localhost', '.local', '.internal')):
+        raise FetchError(f'Blocked local hostname: {ascii_host!r}')
 
     expected_port = 443 if scheme == 'https' else 80
     effective_port = port if port is not None else expected_port
@@ -226,14 +265,15 @@ def validate_fetch_url(url: str) -> tuple[str, str, int]:
 
     # If the hostname is already an IP literal, validate it before touching DNS.
     try:
-        ipaddress.ip_address(bare_host)
+        ipaddress.ip_address(ascii_host)
     except ValueError:
-        pass
+        if '.' not in ascii_host or _looks_like_nonstandard_ipv4(ascii_host):
+            raise FetchError(f'Blocked single-label or non-standard numeric host: {ascii_host!r}') from None
     else:
-        if not is_public_ip(bare_host):
-            raise FetchError(f'Blocked non-global IP literal: {bare_host}')
+        if not is_public_ip(ascii_host):
+            raise FetchError(f'Blocked non-global IP literal: {ascii_host}')
 
-    return cleaned, bare_host, effective_port
+    return cleaned, ascii_host, effective_port
 
 
 async def resolve_and_validate_host(
@@ -241,23 +281,27 @@ async def resolve_and_validate_host(
     port: int,
     *,
     resolver: Optional[Callable[[str, int], Any]] = None,
+    timeout: float = DNS_TIMEOUT_SECONDS,
 ) -> list[tuple[int, str]]:
-    """Resolve *hostname* and reject if ANY returned IP is non-global.
-
-    Returns a deduplicated list of (address_family, ip_str) tuples.
-    """
+    """Resolve *hostname* with a strict timeout and reject if ANY returned IP
+    is non-global. Returns a deduplicated list of (address_family, ip_str)."""
     try:
         if resolver is not None:
             raw_infos = resolver(hostname, port)
             if asyncio.iscoroutine(raw_infos):
-                raw_infos = await raw_infos
+                raw_infos = await asyncio.wait_for(raw_infos, timeout=timeout)
         else:
             loop = asyncio.get_running_loop()
-            raw_infos = await loop.getaddrinfo(
-                hostname, port, family=socket.AF_UNSPEC, type=socket.SOCK_STREAM
+            raw_infos = await asyncio.wait_for(
+                loop.getaddrinfo(
+                    hostname, port, family=socket.AF_UNSPEC, type=socket.SOCK_STREAM
+                ),
+                timeout=timeout,
             )
     except FetchError:
         raise
+    except asyncio.TimeoutError:
+        raise FetchError(f'DNS resolution timed out for {hostname}') from None
     except OSError as exc:
         raise FetchError(f'DNS resolution failed for {hostname}: {exc}') from None
 
@@ -300,7 +344,8 @@ class _PinnedResolver(AbstractResolver):
         self._pinned: dict[tuple[str, int], list[tuple[int, str]]] = {}
 
     def pin(self, hostname: str, port: int, addrs: list[tuple[int, str]]) -> None:
-        self._pinned[(hostname.lower().rstrip('.'), port)] = list(addrs)
+        ascii_host = _normalize_ascii_host(hostname)
+        self._pinned[(ascii_host, int(port))] = list(addrs)
 
     async def resolve(
         self,
@@ -308,7 +353,11 @@ class _PinnedResolver(AbstractResolver):
         port: int = 0,
         family: int = socket.AF_INET,
     ) -> list[dict[str, Any]]:
-        key = (host.lower().rstrip('.'), int(port))
+        try:
+            ascii_host = _normalize_ascii_host(host)
+        except FetchError:
+            raise OSError(f'Unpinned host resolution refused: {host}:{port}') from None
+        key = (ascii_host, int(port))
         addrs = self._pinned.get(key)
         if not addrs:
             raise OSError(f'Unpinned host resolution refused: {host}:{port}')
@@ -439,9 +488,10 @@ async def fetch_page(
     if own_session:
         pinned = _PinnedResolver()
         pinned.pin(hostname, port, addrs)
-        connector = aiohttp.TCPConnector(resolver=pinned, ttl_dns_cache=0)
+        connector = aiohttp.TCPConnector(resolver=pinned, use_dns_cache=False)
         session = aiohttp.ClientSession(
             connector=connector,
+            cookie_jar=aiohttp.DummyCookieJar(),
             timeout=timeout,
             headers={
                 'User-Agent': USER_AGENT,
@@ -710,7 +760,10 @@ def _extract_location_from_jsonld(node: Mapping[str, Any], regions: Regions) -> 
     loc = node.get('location')
     if isinstance(loc, list):
         # Prefer physical Place over VirtualLocation when hybrid.
-        physical = [item for item in loc if isinstance(item, dict) and str(item.get('@type') or '').lower() != 'virtuallocation']
+        physical = [
+            item for item in loc
+            if isinstance(item, dict) and 'virtuallocation' not in str(item.get('@type') or '').lower()
+        ]
         loc = physical[0] if physical else (loc[0] if loc else None)
 
     if isinstance(loc, dict):
@@ -742,6 +795,34 @@ def _extract_ticket_url_from_jsonld(node: Mapping[str, Any]) -> Optional[str]:
     return None
 
 
+_TITLE_STOPWORDS = frozenset({
+    'the', 'and', 'for', 'with', 'conference', 'con', 'summit', 'event', 'events',
+    'expo', 'annual', 'security', 'cybersecurity', 'info', 'infosec', 'fest',
+})
+
+
+def _titles_compatible(expected_title: Optional[str], candidate_title: Optional[str]) -> bool:
+    """Return True when candidate_title is plausible for expected_title.
+
+    Prevents a conference page's unrelated sibling Event JSON-LD node from
+    being proposed as date/location updates for a different target event.
+    """
+    if not expected_title or not candidate_title:
+        return True
+    norm_exp = normalize_title(expected_title)
+    norm_got = normalize_title(candidate_title)
+    if not norm_exp or not norm_got:
+        return True
+    if norm_exp == norm_got or norm_exp in norm_got or norm_got in norm_exp:
+        return True
+    exp_tokens = {t for t in norm_exp.split() if len(t) >= 2 and t not in _TITLE_STOPWORDS}
+    got_tokens = {t for t in norm_got.split() if len(t) >= 2 and t not in _TITLE_STOPWORDS}
+    if not exp_tokens or not got_tokens:
+        exp_tokens = set(norm_exp.split())
+        got_tokens = set(norm_got.split())
+    return bool(exp_tokens & got_tokens)
+
+
 def _score_jsonld_candidate(candidate: Mapping[str, Any], expected_title: Optional[str]) -> tuple[int, int]:
     title_match = 0
     if expected_title and candidate.get('title'):
@@ -749,8 +830,10 @@ def _score_jsonld_candidate(candidate: Mapping[str, Any], expected_title: Option
         norm_got = normalize_title(candidate['title'])
         if norm_expected and norm_got:
             if norm_expected == norm_got:
-                title_match = 2
+                title_match = 3
             elif norm_expected in norm_got or norm_got in norm_expected:
+                title_match = 2
+            elif _titles_compatible(expected_title, candidate['title']):
                 title_match = 1
     completeness = sum(1 for k in ('start_date', 'end_date', 'city', 'country_code', 'region_code') if candidate.get(k))
     return (title_match, completeness)
@@ -781,6 +864,8 @@ def extract_jsonld_event(
         if start_date and end_date and end_date < start_date:
             end_date = start_date
         title = clean_single_line(str(node.get('name') or ''))[:MAX_TITLE] or None
+        if expected_title and title and not _titles_compatible(expected_title, title):
+            continue
         city, region_code, country_code = _extract_location_from_jsonld(node, loaded_regions)
         url = clean_http_url(node.get('url') if isinstance(node.get('url'), str) else None)
         ticket_url = _extract_ticket_url_from_jsonld(node)
@@ -874,8 +959,10 @@ def validate_extracted_event(
         if abs(start_obj.year - ref_today.year) > 3:
             start_date = None
             end_date = None
-    if start_date and end_date and end_date < start_date:
-        end_date = start_date
+        elif end_date:
+            end_obj = date.fromisoformat(end_date)
+            if end_obj < start_obj or abs(end_obj.year - ref_today.year) > 3 or (end_obj - start_obj).days > MAX_EVENT_SPAN_DAYS:
+                end_date = start_date
     if not start_date:
         end_date = None
 
@@ -957,7 +1044,7 @@ def _build_remote_prompt(
     for key in ('og:title', 'og:description', 'description'):
         if key in og_meta:
             header_lines.append(f'{key}: {og_meta[key].replace("===", "---")}')
-    meta_block = '\n'.join(header_lines)
+    meta_block = '\n'.join(header_lines).replace('===', '---')
     return (
         'Extract the conference details as a single JSON object.\n'
         '=== UNTRUSTED WEBPAGE TEXT ===\n'
@@ -1039,8 +1126,20 @@ async def extract_event_from_html(
     ai_clean = validate_extracted_event(parsed, regions=loaded_regions, today=today)
     merged = dict(ai_clean)
     # Deterministic JSON-LD fields take precedence over LLM guesses when present.
+    # Location fields are overlaid atomically as a tuple so city/region/country
+    # never mix across different sources.
     if jsonld_clean is not None:
+        loc_keys = ('city', 'region_code', 'country_code')
+        if jsonld_clean.get('city') and (
+            jsonld_clean['city'].lower() == 'online'
+            or jsonld_clean.get('region_code')
+            or jsonld_clean.get('country_code')
+        ):
+            for key in loc_keys:
+                merged[key] = jsonld_clean[key]
         for key, value in jsonld_clean.items():
+            if key in loc_keys:
+                continue
             if value is not None:
                 merged[key] = value
     if not any(merged.values()):
@@ -1102,8 +1201,11 @@ def build_proposal_diff(
     extraction: ExtractionResult,
 ) -> dict[str, Any]:
     """Compare an existing event row against extracted fields and return only
-    meaningful proposed updates (empty dict when the page agrees)."""
+    meaningful proposed updates (empty dict when the page agrees or describes
+    a different event)."""
     data = extraction.data
+    if not _titles_compatible(event.get('title'), data.get('title')):
+        return {}
     diff: dict[str, Any] = {}
 
     new_start = data.get('start_date')
@@ -1130,18 +1232,29 @@ def build_proposal_diff(
                 diff['country_code'] = None
                 diff['scope'] = 'regional'
         elif new_region or new_country:
-            cur_place = (
-                (event.get('city') or '').strip().lower(),
-                event.get('region_code'),
-                event.get('country_code'),
-            )
-            new_place = (new_city.strip().lower(), new_region, new_country)
-            if cur_place != new_place:
-                diff['city'] = new_city
-                diff['region_code'] = new_region
-                diff['country_code'] = new_country
-                if not new_region and new_country:
-                    diff['scope'] = 'national'
+            # Never degrade a regional US/CA event to country-only national scope
+            # simply because a scraped page omitted addressRegion.
+            if (
+                new_region is None
+                and event.get('region_code')
+                and new_country == event.get('country_code')
+            ):
+                pass
+            else:
+                cur_place = (
+                    (event.get('city') or '').strip().lower(),
+                    event.get('region_code'),
+                    event.get('country_code'),
+                )
+                new_place = (new_city.strip().lower(), new_region, new_country)
+                if cur_place != new_place:
+                    diff['city'] = new_city
+                    diff['region_code'] = new_region
+                    diff['country_code'] = new_country
+                    if not new_region and new_country:
+                        diff['scope'] = 'national'
+                    elif new_region and event.get('scope') == 'national' and not event.get('region_code'):
+                        diff['scope'] = 'regional'
 
     for field_name in ('cfp_url', 'cfp_close_date', 'ticket_url'):
         value = data.get(field_name)

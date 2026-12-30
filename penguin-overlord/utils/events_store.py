@@ -147,6 +147,8 @@ class EventsStore:
         year to year; the latest start date is the one the caller compares
         against."""
         base = (note or '').split(' | ', 1)[0].strip()
+        if not base:
+            return None
         prefix = f'{_like_escape(base)} | %'
         cursor = await self._conn.execute(
             r"""SELECT * FROM events
@@ -447,8 +449,14 @@ class EventsStore:
                  WHERE status = 'approved'
                    AND url IS NOT NULL AND trim(url) != ''
                    AND start_date >= ? AND start_date <= ?
-                   AND (last_verified_at IS NULL OR last_verified_at < ?)"""
-        params: list = [ref_today, until, stale_cutoff]
+                   AND (last_verified_at IS NULL OR last_verified_at < ?)
+                   AND NOT EXISTS (
+                       SELECT 1 FROM event_proposals p
+                       WHERE p.event_id = events.id
+                         AND p.status = 'open'
+                         AND p.created_at >= ?
+                   )"""
+        params: list = [ref_today, until, stale_cutoff, stale_cutoff]
         if guild_id is not None:
             sql += ' AND guild_id = ?'
             params.append(guild_id)
@@ -462,20 +470,72 @@ class EventsStore:
         return [dict(r) for r in await cursor.fetchall()]
 
     async def mark_verified(self, event_id: int, *, actor_id: int = 0) -> dict | None:
-        """Stamp last_verified_at on an event whose source page agrees and
-        write a verify_match audit row."""
+        """Stamp last_verified_at on an event whose source page agrees,
+        supersede any obsolete open proposals for that event, and write a
+        verify_match audit row atomically."""
         async with self.db.lock:
             before = await self._get_unlocked(event_id)
             if before is None:
                 return None
             now = _utcnow()
-            await self._conn.execute(
-                'UPDATE events SET last_verified_at = ?, updated_at = ? WHERE id = ?',
-                (now, now, event_id))
-            after = await self._get_unlocked(event_id)
-            await self._audit_unlocked(event_id, actor_id, 'verify_match', before, after)
-            await self._conn.commit()
+            try:
+                open_cur = await self._conn.execute(
+                    "SELECT * FROM event_proposals WHERE event_id = ? AND status = 'open'",
+                    (event_id,))
+                superseded = [self._decode_proposal(r) for r in await open_cur.fetchall()]
+                if superseded:
+                    await self._conn.execute(
+                        """UPDATE event_proposals
+                           SET status = 'ignored', decided_by = ?, decided_at = ?
+                           WHERE event_id = ? AND status = 'open'""",
+                        (actor_id, now, event_id))
+                await self._conn.execute(
+                    'UPDATE events SET last_verified_at = ?, updated_at = ? WHERE id = ?',
+                    (now, now, event_id))
+                after = await self._get_unlocked(event_id)
+                await self._audit_unlocked(event_id, actor_id, 'verify_match', before, after)
+                await self._conn.commit()
+            except BaseException:
+                await self._conn.rollback()
+                raise
         return after
+
+    async def close_open_proposals_for(self, event_id: int, *, actor_id: int = 0) -> list[dict]:
+        """Close any remaining open proposals for *event_id* (for example when
+        a verified page reverted back to the calendar row) and return the
+        closed proposal dicts so the cog can strip buttons from their cards."""
+        async with self.db.lock:
+            now = _utcnow()
+            try:
+                cur = await self._conn.execute(
+                    "SELECT * FROM event_proposals WHERE event_id = ? AND status = 'open'",
+                    (event_id,))
+                rows = [self._decode_proposal(r) for r in await cur.fetchall()]
+                if not rows:
+                    return []
+                await self._conn.execute(
+                    """UPDATE event_proposals
+                       SET status = 'ignored', decided_by = ?, decided_at = ?
+                       WHERE event_id = ? AND status = 'open'""",
+                    (actor_id, now, event_id))
+                await self._conn.commit()
+            except BaseException:
+                await self._conn.rollback()
+                raise
+        return [{**r, 'status': 'ignored', 'decided_by': actor_id, 'decided_at': now} for r in rows]
+
+    async def touch_verified(self, event_id: int) -> None:
+        """Stamp last_verified_at without modifying updated_at or closing open
+        proposals (used when a verify diff matches an already-ignored proposal)."""
+        async with self.db.lock:
+            try:
+                await self._conn.execute(
+                    'UPDATE events SET last_verified_at = ? WHERE id = ?',
+                    (_utcnow(), event_id))
+                await self._conn.commit()
+            except BaseException:
+                await self._conn.rollback()
+                raise
 
     @staticmethod
     def _clean_proposal_payload(proposed_dict: dict) -> dict:
@@ -494,7 +554,8 @@ class EventsStore:
 
     async def insert_proposal(self, event_id: int, proposed_dict: dict, *, actor_id: int = 0) -> int | None:
         """Insert an open proposal for *event_id*, deduping against any
-        existing status='open' proposal with identical field payload.
+        existing status='open' proposal OR any matching status='ignored'
+        proposal decided on or after the event's last updated_at.
         Returns the new proposal id, or None when deduped / missing event."""
         clean = self._clean_proposal_payload(proposed_dict)
         diff_key = self._proposal_diff_key(clean)
@@ -506,9 +567,16 @@ class EventsStore:
             if before is None:
                 return None
             cursor = await self._conn.execute(
-                "SELECT id, proposed_json FROM event_proposals WHERE event_id = ? AND status = 'open'",
+                """SELECT id, status, decided_at, proposed_json
+                   FROM event_proposals
+                   WHERE event_id = ? AND status IN ('open', 'ignored')""",
                 (event_id,))
+            event_updated = before.get('updated_at') or ''
             for existing in await cursor.fetchall():
+                if existing['status'] == 'ignored':
+                    decided_at = existing['decided_at'] or ''
+                    if decided_at < event_updated:
+                        continue
                 try:
                     existing_payload = json.loads(existing['proposed_json'])
                 except ValueError:
@@ -516,16 +584,20 @@ class EventsStore:
                 if isinstance(existing_payload, dict) and self._proposal_diff_key(existing_payload) == diff_key:
                     return None
             now = _utcnow()
-            ins = await self._conn.execute(
-                """INSERT INTO event_proposals (event_id, proposed_json, status, created_at)
-                   VALUES (?, ?, 'open', ?)""",
-                (event_id, payload_json, now))
-            proposal_id = ins.lastrowid
-            await self._audit_unlocked(
-                event_id, actor_id, 'verify_propose', before,
-                {'proposal_id': proposal_id, 'proposed': clean},
-            )
-            await self._conn.commit()
+            try:
+                ins = await self._conn.execute(
+                    """INSERT INTO event_proposals (event_id, proposed_json, status, created_at)
+                       VALUES (?, ?, 'open', ?)""",
+                    (event_id, payload_json, now))
+                proposal_id = ins.lastrowid
+                await self._audit_unlocked(
+                    event_id, actor_id, 'verify_propose', before,
+                    {'proposal_id': proposal_id, 'proposed': clean},
+                )
+                await self._conn.commit()
+            except BaseException:
+                await self._conn.rollback()
+                raise
         return proposal_id
 
     @staticmethod
@@ -594,61 +666,71 @@ class EventsStore:
                 return False, proposal, before
             if before is None:
                 return False, proposal, None
+            if norm == 'apply' and before['status'] not in ('pending', 'approved'):
+                return False, proposal, before
 
             now = _utcnow()
-            upd_prop = await self._conn.execute(
-                """UPDATE event_proposals
-                   SET status = ?, decided_by = ?, decided_at = ?
-                   WHERE id = ? AND status = 'open'""",
-                (target_status, actor_id, now, proposal_id))
-            if upd_prop.rowcount == 0:
-                refreshed_cur = await self._conn.execute(
-                    'SELECT * FROM event_proposals WHERE id = ?', (proposal_id,))
-                refreshed = await refreshed_cur.fetchone()
-                return False, (self._decode_proposal(refreshed) if refreshed else proposal), before
+            try:
+                upd_prop = await self._conn.execute(
+                    """UPDATE event_proposals
+                       SET status = ?, decided_by = ?, decided_at = ?
+                       WHERE id = ? AND status = 'open'""",
+                    (target_status, actor_id, now, proposal_id))
+                if upd_prop.rowcount == 0:
+                    await self._conn.rollback()
+                    refreshed_cur = await self._conn.execute(
+                        'SELECT * FROM event_proposals WHERE id = ?', (proposal_id,))
+                    refreshed = await refreshed_cur.fetchone()
+                    return False, (self._decode_proposal(refreshed) if refreshed else proposal), before
 
-            if norm == 'apply':
-                proposed = proposal['proposed']
-                changes = {k: v for k, v in proposed.items() if k in PROPOSAL_APPLY_COLUMNS}
-                if ('start_date' in changes or 'end_date' in changes) and changes.get('date_status') != 'estimated':
-                    changes['date_status'] = 'confirmed'
-                if 'title' in changes or 'start_date' in changes:
-                    new_title = changes.get('title') or before['title']
-                    new_start = changes.get('start_date') or before['start_date']
-                    changes['fingerprint'] = fingerprint(new_title, date.fromisoformat(new_start))
-                changes['last_verified_at'] = now
-                changes['updated_at'] = now
-                assignments = ', '.join(f'{col} = ?' for col in changes)
-                try:
+                if norm == 'apply':
+                    proposed = proposal['proposed']
+                    changes = {k: v for k, v in proposed.items() if k in PROPOSAL_APPLY_COLUMNS}
+                    if ('start_date' in changes or 'end_date' in changes) and changes.get('date_status') != 'estimated':
+                        changes['date_status'] = 'confirmed'
+                    if 'title' in changes or 'start_date' in changes:
+                        new_title = changes.get('title') or before['title']
+                        new_start = changes.get('start_date') or before['start_date']
+                        changes['fingerprint'] = fingerprint(new_title, date.fromisoformat(new_start))
+                    changes['last_verified_at'] = now
+                    changes['updated_at'] = now
+                    assignments = ', '.join(f'{col} = ?' for col in changes)
                     await self._conn.execute(
                         f'UPDATE events SET {assignments} WHERE id = ?',  # noqa: S608  # columns are from PROPOSAL_APPLY_COLUMNS + fixed internal cols
                         (*changes.values(), event_id))
-                except Exception:
-                    await self._conn.rollback()
-                    raise
-                after = await self._get_unlocked(event_id)
-                await self._audit_unlocked(event_id, actor_id, 'apply', before, after)
-                await self._conn.commit()
-                updated_prop = {
-                    **proposal,
-                    'status': 'applied',
-                    'decided_by': actor_id,
-                    'decided_at': now,
-                }
-                return True, updated_prop, after
+                    after = await self._get_unlocked(event_id)
+                    await self._audit_unlocked(event_id, actor_id, 'apply', before, after)
+                    await self._conn.commit()
+                    updated_prop = {
+                        **proposal,
+                        'status': 'applied',
+                        'decided_by': actor_id,
+                        'decided_at': now,
+                    }
+                    return True, updated_prop, after
 
-            await self._audit_unlocked(
-                event_id, actor_id, 'ignore', before,
-                {'proposal_id': proposal_id, 'ignored': proposal['proposed']},
-            )
-            await self._conn.commit()
+                # On 'ignore', stamp last_verified_at (without changing updated_at)
+                # so the ignored proposal is remembered and the Sunday verify job
+                # does not immediately re-fetch and re-spam the same card.
+                await self._conn.execute(
+                    'UPDATE events SET last_verified_at = ? WHERE id = ?',
+                    (now, event_id))
+                after_ignore = await self._get_unlocked(event_id)
+                await self._audit_unlocked(
+                    event_id, actor_id, 'ignore', before,
+                    {'proposal_id': proposal_id, 'ignored': proposal['proposed']},
+                )
+                await self._conn.commit()
+            except BaseException:
+                await self._conn.rollback()
+                raise
             updated_prop = {
                 **proposal,
                 'status': 'ignored',
                 'decided_by': actor_id,
                 'decided_at': now,
             }
-            return True, updated_prop, before
+            return True, updated_prop, after_ignore
 
     # -- nightly sweep ------------------------------------------------------
 

@@ -389,3 +389,10 @@ def test_cfp_and_ticket_rendering_in_info_reminder_and_digest(regions):
     digest = cards.digest_embed([], regions, today='2026-09-07', cfp_events=[ev])
     assert '**CFPs Closing Soon**' in digest.description
     assert '**GrrCON**: closes 2026-09-14 (in 7 days) <https://grrcon.com/cfp>' in digest.description
+
+
+def test_location_deduplicates_matching_city_and_area(regions):
+    assert cards.location(event(city='Singapore', region_code=None, country_code='SG', scope='national'),
+                          regions) == 'Singapore (national)'
+    assert cards.location(event(city='Ohio', region_code='US-OH', country_code='US', scope='regional'),
+                          regions) == 'Ohio'

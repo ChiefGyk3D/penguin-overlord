@@ -459,7 +459,25 @@ def test_infer_location_matches_title_and_unambiguous_timezone(title, tz, expect
     ('DEF CON 34', 'America/Los_Angeles'),
     ('GrrCON', 'America/Detroit'),
     ('Mystery Con 2027', 'America/New_York'),
+    ('Unknown German Con', 'Europe/Berlin'),
+    ('Unknown UK Con', 'Europe/London'),
     ('Unknown Con', 'UTC'),
 ])
 def test_infer_location_leaves_ambiguous_titles_and_zones_unset(title, tz):
     assert el.infer_location(title, tz, regions=el.load_regions()) is None
+
+
+def test_infer_location_disambiguates_shared_city_names_by_timezone():
+    regions = el.load_regions()
+    assert el.infer_location('BSides Birmingham 2027', 'Europe/London', regions=regions) == (
+        'Birmingham', None, 'GB', 'national'
+    )
+    assert el.infer_location('BSides Birmingham 2027', 'America/Chicago', regions=regions) == (
+        'Birmingham', 'US-AL', 'US', 'regional'
+    )
+    assert el.infer_location('BSides London 2027', 'America/Toronto', regions=regions) == (
+        'London', 'CA-ON', 'CA', 'regional'
+    )
+    assert el.infer_location('BSides London 2027', 'Europe/London', regions=regions) == (
+        'London', None, 'GB', 'national'
+    )

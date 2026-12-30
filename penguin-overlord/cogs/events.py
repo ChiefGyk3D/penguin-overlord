@@ -38,7 +38,7 @@ from utils.events_logic import (DATE_STATUSES, LOCATION_UNSET, MAX_URL, RECURREN
                                 TOPICS, clean_http_url, clean_single_line, days_until, due_window, fingerprint,
                                 has_inferred_location, load_regions, local_today, location_field, next_annual_dates,
                                 parse_dates_field, parse_location_field, region_choices, resolve_place,
-                                role_names_for, validate_submission)
+                                role_names_for, strip_inferred_location_note, validate_submission)
 from utils.events_store import EVENT_COLUMNS, EventsStore
 from utils.http import client_session
 from utils.metrics import (EVENTS_DECISIONS, EVENTS_DISCOVERY, EVENTS_PENDING, EVENTS_POST_ERRORS,
@@ -261,6 +261,8 @@ class Events(commands.Cog):
         self._discover_last_run: dict[int, float] = {}    # guild_id -> monotonic timestamp
         self._monotonic = time.monotonic
         self._verify_has_keys: bool = True
+        self._status_keypool_keys: Optional[tuple[str, ...]] = None
+        self._status_keypool: Optional[KeyPool] = None
         tz = ZoneInfo(self.cfg.timezone)
         self.poster = tasks.loop(time=datetime_time(*self.cfg.post_at, tzinfo=tz))(self._poster_tick)
         self.sweeper = tasks.loop(time=datetime_time(*SWEEP_AT, tzinfo=tz))(self._sweep_tick)
@@ -281,7 +283,7 @@ class Events(commands.Cog):
             if not self._verify_has_keys:
                 logger.warning(
                     'Events: EVENTS_VERIFY_ENABLED=true but no usable remote API key pool is configured; '
-                    'Sunday verify job stays off until keys are set.'
+                    'Sunday verify job will run structured JSON-LD verification only until keys are set.'
                 )
         self.poster.start()
         self.sweeper.start()
@@ -636,14 +638,17 @@ class Events(commands.Cog):
             return None
         return message.id
 
-    async def refresh_proposal_card(self, event: dict, proposal: dict) -> None:
+    async def refresh_proposal_card(self, event: dict, proposal: dict, *, preserve_embed: bool = False) -> None:
         channel = await self._channel(self.cfg.review_channel_id)
         if channel is None or not proposal.get('review_message_id'):
             return
         try:
             message = await channel.fetch_message(proposal['review_message_id'])
             view = proposal_view(proposal['id']) if proposal.get('status') == 'open' else None
-            await message.edit(embed=self._proposal_card(event, proposal), view=view)
+            if preserve_embed:
+                await message.edit(view=view)
+            else:
+                await message.edit(embed=self._proposal_card(event, proposal), view=view)
         except discord.HTTPException as e:
             logger.warning('Proposal #%d: card refresh failed: %s', proposal['id'], e)
 
@@ -748,10 +753,17 @@ class Events(commands.Cog):
             await self._reply(interaction, f'Proposal #{proposal_id} no longer exists.')
             return
         if not decided:
-            if event is not None:
-                await self.refresh_proposal_card(event, proposal)
+            if event is not None and proposal.get('status') != 'open':
+                await self.refresh_proposal_card(
+                    event, proposal, preserve_embed=(proposal.get('status') == 'applied')
+                )
             if proposal.get('status') != 'open':
                 await self._reply(interaction, f'Already decided. {self.proposal_decided_line(proposal)}')
+            elif event is not None and event.get('status') not in ('pending', 'approved'):
+                await self._reply(
+                    interaction,
+                    f"Event #{event['id']} is {event['status']}; proposal #{proposal_id} cannot be applied.",
+                )
             else:
                 await self._reply(interaction, f'Event #{proposal["event_id"]} no longer exists.')
             return
@@ -759,7 +771,8 @@ class Events(commands.Cog):
         logger.info('Event proposal #%d (%s) for event #%d decided by %s',
                     proposal_id, verb, proposal['event_id'], interaction.user.id)
         if event is not None:
-            await self.refresh_proposal_card(event, proposal)
+            card_event = before_event if (verb == 'apply' and before_event is not None) else event
+            await self.refresh_proposal_card(card_event, proposal)
         if verb == 'apply' and event is not None:
             await self.refresh_card(event)
             await self._reply(interaction, f"Proposal #{proposal_id} applied to #{event['id']} {event['title']}.")
@@ -862,6 +875,12 @@ class Events(commands.Cog):
         if before is None:
             await self._reply(interaction, f'Event #{event_id} no longer exists.')
             return
+        if (
+            any(k in changes for k in ('city', 'region_code', 'country_code'))
+            and 'source_note' not in changes
+            and has_inferred_location(before)
+        ):
+            changes = {**changes, 'source_note': strip_inferred_location_note(before.get('source_note'))}
         try:
             after = await self.store.update(event_id, changes, actor_id=interaction.user.id)
         except database.aiosqlite.IntegrityError:
@@ -1102,6 +1121,7 @@ class Events(commands.Cog):
             'title': title,
             'start_date': start.isoformat(), 'end_date': end.isoformat(),
             'fingerprint': fingerprint(title, start), 'date_status': 'estimated',
+            'cfp_url': None, 'cfp_close_date': None, 'ticket_url': None,
             'status': 'pending', 'provenance': 'rollover', 'parent_event_id': parent['id'],
             'submitted_by': None, 'review_message_id': None, 'decided_by': None, 'decided_at': None,
             'reject_reason': None, 'last_verified_at': None,
@@ -1152,7 +1172,7 @@ class Events(commands.Cog):
                 logger.exception('Hacker Tracker discovery crashed; the rest of the sweep continues')
                 discovery = dict(self.EMPTY_DISCOVERY)
         verify = None
-        if self.cfg.verify_enabled and self._verify_has_keys and today.weekday() == 6:
+        if self.cfg.verify_enabled and today.weekday() == 6:
             try:
                 verify = await self.run_verify(today)
             except Exception:
@@ -1236,11 +1256,15 @@ class Events(commands.Cog):
                 continue
             diff = ai_extract.build_proposal_diff(event, extraction)
             if not diff:
+                closed = await self.store.close_open_proposals_for(event['id'])
                 await self.store.mark_verified(event['id'])
+                for obsolete in closed:
+                    await self.refresh_proposal_card(event, obsolete)
                 result['matched'] += 1
                 continue
             proposal_id = await self.store.insert_proposal(event['id'], diff)
             if proposal_id is None:
+                await self.store.touch_verified(event['id'])
                 result['skipped'] += 1
                 continue
             proposal = await self.store.get_proposal(proposal_id)
@@ -1450,10 +1474,23 @@ class Events(commands.Cog):
     async def _keypool_status_line(self) -> str:
         """Safe per-key_id summary (never reveals raw API keys)."""
         ai_settings = getattr(getattr(self.bot, 'config', None), 'ai', None)
-        pool = KeyPool.from_config(ai_settings, db=self.store.db if self.store else None)
-        if not pool.has_keys:
+        raw_keys = tuple(ai_config.gemini_api_keys(ai_settings))
+        if not raw_keys:
+            self._status_keypool_keys = ()
+            self._status_keypool = None
             return 'key pool: 0 keys configured'
-        summary = await pool.status_summary()
+        quota = ai_config.gemini_key_daily_quota(ai_settings)
+        db = self.store.db if self.store else None
+        if (
+            self._status_keypool is None
+            or self._status_keypool_keys != raw_keys
+            or self._status_keypool.daily_quota != quota
+        ):
+            self._status_keypool = KeyPool(raw_keys, db=db, daily_quota=quota)
+            self._status_keypool_keys = raw_keys
+        elif db is not None and not self._status_keypool.has_database:
+            self._status_keypool.attach_database(db)
+        summary = await self._status_keypool.status_summary()
         parts = []
         for item in summary[:8]:
             if item['disabled']:
@@ -1491,7 +1528,7 @@ class Events(commands.Cog):
         review_channel = await self._channel(self.cfg.review_channel_id)
         verify_state = 'on' if self.cfg.verify_enabled else 'off'
         if self.cfg.verify_enabled and not self._verify_has_keys:
-            verify_state = 'on (paused: no keys)'
+            verify_state = 'on (JSON-LD only: no keys)'
         keypool_line = await self._keypool_status_line()
         lines = [
             'Con Recon status:',

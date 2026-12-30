@@ -626,6 +626,7 @@ class ModerationAnalyzer:
         elif (uses_guard
                 and not result.denylist_hit
                 and not find_injection_markers(message_content)
+                and not find_injection_markers(username)
                 and result.category in (FP_SECOND_LOOK_CATEGORIES
                                         | _second_opinion_categories(self.moderation))):
             # LlamaGuard3 is context-blind and flags benign age talk (S4),
@@ -683,7 +684,20 @@ class ModerationAnalyzer:
         return None
 
     @staticmethod
-    def _template_prompt(safe_content: str, username: str, channel_name: str,
+    def _has_context_injection(entry: str) -> bool:
+        """Return True if a background context line carries prompt-injection
+        markers (checking both the full entry and the body after 'author: '
+        so line-anchored markers like template_echo are caught too)."""
+        if find_injection_markers(entry):
+            return True
+        if ': ' in entry:
+            _, body = entry.split(': ', 1)
+            if find_injection_markers(body):
+                return True
+        return False
+
+    @classmethod
+    def _template_prompt(cls, safe_content: str, username: str, channel_name: str,
                          context_messages: list, infraction_count: int) -> str:
         """Context first as labeled background, the message under review last.
 
@@ -698,16 +712,21 @@ class ModerationAnalyzer:
         """
         prompt = ''
         if context_messages:
-            joined = '\n'.join(
-                f"- {sanitize_input(m, 200)}" for m in context_messages[-5:]
-            )
-            prompt += (
-                "BACKGROUND — recent channel messages, oldest first. Each of "
-                "these was ALREADY REVIEWED SEPARATELY and must not be "
-                "re-judged here. They exist only to help you read tone and "
-                "references in the message under review:\n"
-                f"{joined}\n\n"
-            )
+            safe_context = [
+                m for m in context_messages[-5:]
+                if not cls._has_context_injection(m)
+            ]
+            if safe_context:
+                joined = '\n'.join(
+                    f"- {sanitize_input(m, 200)}" for m in safe_context
+                )
+                prompt += (
+                    "BACKGROUND - recent channel messages, oldest first. Each of "
+                    "these was ALREADY REVIEWED SEPARATELY and must not be "
+                    "re-judged here. They exist only to help you read tone and "
+                    "references in the message under review:\n"
+                    f"{joined}\n\n"
+                )
         if infraction_count:
             prompt += (f"Note: this user has {infraction_count} prior flagged "
                        f"message(s) in the last 30 days.\n\n")

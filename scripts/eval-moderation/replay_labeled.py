@@ -212,7 +212,7 @@ async def main():
     ap.add_argument("--model", default=os.getenv("AI_MODERATION_MODEL", "llama-guard3:8b"))
     ap.add_argument("--second-model", default=os.getenv("AI_MODERATION_SECOND_MODEL", "gemma4:12b"))
     ap.add_argument("--tier", default="member", help="trust tier to replay as")
-    ap.add_argument("--reclaimed-tiers", default="member,veteran,trusted,creator")
+    ap.add_argument("--reclaimed-tiers", default="veteran,trusted,creator")
     ap.add_argument(
         "--profile", default=os.getenv("MOD_PROFILE", "general"), help="community profile(s), comma-combinable"
     )
@@ -221,7 +221,7 @@ async def main():
         default=os.getenv("MOD_IGNORED_CATEGORIES", ""),
         help="comma-separated categories to suppress",
     )
-    ap.add_argument("--min-length", type=int, default=10)
+    ap.add_argument("--min-length", type=int, default=6)
     ap.add_argument("--min-confidence", type=float, default=0.7)
     ap.add_argument("--alert-min-confidence", type=float, default=0.5)
     ap.add_argument(

@@ -6,9 +6,9 @@
 """Local-only reclassification harness for moderation calibration logs.
 
 Reads a local read-only JSON dump or SQLite database of `mod_infractions`
-and runs Pass 1 (default `gemma4:12b`) and optional Pass 2 (default
-`qwen3.5:4b`) strictly through the local `llm-local` binary. Makes zero
-cloud network calls.
+and runs Pass 1 (default `gemma4:12b`) plus an optional opt-in second-pass
+model (`--pass2-model` / `--second-model`, disabled by default) strictly
+through the local `llm-local` binary. Makes zero cloud network calls.
 
 Contract and safety properties:
 - Every model call uses a closed JSON response contract echoing `id`,
@@ -62,7 +62,7 @@ ALLOWED_HUMAN_VERDICTS = frozenset({"confirmed", "false_positive"})
 REQUIRED_RESPONSE_KEYS = frozenset({"id", "verdict", "category", "reason"})
 
 DEFAULT_PASS1_MODEL = "gemma4:12b"
-DEFAULT_PASS2_MODEL = "qwen3.5:4b"
+DEFAULT_PASS2_MODEL: str | None = None
 DEFAULT_TASK = "mod-reclassify"
 DEFAULT_WAIT_SECONDS = 120
 DEFAULT_CALL_TIMEOUT = 120
@@ -1387,8 +1387,13 @@ def build_parser() -> argparse.ArgumentParser:
         help="directory for 0600 results.json and disagreements.json",
     )
     ap.add_argument("--pass1-model", default=DEFAULT_PASS1_MODEL)
-    ap.add_argument("--pass2-model", default=DEFAULT_PASS2_MODEL)
-    ap.add_argument("--skip-pass2", action="store_true", help="run Pass 1 only")
+    ap.add_argument(
+        "--pass2-model",
+        "--second-model",
+        dest="pass2_model",
+        default=DEFAULT_PASS2_MODEL,
+        help="optional local second-pass model (disabled by default)",
+    )
     ap.add_argument("--profile", default="general", help="community profile name(s)")
     ap.add_argument("--task", default=DEFAULT_TASK, help="llm-local --task label")
     ap.add_argument(
@@ -1444,7 +1449,7 @@ def main(argv: list[str] | None = None, runner=None) -> int:
         ap.error("--task must be 1-64 safe identifier characters and cannot start with '-'")
     if not _SAFE_LABEL_RE.fullmatch(args.pass1_model):
         ap.error("--pass1-model contains invalid characters")
-    if not args.skip_pass2 and not _SAFE_LABEL_RE.fullmatch(args.pass2_model):
+    if args.pass2_model is not None and not _SAFE_LABEL_RE.fullmatch(args.pass2_model):
         ap.error("--pass2-model contains invalid characters")
     try:
         resolved_profile_name = validate_profile_spec(args.profile)
@@ -1480,11 +1485,12 @@ def main(argv: list[str] | None = None, runner=None) -> int:
                 print(f"error: {exc}", file=sys.stderr)
                 return 2
 
+    skip_pass2 = args.pass2_model is None
     records, summary = reclassify_rows(
         rows,
         pass1_model=args.pass1_model,
-        pass2_model=None if args.skip_pass2 else args.pass2_model,
-        skip_pass2=args.skip_pass2,
+        pass2_model=args.pass2_model,
+        skip_pass2=skip_pass2,
         runner=runner,
         profile_name=args.profile,
         max_retries=args.max_retries,
@@ -1499,8 +1505,7 @@ def main(argv: list[str] | None = None, runner=None) -> int:
         "source": source_label,
         "profile": resolved_profile_name,
         "pass1_model": args.pass1_model,
-        "pass2_model": None if args.skip_pass2 else args.pass2_model,
-        "skip_pass2": args.skip_pass2,
+        "pass2_model": args.pass2_model,
         "local_llm_line": local_llm_line,
     }
 

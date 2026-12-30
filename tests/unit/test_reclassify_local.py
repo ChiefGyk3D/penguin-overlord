@@ -344,7 +344,7 @@ def test_disagreement_detection_mod_vs_pass1_and_pass1_vs_pass2(rc, tmp_path, ca
             "--pass1-model",
             "gemma4:12b",
             "--pass2-model",
-            "qwen3.5:4b",
+            "alt-local:8b",
         ],
         runner=fake_runner,
     )
@@ -356,7 +356,7 @@ def test_disagreement_detection_mod_vs_pass1_and_pass1_vs_pass2(rc, tmp_path, ca
     assert "synth_user_gamma" not in stdout
     assert "Synthetic benign banter" not in stdout
     assert "Synthetic hostile message" not in stdout
-    assert "LOCAL-LLM: used - gemma4:12b, qwen3.5:4b" in stdout
+    assert "LOCAL-LLM: used - alt-local:8b, gemma4:12b" in stdout
 
     results_path = out_dir / "results.json"
     disagreements_path = out_dir / "disagreements.json"
@@ -399,7 +399,7 @@ def test_total_pass1_failure_returns_nonzero_and_marks_failed(rc, tmp_path, caps
         return rc.RunnerResult(2, "", "unreachable")
 
     code = rc.main(
-        ["--json", str(in_file), "--out-dir", str(out_dir), "--skip-pass2", "--max-retries", "0"],
+        ["--json", str(in_file), "--out-dir", str(out_dir), "--max-retries", "0"],
         runner=always_fail,
     )
     assert code == 1
@@ -422,7 +422,7 @@ def test_show_excerpts_prints_sanitized_excerpts_without_usernames(rc, tmp_path,
         )
 
     code = rc.main(
-        ["--json", str(in_file), "--out-dir", str(out_dir), "--skip-pass2", "--show-excerpts"],
+        ["--json", str(in_file), "--out-dir", str(out_dir), "--show-excerpts"],
         runner=fake_runner,
     )
     assert code == 0
@@ -470,10 +470,12 @@ def test_dry_run_smoke_on_json_and_sqlite_ro(rc, tmp_path, capsys):
     conn.close()
 
     out_db = tmp_path / "out_db"
-    code_db = rc.main(["--db", str(db_path), "--out-dir", str(out_db), "--dry-run", "--skip-pass2"])
+    code_db = rc.main(["--db", str(db_path), "--out-dir", str(out_db), "--dry-run"])
     assert code_db == 0
     doc = json.loads((out_db / "results.json").read_text(encoding="utf-8"))
     assert doc["meta"]["dry_run"] is True
+    assert doc["meta"]["pass1_model"] == "gemma4:12b"
+    assert doc["meta"]["pass2_model"] is None
     assert doc["summary"]["total_rows"] == 3
     assert doc["summary"]["pass2"] is None
 

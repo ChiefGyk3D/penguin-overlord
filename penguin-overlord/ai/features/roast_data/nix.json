@@ -208,6 +208,35 @@
     "wrote a Nix function to avoid typing enable = true twice. It takes four arguments. ✍️",
     "added a custom NixOS option for a single light bulb. The wall switch still has final say. 💡",
     "sent the full Nix evaluation trace to Discord. Somewhere in the third attachment they spelled Firefox wrong. 📎",
-    "opened a NixOS documentation issue and got a link to the source. The source links back to the issue. 🔄"
+    "opened a NixOS documentation issue and got a link to the source. The source links back to the issue. 🔄",
+    "NixOS users wanted reproducible environments and somehow ended up with irreproducible social interactions.",
+    "Normal people install Firefox. NixOS users establish a constitutional framework under which Firefox may be permitted to exist.",
+    "NixOS is what happens when a Terraform engineer gets left unsupervised over a three-day weekend.",
+    "You wanted to eliminate configuration drift and accidentally eliminated your entire fucking weekend.",
+    "NixOS users will declare their entire operating system in a configuration file but remain incapable of declaring their feelings.",
+    "Other Linux users troubleshoot their computers. NixOS users troubleshoot the philosophical implications of their computers' existence.",
+    "NixOS is the only distribution where installing a calculator can feel like you're submitting a pull request to the laws of mathematics.",
+    "Congratulations, your broken configuration is now reproducibly broken across every machine you own.",
+    "NixOS users discovered Infrastructure as Code and decided their fucking toaster needed a Git repository.",
+    "Your operating system has seventeen generations and somehow none of them have produced a working webcam.",
+    "NixOS users don't fix problems. They declaratively establish the conditions under which problems should theoretically cease to exist.",
+    "NixOS has a steep learning curve because apparently installing Discord should qualify you for continuing professional education credits.",
+    "Your configuration is immutable, your dependencies are reproducible, and your plans for Saturday are completely fucked.",
+    "NixOS users will explain flakes to you with the same expression conspiracy theorists have when they start connecting photographs with red string.",
+    "You could have installed the application in thirty seconds, but now you have a beautifully documented six-hour learning experience.",
+    "NixOS is an incredible technical achievement in making procrastination look like infrastructure engineering.",
+    "Somewhere a NixOS user is explaining why their 900-line configuration is actually simpler than running apt install.",
+    "NixOS users don't have technical debt. They have technical mortgages with thirty-year repayment plans.",
+    "The good news is that your configuration is version-controlled. The bad news is that Git now contains forensic evidence of your descent into madness.",
+    "I genuinely admire NixOS. I also admire people who build ships inside bottles, but I don't particularly want to commute in one."
+  ],
+  "rare_fallbacks": [
+    "An Arch user, a NixOS user, and an Omarchy user walk into a bar. The bartender uses Debian and actually gets his fucking work done.",
+    "Arch users manually configure everything. NixOS users declaratively configure everything. Omarchy users let DHH configure everything. All three will insist this makes them more independent.",
+    "Arch users reinvent the wheel. NixOS users declaratively define the wheel. Omarchy users download DHH's wheel. Gentoo users start by manufacturing rubber.",
+    "Arch users brag about their uptime, NixOS users brag about their reproducibility, and Debian users forgot they even had an operating system because it's been working since 2014.",
+    "The difference between an Arch user and a NixOS user is whether their cry for help comes in the form of a shell script or a Git repository.",
+    "Linux users will spend seventeen hours debating the most efficient distribution and then spend the remaining hours of their day arguing on Discord instead of accomplishing anything.",
+    "ChiefGyk3D believes in technical curiosity, continuous education, and your freedom to run whatever operating system you want. Penguin Overlord believes these principles do not grant you diplomatic immunity from getting fucking roasted."
   ]
 }

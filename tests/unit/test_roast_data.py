@@ -326,13 +326,13 @@ def test_shipped_house_jokes_stay_in_the_arch_file():
     assert len(arch.house_jokes.jokes) == 3 and 0 < arch.house_jokes.chance <= 0.2
     assert nix.house_jokes is None
     assert len(omarchy.house_jokes.jokes) == 5 and 0 < omarchy.house_jokes.chance <= 0.2
-    assert arch.rare_fallbacks == () and nix.rare_fallbacks == ()
-    assert len(omarchy.rare_fallbacks) == 4
+    assert len(arch.rare_fallbacks) == 7 and len(nix.rare_fallbacks) == 7
+    assert len(omarchy.rare_fallbacks) == 11
 
 
 def test_shipped_files_have_upgraded_banks_and_prompts():
     arch, nix, omarchy = load_roast_data('arch'), load_roast_data('nix'), load_roast_data('omarchy')
-    assert (len(arch.fallback_jokes), len(nix.fallback_jokes), len(omarchy.fallback_jokes)) == (150, 60, 85)
+    assert (len(arch.fallback_jokes), len(nix.fallback_jokes), len(omarchy.fallback_jokes)) == (170, 80, 105)
     assert (len(arch.angles), len(nix.angles), len(omarchy.angles)) == (32, 32, 32)
     assert (len(arch.exemplars), len(nix.exemplars), len(omarchy.exemplars)) == (12, 12, 12)
     assert len(arch.banned_phrases) >= 40 and len(nix.banned_phrases) >= 40 and len(omarchy.banned_phrases) >= 40
@@ -363,28 +363,28 @@ def test_valid_override_replaces_the_shipped_file_wholesale(tmp_path):
     assert data.fallback_jokes == ('joke one', 'joke two')
     assert data.house_jokes.jokes == ('house one',)       # from the override, not merged
     # arch has no override file: the shipped one is used silently
-    assert len(load_roast_data('arch', str(tmp_path)).fallback_jokes) == 150
+    assert len(load_roast_data('arch', str(tmp_path)).fallback_jokes) == 170
 
 
 def test_invalid_override_falls_back_with_a_warning(tmp_path, caplog):
     write(tmp_path / 'nix.json', good(angles=[]))
     with caplog.at_level(logging.WARNING, logger='ai.features.roast_loader'):
         data = load_roast_data('nix', str(tmp_path))
-    assert len(data.fallback_jokes) == 60
+    assert len(data.fallback_jokes) == 80
     assert any('nix.json' in r.message and r.levelno == logging.WARNING for r in caplog.records)
 
 
 def test_garbage_override_falls_back(tmp_path, caplog):
     write(tmp_path / 'arch.json', b'\xff\xff not json')
     with caplog.at_level(logging.WARNING, logger='ai.features.roast_loader'):
-        assert len(load_roast_data('arch', str(tmp_path)).fallback_jokes) == 150
+        assert len(load_roast_data('arch', str(tmp_path)).fallback_jokes) == 170
     assert caplog.records
 
 
 def test_oversize_override_falls_back_without_reading_it_all(tmp_path, caplog):
     write(tmp_path / 'arch.json', b' ' * (MAX_FILE_BYTES + 10))
     with caplog.at_level(logging.WARNING, logger='ai.features.roast_loader'):
-        assert len(load_roast_data('arch', str(tmp_path)).fallback_jokes) == 150
+        assert len(load_roast_data('arch', str(tmp_path)).fallback_jokes) == 170
     assert 'too large' in caplog.text
 
 
@@ -396,7 +396,7 @@ def test_symlinked_override_is_refused(tmp_path, caplog):
     os.symlink(real, link_dir / 'nix.json')
     with caplog.at_level(logging.WARNING, logger='ai.features.roast_loader'):
         data = load_roast_data('nix', str(link_dir))
-    assert len(data.fallback_jokes) == 60
+    assert len(data.fallback_jokes) == 80
     assert caplog.records
 
 
@@ -404,21 +404,21 @@ def test_fifo_override_does_not_hang(tmp_path, caplog):
     os.mkfifo(tmp_path / 'nix.json')
     with caplog.at_level(logging.WARNING, logger='ai.features.roast_loader'):
         data = load_roast_data('nix', str(tmp_path))
-    assert len(data.fallback_jokes) == 60
+    assert len(data.fallback_jokes) == 80
     assert 'not a regular file' in caplog.text
 
 
 def test_directory_in_place_of_file_falls_back(tmp_path, caplog):
     (tmp_path / 'nix.json').mkdir()
     with caplog.at_level(logging.WARNING, logger='ai.features.roast_loader'):
-        assert len(load_roast_data('nix', str(tmp_path)).fallback_jokes) == 60
+        assert len(load_roast_data('nix', str(tmp_path)).fallback_jokes) == 80
     assert 'not a regular file' in caplog.text
 
 
 def test_missing_override_dir_falls_back_with_a_warning(tmp_path, caplog):
     with caplog.at_level(logging.WARNING, logger='ai.features.roast_loader'):
         data = load_roast_data('nix', str(tmp_path / 'nope'))
-    assert len(data.fallback_jokes) == 60
+    assert len(data.fallback_jokes) == 80
     assert caplog.records
 
 
@@ -479,3 +479,56 @@ def test_shipped_omarchy_passes_guardrails_and_style_checks():
     assert any('thirty fucking seconds.' in j for j in data.fallback_jokes)
     assert any('stayed on fucking Windows.' in j for j in data.fallback_jokes)
     assert any('respect your right to eat crayons.' in j for j in data.fallback_jokes)
+
+
+@pytest.mark.parametrize('distro', ['arch', 'nix', 'omarchy'])
+def test_shipped_files_pass_guardrails_and_zero_en_or_em_dashes(distro):
+    from ai.guardrails import find_blocked_terms
+
+    raw_text = (roast_data.SHIPPED_DIR / f'{distro}.json').read_text(encoding='utf-8')
+    assert EM_DASH not in raw_text
+    assert '\u2013' not in raw_text
+
+    data = load_roast_data(distro)
+    groups = [data.angles, data.exemplars, data.fallback_jokes, data.rare_fallbacks]
+    if data.house_jokes:
+        groups.append(data.house_jokes.jokes)
+    for group in groups:
+        for entry in group:
+            assert find_blocked_terms(entry, extra_terms=()) == [], f'Blocked term in {distro}: {entry!r}'
+
+
+def test_shipped_roast_pack_v2_verbatim_entries():
+    arch = load_roast_data('arch')
+    nix = load_roast_data('nix')
+    omarchy = load_roast_data('omarchy')
+
+    # Verbatim Arch Pack v2 samples (with profanity preserved untouched)
+    assert "How do you know someone uses Arch? Don't worry, they'll disclose it before their own fucking name." in arch.fallback_jokes
+    assert "The AUR is basically a back alley where a stranger hands you a shell script and you say, 'Fuck it, looks trustworthy.'" in arch.fallback_jokes
+    assert "I don't care if you use Arch. I'm proud of you for installing it. Now please experience the touch of grass." in arch.fallback_jokes
+
+    # Verbatim NixOS Pack v2 samples
+    assert "You wanted to eliminate configuration drift and accidentally eliminated your entire fucking weekend." in nix.fallback_jokes
+    assert "NixOS users discovered Infrastructure as Code and decided their fucking toaster needed a Git repository." in nix.fallback_jokes
+    assert "Your configuration is immutable, your dependencies are reproducible, and your plans for Saturday are completely fucked." in nix.fallback_jokes
+
+    # Verbatim Omarchy Dotfiles Pack v2 samples
+    assert "Omarchy? You mean a bunch of dotfiles dumped on an already unusable distro?" in omarchy.fallback_jokes
+    assert "Arch Linux was missing two things: somebody else's dotfiles and the ideological baggage of a tech CEO. Thank fuck somebody addressed that." in omarchy.fallback_jokes
+    assert "Run whatever the fuck you want. Just don't expect Penguin Overlord to treat a preconfigured Hyprland rice like the second coming of Unix." in omarchy.fallback_jokes
+
+    # All 7 Cross-Distro Collateral Damage lines present verbatim in all 3 distros' rare_fallbacks
+    cross_distro = (
+        "An Arch user, a NixOS user, and an Omarchy user walk into a bar. The bartender uses Debian and actually gets his fucking work done.",
+        "Arch users manually configure everything. NixOS users declaratively configure everything. Omarchy users let DHH configure everything. All three will insist this makes them more independent.",
+        "Arch users reinvent the wheel. NixOS users declaratively define the wheel. Omarchy users download DHH's wheel. Gentoo users start by manufacturing rubber.",
+        "Arch users brag about their uptime, NixOS users brag about their reproducibility, and Debian users forgot they even had an operating system because it's been working since 2014.",
+        "The difference between an Arch user and a NixOS user is whether their cry for help comes in the form of a shell script or a Git repository.",
+        "Linux users will spend seventeen hours debating the most efficient distribution and then spend the remaining hours of their day arguing on Discord instead of accomplishing anything.",
+        "ChiefGyk3D believes in technical curiosity, continuous education, and your freedom to run whatever operating system you want. Penguin Overlord believes these principles do not grant you diplomatic immunity from getting fucking roasted.",
+    )
+    for line in cross_distro:
+        assert line in arch.rare_fallbacks
+        assert line in nix.rare_fallbacks
+        assert line in omarchy.rare_fallbacks

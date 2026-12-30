@@ -1097,3 +1097,21 @@ async def test_arch_banter_still_roasts_moderators(tmp_path, monkeypatch):
     await banter.on_message(msg)
     assert len(sent) == 1
     assert '<@222>' in sent[0]
+
+
+async def test_skid_detector_still_roasts_moderators():
+    # Skid detector also ignores moderation exemptions so mods stay roastable.
+    from cogs.skid_detector import SkidDetector
+
+    bot = bot_with_config(MOD_IGNORE_MODERATORS='true', SKID_FIRE_CHANCE='1.0')
+    skid = SkidDetector(bot=bot)
+
+    replies = []
+
+    async def fake_reply(*args, **kwargs):
+        replies.append((args, kwargs))
+
+    msg = _make_member_message('teach me to hack please', moderate_members=True, administrator=True)
+    msg.reply = fake_reply
+    await skid.on_message(msg)
+    assert len(replies) == 1

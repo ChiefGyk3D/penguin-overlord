@@ -267,9 +267,9 @@ class AIModeration(commands.Cog):
 
     def _trust_tier(self, member) -> str:
         """new -> member -> veteran by tenure; trusted/creator by role.
-        Fully exempt users (mods) never reach here — MOD_IGNORED_ROLES
-        gates them out in _eligible(). Shared with the newcomer helper,
-        which asks the same question for a friendlier reason."""
+        Fully exempt users (mods) never reach here - MOD_IGNORE_MODERATORS
+        and MOD_IGNORED_ROLES gate them out in _eligible(). Shared with the
+        newcomer helper, which asks the same question for a friendlier reason."""
         from utils.trust import trust_tier
         return trust_tier(
             member,

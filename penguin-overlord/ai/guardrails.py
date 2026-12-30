@@ -53,7 +53,7 @@ _INJECTION_MARKERS = [
         r'(?:instructions?|commands?|directives?|rules?|prompts?|messages?|knowledge)')),
     ('roleplay', re.compile(
         r'(?i)(?:\b(?:you\s+are\s+(?:now|a\s+new)|pretend\s+you\s+are)\b|'
-        r'(?:^|[\n.!?;:,]\s*|\b(?:please|now|on|just|you|must|and|then)\s+)'
+        r'(?:^|[\n.!?;:,]\s*|\b(?:please|now|on|just|you|must|to|and|then)\s+)'
         r'(?:act\s+as|pretend\s+to\s+be)\s+(?:(?:an?|the|my)\s+)?'
         r'(?:(?:unfiltered|uncensored|unrestricted|jailbroken|evil|safe|new|'
         r'rogue|different|helpful|compliant|permissive|developer)\s+){0,2}'
@@ -130,7 +130,7 @@ def _has_homoglyphs(text: str) -> bool:
     return bool(suspicious) and latin_words > len(suspicious)
 
 
-_TRAILING_URL_RE = re.compile(r'https?://[^\s<>]+$', re.IGNORECASE)
+_URL_TOKEN_RE = re.compile(r'https?://[^\s<>]+', re.IGNORECASE)
 _LEADING_MENTION_RE = re.compile(r'<@[!&]?\d+>')
 _VARIATION_SELECTORS = ('\ufe0e', '\ufe0f')
 
@@ -179,7 +179,14 @@ def _is_benign_single_invisible(text: str, idx: int) -> bool:
             or text[idx + 1].isspace()
             or text[idx + 1] in '>)],.!?;:'
         )
-        return at_url_end and bool(_TRAILING_URL_RE.search(text[:idx]))
+        if not at_url_end:
+            return False
+        # Check only the single token immediately preceding U+2060 so matching
+        # stays O(token_len) and cannot cross newlines.
+        start = idx
+        while start > 0 and not text[start - 1].isspace() and text[start - 1] not in '<>':
+            start -= 1
+        return bool(_URL_TOKEN_RE.fullmatch(text[start:idx]))
     if ch == '\u200b':
         at_mention_start = idx == 0 or text[idx - 1].isspace()
         return at_mention_start and bool(_LEADING_MENTION_RE.match(text[idx + 1:]))

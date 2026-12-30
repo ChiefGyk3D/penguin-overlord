@@ -21,7 +21,7 @@ import logging
 import re
 from dataclasses import dataclass, field
 
-from ai.guardrails import find_blocked_terms, sanitize_input
+from ai.guardrails import find_blocked_terms, find_injection_markers, sanitize_input
 
 logger = logging.getLogger(__name__)
 
@@ -367,7 +367,9 @@ FP_CLEAR_CONFIDENCE_DEFAULT = 0.80
 def _fp_clear_min_confidence(result: ModerationResult) -> float:
     """Minimum second-model confidence required to clear a primary flag."""
     if (result.category in FP_STRICT_CATEGORIES
-            or any(c in FP_STRICT_GUARD_CODES for c in result.guard_codes)):
+            or any(c in FP_STRICT_GUARD_CODES
+                   or GUARD_CATEGORY_MAP.get(c) in FP_STRICT_CATEGORIES
+                   for c in result.guard_codes)):
         return FP_CLEAR_CONFIDENCE_STRICT
     return FP_CLEAR_CONFIDENCE_DEFAULT
 
@@ -607,6 +609,7 @@ class ModerationAnalyzer:
             if second is not None:
                 return second
         elif (not result.denylist_hit
+                and not find_injection_markers(message_content)
                 and result.category in (FP_SECOND_LOOK_CATEGORIES
                                         | _second_opinion_categories(self.moderation))):
             # LlamaGuard3 is context-blind and flags benign age talk (S4),

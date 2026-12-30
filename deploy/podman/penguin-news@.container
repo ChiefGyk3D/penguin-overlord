@@ -1,0 +1,55 @@
+# Penguin Overlord - News Fetcher Oneshot Quadlet Template
+#
+# Generates penguin-news@.service for category instances such as:
+#   penguin-news@cve.service
+#   penguin-news@cybersecurity.service
+#   penguin-news@tech.service
+#   penguin-news@gaming.service
+#   penguin-news@apple_google.service
+#   penguin-news@us_legislation.service
+#   penguin-news@eu_legislation.service
+#   penguin-news@uk_legislation.service
+#   penguin-news@general_news.service
+#   penguin-news@vendor_alerts.service
+#
+# Install alongside deploy/podman/penguin-news@.timer:
+#   mkdir -p ~/.config/containers/systemd ~/.config/systemd/user
+#   cp deploy/podman/penguin-news@.container ~/.config/containers/systemd/
+#   cp deploy/podman/penguin-news@.timer ~/.config/systemd/user/
+#   systemctl --user daemon-reload
+#   systemctl --user enable --now penguin-news@cybersecurity.timer
+#
+# Set NEWS_AUTO_POST=false in .env when timers own news posting so the main bot
+# does not post duplicates. See docs/deployment/PODMAN.md and SYSTEMD.md.
+
+[Unit]
+Description=Penguin Overlord News Fetcher - %i (Podman Quadlet)
+# Quadlet automatically adds Wants/After=podman-user-wait-network-online.service
+# in rootless user mode (and network-online.target in rootful mode).
+
+[Container]
+ContainerName=penguin-news-%i
+Image=ghcr.io/chiefgyk3d/penguin-overlord:latest
+EnvironmentFile=%h/penguin-overlord/.env
+
+# Shared :z label and identical UserNS mapping keep /app/data ownership
+# consistent with penguin-overlord.container so bot and timers never collide.
+Volume=%h/penguin-overlord/data:/app/data:z
+UserNS=keep-id:uid=999,gid=999
+
+LogDriver=journald
+
+# Disable the image healthcheck for short-lived oneshot runs.
+HealthCmd=none
+
+Exec=python3 /app/penguin-overlord/news_runner.py --category %i
+
+[Service]
+# Oneshot container triggered by penguin-news@%i.timer.
+# Do NOT set RemainAfterExit=yes here: leaving the service in an active state
+# prevents subsequent timer triggers (see podman-systemd.unit(5)).
+Type=oneshot
+MemoryMax=300M
+CPUQuota=50%
+TasksMax=50
+TimeoutStartSec=180

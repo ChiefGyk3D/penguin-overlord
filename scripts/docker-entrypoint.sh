@@ -37,18 +37,22 @@ if [ -d "/app/data" ]; then
         PENGUIN_GID=$(id -g)
         
         if [ -n "$PENGUIN_UID" ] && [ -n "$PENGUIN_GID" ]; then
-            echo -e "${CYAN}  # Fix permissions for existing volume:${NC}"
-            echo -e "  docker run --rm -v penguin-overlord_penguin-data:/data alpine:latest chown -R ${PENGUIN_UID}:${PENGUIN_GID} /data"
+            echo -e "${CYAN}  # Docker - fix permissions for existing named volume:${NC}"
+            echo -e "  docker run --rm -v penguin-overlord_penguin-data:/data docker.io/library/alpine:latest chown -R ${PENGUIN_UID}:${PENGUIN_GID} /data"
             echo ""
-            echo -e "${CYAN}  # OR if using bind mount (./data):${NC}"
+            echo -e "${CYAN}  # Docker - OR if using a host bind mount (./data):${NC}"
             echo -e "  sudo chown -R ${PENGUIN_UID}:${PENGUIN_GID} ./data"
+            echo -e "  docker compose restart   # or: docker-compose restart"
             echo ""
-            echo -e "${CYAN}  # Then restart container:${NC}"
-            echo -e "  docker-compose restart"
+            echo -e "${CYAN}  # Rootless Podman / Quadlet - map your host user to ${PENGUIN_UID}:${PENGUIN_GID} and label SELinux:${NC}"
+            echo -e "  # Use UserNS=keep-id:uid=${PENGUIN_UID},gid=${PENGUIN_GID} and mount ./data:/app/data:z"
+            echo -e "  # If files are owned by a subordinate UID from a prior run, reset with podman unshare:"
+            echo -e "  podman unshare chown -R 0:0 ./data"
+            echo -e "  systemctl --user restart penguin-overlord.service"
         fi
         
         echo ""
-        echo -e "${YELLOW}See: docs/deployment/DOCKER_VOLUME_PERMISSIONS.md${NC}"
+        echo -e "${YELLOW}See: docs/deployment/DOCKER_VOLUME_PERMISSIONS.md and docs/deployment/PODMAN.md${NC}"
         echo -e "${GREEN}════════════════════════════════════════════════════════════════${NC}"
         echo ""
     else

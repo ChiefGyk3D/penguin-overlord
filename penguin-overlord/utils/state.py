@@ -21,6 +21,7 @@ schemes across cogs and runners):
     3. ./data relative to the current working directory
 """
 
+import ctypes
 import errno
 import json
 import logging
@@ -30,6 +31,34 @@ import tempfile
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Optional
+
+_AT_FDCWD = -100
+_RENAME_NOREPLACE = 1
+
+
+def _rename_noreplace(src: Path, dest: Path) -> Optional[bool]:
+    """Atomic Linux renameat2(RENAME_NOREPLACE).
+
+    Returns True on success, False if *dest* already exists (EEXIST), or None
+    if renameat2 is unavailable/unsupported on this platform or filesystem.
+    """
+    try:
+        libc = ctypes.CDLL(None, use_errno=True)
+        fn = libc.renameat2
+    except (AttributeError, OSError):
+        return None
+    fn.argtypes = [ctypes.c_int, ctypes.c_char_p, ctypes.c_int, ctypes.c_char_p, ctypes.c_uint]
+    fn.restype = ctypes.c_int
+    ctypes.set_errno(0)
+    res = fn(_AT_FDCWD, os.fsencode(src), _AT_FDCWD, os.fsencode(dest), _RENAME_NOREPLACE)
+    if res == 0:
+        return True
+    err = ctypes.get_errno()
+    if err == errno.EEXIST:
+        return False
+    if err in (errno.ENOSYS, errno.EINVAL, getattr(errno, 'EOPNOTSUPP', -1)):
+        return None
+    raise OSError(err, os.strerror(err), str(src), None, str(dest))
 
 logger = logging.getLogger(__name__)
 
@@ -50,41 +79,44 @@ def state_path(filename: str) -> Path:
     return resolve_data_dir() / name
 
 
-def quarantine_corrupt_file(path) -> Optional[Path]:
+def quarantine_corrupt_file(path, *, expected_identity: Optional[tuple[int, int]] = None) -> Optional[Path]:
     """Move a corrupt state file to a collision-resistant .corrupt-* sibling.
 
-    Uses atomic hard-link + unlink so an existing quarantine file is never
-    overwritten even if multiple corruptions happen within the same second.
+    Uses Linux renameat2(RENAME_NOREPLACE) when available so an existing
+    quarantine file is never overwritten and a concurrent restore at *path*
+    cannot be unlinked by a two-step link/unlink race. If *expected_identity*
+    (st_dev, st_ino) is provided, refuses to move a different inode.
     Returns the quarantine path on success, or None if quarantine failed.
     """
     src = Path(path)
+    if expected_identity is not None:
+        try:
+            st = os.lstat(src)
+        except OSError:
+            return None
+        if (st.st_dev, st.st_ino) != expected_identity:
+            return None
+
     for _ in range(8):
         stamp = datetime.now(timezone.utc).strftime('%Y%m%dT%H%M%S.%fZ')
-        token = secrets.token_hex(4)
+        token = secrets.token_hex(8)
         dest = src.with_name(f"{src.name}.corrupt-{stamp}-{token}")
         try:
-            os.link(src, dest)
-        except FileExistsError:
-            continue
-        except OSError as e:
-            if e.errno in (errno.EPERM, errno.EXDEV, getattr(errno, 'EOPNOTSUPP', -1), getattr(errno, 'ENOSYS', -1)):
-                if dest.exists() or dest.is_symlink():
-                    continue
-                try:
-                    os.replace(src, dest)
-                    return dest
-                except OSError:
-                    return None
-            return None
-        try:
-            os.unlink(src)
+            moved = _rename_noreplace(src, dest)
         except OSError:
-            try:
-                os.unlink(dest)
-            except OSError:
-                pass
             return None
-        return dest
+        if moved is True:
+            return dest
+        if moved is False:
+            continue
+        # Fallback for platforms/filesystems without renameat2(RENAME_NOREPLACE)
+        if dest.exists() or dest.is_symlink():
+            continue
+        try:
+            os.replace(src, dest)
+            return dest
+        except OSError:
+            return None
     return None
 
 

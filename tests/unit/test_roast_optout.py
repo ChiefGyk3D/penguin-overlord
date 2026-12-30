@@ -266,6 +266,37 @@ def test_symlink_target_fails_closed_and_recovers_after_operator_restores_real_f
     assert get_roast_optout_status(10, 99, path=link) == (False, True)
 
 
+def test_cached_store_revalidates_on_external_replacement_without_cache_reset(tmp_path):
+    path = tmp_path / ROAST_OPTOUT_FILENAME
+
+    # 1. Start with missing file (cached as empty)
+    assert get_roast_optout_status(10, 42, path=path) == (False, True)
+
+    # 2. Externally create valid file with user 42 -> detected immediately without cache reset
+    path.write_text('{"guilds": {"10": [42]}}', encoding="utf-8")
+    assert get_roast_optout_status(10, 42, path=path) == (True, True)
+    assert get_roast_optout_status(10, 99, path=path) == (False, True)
+
+    # 3. Replace cached valid file with a symlink -> immediately fails closed!
+    real = tmp_path / "other.json"
+    real.write_text('{"guilds": {}}', encoding="utf-8")
+    path.unlink()
+    os.symlink(real, path)
+    assert get_roast_optout_status(10, 42, path=path) == (True, False)
+    assert get_roast_optout_status(10, 99, path=path) == (True, False)
+
+    # 4. Replace symlink with corrupt file -> immediately quarantined and fails closed!
+    path.unlink()
+    path.write_text("{corrupt", encoding="utf-8")
+    assert get_roast_optout_status(10, 42, path=path) == (True, False)
+    assert not path.exists()
+
+    # 5. Restore valid file -> immediately recovers with updated opt-outs!
+    path.write_text('{"guilds": {"10": [42, 77]}}', encoding="utf-8")
+    assert get_roast_optout_status(10, 77, path=path) == (True, True)
+    assert get_roast_optout_status(10, 99, path=path) == (False, True)
+
+
 @pytest.mark.parametrize("bad_id", [0, -5, True, False, "123", None])
 def test_invalid_ids_raise_value_error(bad_id, tmp_path):
     path = tmp_path / ROAST_OPTOUT_FILENAME
@@ -579,6 +610,44 @@ async def test_mid_flight_opt_out_suppresses_roast_and_rolls_back_cooldowns(monk
     await t_skid
     assert m_skid.replies == []
     assert 721 not in skid._last
+
+    # Mid-flight opt-out during an awaited comeback rolls back comeback cooldowns too
+    cb_cog = ArchBanter(
+        bot=bot_with_config(
+            ARCH_BANTER_LLM="true",
+            ARCH_BANTER_COMEBACK_CHANCE="1.0",
+            ARCH_BANTER_COMEBACK_USER_COOLDOWN_SECONDS="300",
+            ARCH_BANTER_COMEBACK_CHANNEL_COOLDOWN_SECONDS="60",
+        )
+    )
+    cb_cog._track_roast_message(types.SimpleNamespace(id=9988), "arch", 61, "old roast", 100.0)
+    monkeypatch.setattr("cogs.arch_banter.time.monotonic", lambda: 105.0)
+    cb_gate = asyncio.Event()
+
+    class SlowComebackRoaster:
+        async def comeback(self, *_args, **_kwargs):
+            await cb_gate.wait()
+            return "too late comeback 🔥"
+
+    async def fake_cb_roaster(_distro="arch"):
+        return SlowComebackRoaster()
+
+    monkeypatch.setattr(cb_cog, "_get_roaster", fake_cb_roaster)
+    m_cb = _make_banter_message(
+        "hey!",
+        user_id=722,
+        guild_id=9005,
+        channel_id=61,
+        reference=types.SimpleNamespace(message_id=9988, channel_id=61, type=None),
+    )
+    t_cb = asyncio.create_task(cb_cog.on_message(m_cb))
+    await asyncio.sleep(0)
+    assert set_roast_exempt(9005, 722, True) is True
+    cb_gate.set()
+    await t_cb
+    assert m_cb.sent == []
+    assert 722 not in cb_cog._comeback_user_cooldowns
+    assert 61 not in cb_cog._comeback_channel_cooldowns
 
 
 async def test_slash_roast_exemption_status_reports_fail_closed_when_store_corrupt(tmp_path):

@@ -76,8 +76,13 @@ def _fsync_directory(directory: Path) -> bool:
         os.close(fd)
 
 
-def _quarantine_and_log(target: Path, reason: str) -> None:
-    quarantine = quarantine_corrupt_file(target)
+def _quarantine_and_log(
+    target: Path,
+    reason: str,
+    *,
+    expected_identity: Optional[tuple[int, int]] = None,
+) -> None:
+    quarantine = quarantine_corrupt_file(target, expected_identity=expected_identity)
     if quarantine is not None:
         logger.error(
             "Roast opt-out file %s is corrupt (%s); preserved as %s and failing closed until restored",
@@ -128,6 +133,7 @@ class RoastOptOutStore:
         self._filename = filename
         self._lock = threading.Lock()
         self._loaded_path: Optional[Path] = None
+        self._loaded_stat: Optional[tuple[int, int, int, int]] = None
         self._failed_path: Optional[Path] = None
         self._guilds: dict[int, set[int]] = {}
 
@@ -136,10 +142,32 @@ class RoastOptOutStore:
             return Path(path)
         return state_path(self._filename)
 
+    @staticmethod
+    def _stat_signature(st: os.stat_result) -> tuple[int, int, int, int]:
+        return (st.st_dev, st.st_ino, st.st_mtime_ns, st.st_size)
+
     def _ensure_loaded_locked(self, target: Path) -> bool:
         """Load *target* into memory if needed. Returns True if healthy, False to fail closed."""
         if self._loaded_path == target:
-            return True
+            try:
+                cur_st = os.lstat(target)
+            except FileNotFoundError:
+                if self._loaded_stat is None:
+                    return True
+                self._loaded_path = None
+                self._loaded_stat = None
+            except OSError:
+                self._loaded_path = None
+                self._loaded_stat = None
+            else:
+                if (
+                    self._loaded_stat is not None
+                    and stat.S_ISREG(cur_st.st_mode)
+                    and self._stat_signature(cur_st) == self._loaded_stat
+                ):
+                    return True
+                self._loaded_path = None
+                self._loaded_stat = None
 
         flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
         try:
@@ -151,10 +179,12 @@ class RoastOptOutStore:
                 return False
             self._guilds = {}
             self._loaded_path = target
+            self._loaded_stat = None
             return True
         except OSError as e:
             self._guilds = {}
             self._loaded_path = None
+            self._loaded_stat = None
             self._failed_path = target
             if e.errno == errno.ELOOP:
                 logger.error("Refusing to load roast opt-outs from symlink %s; failing closed", target)
@@ -168,12 +198,14 @@ class RoastOptOutStore:
                 logger.error("Refusing to load roast opt-outs from non-regular file %s; failing closed", target)
                 self._guilds = {}
                 self._loaded_path = None
+                self._loaded_stat = None
                 self._failed_path = target
                 return False
             if st.st_size > _MAX_OPTOUT_BYTES:
                 logger.error("Roast opt-out file %s exceeds %d-byte cap; failing closed", target, _MAX_OPTOUT_BYTES)
                 self._guilds = {}
                 self._loaded_path = None
+                self._loaded_stat = None
                 self._failed_path = target
                 return False
             with os.fdopen(fd, "rb") as f:
@@ -183,40 +215,50 @@ class RoastOptOutStore:
             logger.error("Failed to read roast opt-out file %s (%s); failing closed", target, e)
             self._guilds = {}
             self._loaded_path = None
+            self._loaded_stat = None
             self._failed_path = target
             return False
         finally:
             if fd >= 0:
                 os.close(fd)
 
+        file_identity = (st.st_dev, st.st_ino)
         if len(data_bytes) > _MAX_OPTOUT_BYTES:
             logger.error(
                 "Roast opt-out file %s exceeded %d-byte cap during read; failing closed", target, _MAX_OPTOUT_BYTES
             )
             self._guilds = {}
             self._loaded_path = None
+            self._loaded_stat = None
             self._failed_path = target
             return False
 
         try:
             raw = json.loads(data_bytes.decode("utf-8"))
         except (UnicodeDecodeError, json.JSONDecodeError) as e:
-            _quarantine_and_log(target, str(e))
+            _quarantine_and_log(target, str(e), expected_identity=file_identity)
             self._guilds = {}
             self._loaded_path = None
+            self._loaded_stat = None
             self._failed_path = target
             return False
 
         parsed = _parse_strict_payload(raw)
         if parsed is None:
-            _quarantine_and_log(target, "expected object with 'guilds' mapping of numeric IDs")
+            _quarantine_and_log(
+                target,
+                "expected object with 'guilds' mapping of numeric IDs",
+                expected_identity=file_identity,
+            )
             self._guilds = {}
             self._loaded_path = None
+            self._loaded_stat = None
             self._failed_path = target
             return False
 
         self._guilds = parsed
         self._loaded_path = target
+        self._loaded_stat = self._stat_signature(st)
         self._failed_path = None
         return True
 
@@ -229,7 +271,21 @@ class RoastOptOutStore:
             return False
         if not _fsync_directory(target.parent):
             self._loaded_path = None
+            self._loaded_stat = None
             return False
+        try:
+            st = os.lstat(target)
+        except OSError:
+            self._loaded_path = None
+            self._loaded_stat = None
+            return False
+        if not stat.S_ISREG(st.st_mode):
+            self._loaded_path = None
+            self._loaded_stat = None
+            return False
+        self._loaded_path = target
+        self._loaded_stat = self._stat_signature(st)
+        self._failed_path = None
         return True
 
     def status_for(self, guild_id: int, user_id: int, *, path: Optional[Path] = None) -> tuple[bool, bool]:
@@ -310,6 +366,7 @@ class RoastOptOutStore:
     def reset_cache(self) -> None:
         with self._lock:
             self._loaded_path = None
+            self._loaded_stat = None
             self._failed_path = None
             self._guilds = {}
 

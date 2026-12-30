@@ -55,6 +55,18 @@ def test_rapid_corrupt_files_never_overwrite_earlier_quarantine(tmp_path):
     assert {p.read_text() for p in quarantined} == {"{corrupt-one", "{corrupt-two"}
 
 
+def test_quarantine_refuses_to_move_replaced_inode(tmp_path):
+    from utils.state import quarantine_corrupt_file
+
+    target = tmp_path / "state.json"
+    target.write_text('{"guilds": {"10": [42]}}')
+    st = os.lstat(target)
+    # Wrong expected_identity simulates a concurrent restore replacing target
+    assert quarantine_corrupt_file(target, expected_identity=(st.st_dev, st.st_ino + 1)) is None
+    assert target.exists()
+    assert target.read_text() == '{"guilds": {"10": [42]}}'
+
+
 def test_resolve_data_dir_env_wins(monkeypatch, tmp_path):
     monkeypatch.setenv("DATA_DIR", str(tmp_path / "envdata"))
     assert resolve_data_dir() == Path(tmp_path / "envdata")

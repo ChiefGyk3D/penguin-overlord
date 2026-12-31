@@ -218,6 +218,11 @@ def test_corrupt_json_wrong_schema_and_malformed_entries_fail_closed_and_recover
     reset_roast_optout_cache()
     assert get_roast_optout_status(10, 42, path=path) == (True, False)
 
+    # Unlinking the corrupt file before copying a valid replacement MUST stay fail-closed!
+    path.unlink()
+    assert get_roast_optout_status(10, 42, path=path) == (True, False)
+    assert set_roast_exempt(10, 42, False, path=path) is False
+
     # Operator restores a valid file at the same path -> immediately recovers without restart!
     path.write_text('{"guilds": {"10": [42]}}', encoding="utf-8")
     assert get_roast_optout_status(10, 42, path=path) == (True, True)

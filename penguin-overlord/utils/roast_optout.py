@@ -221,11 +221,13 @@ class RoastOptOutStore:
         try:
             fd = os.open(target, flags)
         except FileNotFoundError:
+            # Retain fail-closed state if this path previously failed until a
+            # valid file is loaded (e.g. during an unlink-then-copy restore).
+            if self._failed_path == target:
+                return False
             self._guilds = {}
             self._loaded_path = target
             self._loaded_stat = None
-            self._failed_path = None
-            self._failed_stat = None
             return True
         except OSError as e:
             self._guilds = {}

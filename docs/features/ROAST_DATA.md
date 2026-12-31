@@ -101,12 +101,15 @@ Per roast, in code:
    posts a fallback joke.
 
 Other knobs: `ARCH_BANTER_TEMPERATURE` (default 0.85),
-`ARCH_BANTER_MAX_TOKENS` (default 110), `ARCH_BANTER_COOLDOWN_SECONDS`
+`ARCH_BANTER_MAX_TOKENS` (default 110), `ARCH_BANTER_CHANNEL_COOLDOWN_SECONDS`
+(default `300`, range `0` to `86400`, channel-wide quiet period shared across
+Arch, NixOS, and Omarchy roasts regardless of poster; direct reply-to-bot
+comebacks remain outside this window), `ARCH_BANTER_COOLDOWN_SECONDS`
 (default `180`, applied per `(user_id, distro)` so triggering one distro does
-not mute another), and `ARCH_BANTER_STATIC_CHANCE` (default `0.35`, range
-`0.0` to `1.0`, chance to serve a non-recent curated static roast when
-`ARCH_BANTER_LLM=true` instead of calling the model). Each ring is per distro
-and lives in memory only.
+not mute another across channels), and `ARCH_BANTER_STATIC_CHANCE` (default
+`0.35`, range `0.0` to `1.0`, chance to serve a non-recent curated static
+roast when `ARCH_BANTER_LLM=true` instead of calling the model). Each ring is
+per distro and lives in memory only.
 
 ## Room-aware context and reply-to-bot comebacks
 
@@ -131,6 +134,19 @@ fail-closed and are gated by:
 
 Context cost: the avoid block adds up to about a dozen short lines to the
 system prompt, which fits a small context.
+
+## Opting out (`/roast_exemption`)
+
+Every roast, comeback, and Skid Detector verdict appends a small Discord
+subtext footer pointing members to `/roast_exemption`. Members can run
+`/roast_exemption` ephemerally (`toggle`, `opt_out`, `opt_in`, `status`) to
+opt out per server across Arch, NixOS, and Omarchy roasts, direct reply
+comebacks, and Skid Detector without burning channel or user cooldowns.
+Moderators (`Moderate Members`, `Manage Server`, or `Administrator`) can also
+pass `member` to manage another member's setting. Only numeric guild and user
+IDs are stored offline in `roast_optout.json` under `DATA_DIR` (`/app/data` in
+Docker, persisted atomically across restarts and reboots; zero usernames or
+PII).
 
 ## Measuring
 

@@ -44,6 +44,28 @@ def test_corrupt_file_is_quarantined_not_swallowed(tmp_path):
     assert not target.exists()
 
 
+def test_rapid_corrupt_files_never_overwrite_earlier_quarantine(tmp_path):
+    target = tmp_path / "state.json"
+    target.write_text("{corrupt-one")
+    assert load_json_state(target, default={}) == {}
+    target.write_text("{corrupt-two")
+    assert load_json_state(target, default={}) == {}
+    quarantined = sorted(p for p in tmp_path.iterdir() if "corrupt" in p.name)
+    assert len(quarantined) == 2
+    assert {p.read_text() for p in quarantined} == {"{corrupt-one", "{corrupt-two"}
+
+
+def test_quarantine_fails_closed_when_noreplace_unavailable(monkeypatch, tmp_path):
+    from utils import state as state_mod
+
+    target = tmp_path / "state.json"
+    target.write_text("{corrupt")
+    monkeypatch.setattr(state_mod, "_rename_noreplace", lambda _s, _d: None)
+    assert state_mod.quarantine_corrupt_file(target) is None
+    assert target.exists()
+    assert list(tmp_path.glob("state.json.corrupt-*")) == []
+
+
 def test_resolve_data_dir_env_wins(monkeypatch, tmp_path):
     monkeypatch.setenv("DATA_DIR", str(tmp_path / "envdata"))
     assert resolve_data_dir() == Path(tmp_path / "envdata")

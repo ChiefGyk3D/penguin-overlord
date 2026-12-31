@@ -510,6 +510,15 @@ def get_category_embed(category: str) -> discord.Embed:
             ),
             inline=False
         )
+        embed.add_field(
+            name="🐧 Banter & Roasts",
+            value=(
+                "`/roast_exemption` - Opt out of (or back into) Arch/Nix/Omarchy roasts, comebacks, and Skid Detector\n"
+                "`!arch_banter_stats` - View banter statistics and cooldowns\n"
+                "`!arch_leaderboard` - Arch user hall of shame"
+            ),
+            inline=False
+        )
         embed.set_footer(text="🛠️ Utilities • Learn while you laugh!")
         
     elif category == "admin":

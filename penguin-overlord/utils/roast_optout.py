@@ -113,8 +113,8 @@ def _snapshot_corrupt_bytes(target: Path, data_bytes: bytes, reason: str) -> Non
                 os.close(fd)
             try:
                 os.unlink(dest)
-            except OSError:
-                pass
+            except OSError as unlink_err:
+                logger.debug("Could not remove partial forensic snapshot %s: %s", dest, unlink_err)
         break
 
     if snapshot is not None:
@@ -210,10 +210,15 @@ class RoastOptOutStore:
             try:
                 cur_st = os.lstat(target)
             except OSError:
-                pass
-            else:
-                if stat.S_ISREG(cur_st.st_mode) and self._stat_signature(cur_st) == self._failed_stat:
-                    return False
+                # Path vanished or became inaccessible; fall through to os.open()
+                # to preserve fail-closed behavior and log any new open error.
+                cur_st = None
+            if (
+                cur_st is not None
+                and stat.S_ISREG(cur_st.st_mode)
+                and self._stat_signature(cur_st) == self._failed_stat
+            ):
+                return False
 
         # Open non-blocking and no-follow so a FIFO or other blocking special
         # file can never stall the asyncio event loop before fstat() rejects it.

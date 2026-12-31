@@ -79,24 +79,15 @@ def state_path(filename: str) -> Path:
     return resolve_data_dir() / name
 
 
-def quarantine_corrupt_file(path, *, expected_identity: Optional[tuple[int, int]] = None) -> Optional[Path]:
+def quarantine_corrupt_file(path) -> Optional[Path]:
     """Move a corrupt state file to a collision-resistant .corrupt-* sibling.
 
-    Uses Linux renameat2(RENAME_NOREPLACE) when available so an existing
-    quarantine file is never overwritten and a concurrent restore at *path*
-    cannot be unlinked by a two-step link/unlink race. If *expected_identity*
-    (st_dev, st_ino) is provided, refuses to move a different inode.
-    Returns the quarantine path on success, or None if quarantine failed.
+    Uses atomic Linux renameat2(RENAME_NOREPLACE) so an existing quarantine
+    file is never overwritten. If no atomic no-replace rename is available on
+    the current platform or filesystem, fails quarantine (returns None)
+    rather than risking a check-then-replace overwrite.
     """
     src = Path(path)
-    if expected_identity is not None:
-        try:
-            st = os.lstat(src)
-        except OSError:
-            return None
-        if (st.st_dev, st.st_ino) != expected_identity:
-            return None
-
     for _ in range(8):
         stamp = datetime.now(timezone.utc).strftime('%Y%m%dT%H%M%S.%fZ')
         token = secrets.token_hex(8)
@@ -109,14 +100,8 @@ def quarantine_corrupt_file(path, *, expected_identity: Optional[tuple[int, int]
             return dest
         if moved is False:
             continue
-        # Fallback for platforms/filesystems without renameat2(RENAME_NOREPLACE)
-        if dest.exists() or dest.is_symlink():
-            continue
-        try:
-            os.replace(src, dest)
-            return dest
-        except OSError:
-            return None
+        # No atomic no-replace rename available: refuse to overwrite.
+        return None
     return None
 
 

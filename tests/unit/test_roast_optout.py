@@ -203,17 +203,19 @@ def test_corrupt_json_wrong_schema_and_malformed_entries_fail_closed_and_recover
     path = tmp_path / ROAST_OPTOUT_FILENAME
     path.write_text("{not valid json", encoding="utf-8")
 
-    # Corrupt JSON -> quarantined AND fails closed (is_exempt=True, writes refused)
+    # Corrupt JSON -> forensic snapshot written, corrupt file left in place, fails closed
     with caplog.at_level("ERROR"):
         assert get_roast_optout_status(10, 42, path=path) == (True, False)
     assert is_roast_exempt(10, 42, path=path) is True
     assert set_roast_exempt(10, 42, False, path=path) is False
     assert toggle_roast_exempt(10, 42, path=path) == (True, False)
-    quarantined = list(tmp_path.glob(f"{ROAST_OPTOUT_FILENAME}.corrupt-*"))
-    assert len(quarantined) == 1
-    assert not path.exists()
+    assert path.exists()  # stays in place so restarts also fail closed
+    snapshots = list(tmp_path.glob(f"{ROAST_OPTOUT_FILENAME}.corrupt-*"))
+    assert len(snapshots) == 1  # repeated checks do not spam duplicate snapshots
+    assert snapshots[0].read_text(encoding="utf-8") == "{not valid json"
 
-    # Subsequent call BEFORE restore stays fail-closed (never silently opts user 42 back in!)
+    # Simulated restart before restore STILL fails closed
+    reset_roast_optout_cache()
     assert get_roast_optout_status(10, 42, path=path) == (True, False)
 
     # Operator restores a valid file at the same path -> immediately recovers without restart!
@@ -221,30 +223,33 @@ def test_corrupt_json_wrong_schema_and_malformed_entries_fail_closed_and_recover
     assert get_roast_optout_status(10, 42, path=path) == (True, True)
     assert get_roast_optout_status(10, 99, path=path) == (False, True)
 
-    # Valid JSON but wrong top-level schema -> quarantined + fail-closed
-    reset_roast_optout_cache()
+    # Valid JSON but wrong top-level schema -> fail-closed
     path.write_text('{"guilds": "wrong-type"}', encoding="utf-8")
     assert get_roast_optout_status(10, 42, path=path) == (True, False)
-    assert not path.exists()
 
-    # Literal JSON null -> quarantined + fail-closed
-    reset_roast_optout_cache()
+    # Literal JSON null -> fail-closed
     path.write_text("null", encoding="utf-8")
     assert get_roast_optout_status(10, 42, path=path) == (True, False)
-    assert not path.exists()
 
     # Malformed user entry (string "42" instead of int) -> fail-closed (never silently drop user 42!)
-    reset_roast_optout_cache()
     path.write_text('{"guilds": {"10": ["42"]}}', encoding="utf-8")
     assert get_roast_optout_status(10, 42, path=path) == (True, False)
-    assert not path.exists()
 
     # Non-ASCII superscript digit guild key -> fail-closed without raising ValueError
-    reset_roast_optout_cache()
     path.write_text('{"guilds": {"\u00b2": [1]}}', encoding="utf-8")
     assert get_roast_optout_status(2, 1, path=path) == (True, False)
-    assert not path.exists()
-    assert len(list(tmp_path.glob(f"{ROAST_OPTOUT_FILENAME}.corrupt-*"))) == 5
+
+
+def test_fifo_target_fails_closed_without_blocking(tmp_path):
+    if not hasattr(os, "mkfifo"):
+        pytest.skip("mkfifo not supported on this platform")
+    fifo = tmp_path / ROAST_OPTOUT_FILENAME
+    os.mkfifo(fifo)
+
+    # Must return immediately via O_NONBLOCK and fail closed (never block event loop)
+    assert get_roast_optout_status(10, 42, path=fifo) == (True, False)
+    assert set_roast_exempt(10, 42, False, path=fifo) is False
+    assert toggle_roast_exempt(10, 42, path=fifo) == (True, False)
 
 
 def test_symlink_target_fails_closed_and_recovers_after_operator_restores_real_file(tmp_path):
@@ -285,11 +290,11 @@ def test_cached_store_revalidates_on_external_replacement_without_cache_reset(tm
     assert get_roast_optout_status(10, 42, path=path) == (True, False)
     assert get_roast_optout_status(10, 99, path=path) == (True, False)
 
-    # 4. Replace symlink with corrupt file -> immediately quarantined and fails closed!
+    # 4. Replace symlink with corrupt file -> forensic snapshot written and fails closed!
     path.unlink()
     path.write_text("{corrupt", encoding="utf-8")
     assert get_roast_optout_status(10, 42, path=path) == (True, False)
-    assert not path.exists()
+    assert path.exists()
 
     # 5. Restore valid file -> immediately recovers with updated opt-outs!
     path.write_text('{"guilds": {"10": [42, 77]}}', encoding="utf-8")

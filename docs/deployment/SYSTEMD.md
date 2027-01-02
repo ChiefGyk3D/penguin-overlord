@@ -53,7 +53,7 @@ runs as the user who ran the script.
 
 | Unit | Notes |
 |------|-------|
-| `penguin-overlord.service` | Python mode: `Type=simple`, `venv/bin/python penguin-overlord/bot.py`, `Restart=always`, hardened with `NoNewPrivileges`, `PrivateTmp`, `ProtectSystem=strict`, `ProtectHome=read-only`, `ReadWritePaths=<project>`. Docker mode: `Type=oneshot` + `RemainAfterExit=yes` wrapping `docker run -d --name penguin-overlord --restart unless-stopped` with json-file log rotation (20m x 5) and `data/` mounted. |
+| `penguin-overlord.service` | Python mode: `Type=simple`, `venv/bin/python penguin-overlord/bot.py`, `Restart=always`, hardened with `NoNewPrivileges`, `PrivateTmp`, `ProtectSystem=strict`, `ProtectHome=read-only`, `ReadWritePaths=<project>`. Docker mode: `Type=oneshot` + `RemainAfterExit=yes` with `Restart=on-failure` (`RestartSec=10`) wrapping `docker run -d --name penguin-overlord --restart unless-stopped` with json-file log rotation (20m x 5) and `data/` mounted. |
 
 ### News timers (only when news strategy 2, Optimized, is selected)
 

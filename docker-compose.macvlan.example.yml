@@ -11,9 +11,12 @@
 # systemd service file in /etc/systemd/system/penguin-*.service.
 #
 # Setup:
-#   1. Create the macvlan network (adjust parent/subnet for your LAN):
+#   1. Create the macvlan network (adjust parent/subnet/ip-range for your LAN).
+#      Use --ip-range for the upper half so dynamic addresses assigned to
+#      one-shot timer containers never collide with static container IPs:
 #      docker network create -d macvlan \
 #        --subnet=192.168.1.0/24 \
+#        --ip-range=192.168.1.128/25 \
 #        --gateway=192.168.1.1 \
 #        -o parent=eth0 \
 #        my-macvlan
